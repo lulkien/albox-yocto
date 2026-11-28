@@ -6,4 +6,4 @@ Images:
 
 Supported machines: solovox-z8pro, raspberrypi5
 Switch board: MACHINE=<board> bitbake <image>
-Distro: albox (musl + opkg)
+Distro: albox (musl + apk-tools, package_ipk rootfs)

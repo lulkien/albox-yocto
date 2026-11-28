@@ -63,13 +63,27 @@ drivers. Image artifacts are written under
 layout writes the Allwinner U-Boot SPL at 8 KiB and an ext4 root partition at
 1 MiB, with the project’s fixed partition UUIDs and MBR disk identifier.
 
-On the target, IPK package management is enabled and the package manager is
-`opkg`:
+Yocto continues to use `PACKAGE_CLASSES = "package_ipk"` to assemble rootfs
+images, but the target image ships the `apk-tools` package and `/sbin/apk`
+instead of `opkg`. The image starts with an empty APK database; Yocto-installed
+base packages are not registered in `/lib/apk/db/installed`. No APK repository is configured by
+default, and HTTPS feeds require trusted certificates (`ca-certificates` is
+included in the image).
 
 ```sh
-opkg update
-opkg list-installed
+echo 'https://your-project-feed.example/albox' >> /etc/apk/repositories
+apk update
+apk add your-package.apk
 ```
+
+Use a feed built for this project. Alpine's main repositories are not a safe
+drop-in source: because the empty APK database does not know about Yocto's
+installed `musl`, BusyBox, and OpenSSL packages, dependency resolution may
+replace core system libraries and binaries with incompatible Alpine builds.
+That can make the board unbootable. `apk add --no-deps` can avoid dependency
+replacement but requires careful manual dependency management. The
+`update-alternatives-opkg` package, if present, supplies only the
+`update-alternatives` helper; it is not the `opkg` package manager.
 
 ## Machine and BSP details
 

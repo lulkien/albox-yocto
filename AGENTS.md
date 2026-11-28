@@ -28,12 +28,21 @@ and image overview is in [`README.md`](README.md).
 
 `meta-albox/conf/distro/albox.conf` defines Albox Linux 1.0, based on Poky, with
 musl, IPK packages, `INIT_MANAGER = "mdev-busybox"`, and
-`NO_RECOMMENDATIONS = "1"`. Package
-management is enabled as an image feature, providing `opkg` on target. The
+`NO_RECOMMENDATIONS = "1"`. Yocto uses `PACKAGE_CLASSES = "package_ipk"` for
+rootfs assembly; target images ship `apk-tools` rather than `opkg`. The
 explicit `DISTRO_FEATURES` list is
 `acl ext2 ipv4 ipv6 largefile multiarch opengl pcmcia usbgadget usbhost`; it
 replaces Poky's defaults. Add a distro feature to that list when needed. The
 distro removes `systemd`, `x11`, `wayland`, and `bluetooth`.
+
+The target APK database starts empty, so Yocto-installed base packages are not
+registered in `/lib/apk/db/installed`. No APK repository is configured by
+default. Use a project-built feed; Alpine's main repositories can try to replace
+Yocto's musl, BusyBox, or OpenSSL components and may leave the board unbootable.
+Use `--no-deps` only with careful manual dependency management. HTTPS feeds
+require trusted certificates; the image includes `ca-certificates`.
+`update-alternatives-opkg` is only the alternatives helper, not the `opkg`
+package manager.
 
 The default template sets the weak defaults `MACHINE ??= "solovox-z8pro"` and
 `DISTRO ??= "albox"`; it also enables `rm_work` through `INHERIT` in
