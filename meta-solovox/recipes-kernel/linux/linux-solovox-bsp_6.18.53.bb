@@ -36,10 +36,15 @@ do_compile() {
 do_install() {
 	install -d ${D}/boot/dtbs/allwinner ${D}/boot/extlinux ${D}/lib/modules
 	install -m 0755 ${WORKDIR}/bsp/boot/vmlinuz-6.18.53-ophub ${D}/boot/vmlinuz-6.18.53-ophub
-	cp -a ${WORKDIR}/bsp/dtbs/. ${D}/boot/dtbs/allwinner/
+	cp -r --no-preserve=ownership ${WORKDIR}/bsp/dtbs/. ${D}/boot/dtbs/allwinner/
 	install -m 0644 ${WORKDIR}/sun50i-h618-z8pro-ethfix.dtb ${D}/boot/dtbs/allwinner/
 	install -m 0644 ${WORKDIR}/extlinux.conf ${D}/boot/extlinux/extlinux.conf
-	cp -a ${WORKDIR}/bsp/modules/6.18.53-ophub ${D}/lib/modules/
+	cp -r --no-preserve=ownership ${WORKDIR}/bsp/modules/6.18.53-ophub ${D}/lib/modules/
+	for link in build source; do
+		if [ -L ${D}/lib/modules/6.18.53-ophub/$link ] && [ ! -e ${D}/lib/modules/6.18.53-ophub/$link ]; then
+			rm -f ${D}/lib/modules/6.18.53-ophub/$link
+		fi
+	done
 }
 
 do_deploy() {
