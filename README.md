@@ -6,6 +6,10 @@ the distro, generic images and shared runtime recipes. `meta-solovox` is the
 Solovox Z8Pro BSP; upstream `meta-raspberrypi` provides Raspberry Pi 5 support.
 The existing `alpine-build` workspace remains a separate image builder.
 
+For repository layout, distro constraints, agent instructions, and build
+workflow details, see [`AGENTS.md`](AGENTS.md). Claude Code reads the same guide
+through [`CLAUDE.md`](CLAUDE.md).
+
 ## First setup
 
 The host needs Docker and Git. Yocto is built in a Debian 12 container so its
@@ -76,6 +80,10 @@ the Z8Pro overlay that changes the Ethernet PHY's MDIO address to zero. Its
 kernel recipe packages the prebuilt kernel, DTBs, and module tree; it does not
 inherit the kernel build class, so it does not create `kernel-module-*`
 subpackage output or support `KERNEL_MODULE_AUTOLOAD`.
+
+The upstream Ophub download URL for kernel 6.18.53 currently returns 404. Keep
+the verified `build/downloads/6.18.53.tar.gz` cache (and its `.done` metadata);
+do not delete it or run `cleanall` for `linux-solovox-bsp`.
 
 The machine boots with `extlinux.conf` from the root filesystem and uses
 BusyBox/mdev for device and init handling. This initial setup does not install
