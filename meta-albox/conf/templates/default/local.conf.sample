@@ -1,11 +1,11 @@
 MACHINE ??= "solovox-z8pro"
-DISTRO ??= "alpine-like"
+DISTRO ??= "albox"
 PACKAGE_CLASSES ?= "package_ipk"
 EXTRA_IMAGE_FEATURES ?= "package-management"
 INHERIT += "rm_work"
 CONF_VERSION = "2"
 
-# Switch boards per command, for example: MACHINE=raspberrypi5 bitbake alpine-image-headless
+# Switch boards per command, for example: MACHINE=raspberrypi5 bitbake albox-image-headless
 
 # Raspberry Pi firmware is license gated; accept explicitly if needed.
 # LICENSE_FLAGS_ACCEPTED:append = " synaptics-killswitch"

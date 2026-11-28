@@ -1,4 +1,4 @@
-SUMMARY = "Minimal Alpine-like embedded Linux image"
+SUMMARY = "Minimal Albox embedded Linux image"
 LICENSE = "MIT"
 inherit core-image
 

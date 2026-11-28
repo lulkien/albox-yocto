@@ -1,7 +1,7 @@
-# Multi-board Alpine-like Yocto workspace
+# Multi-board Albox Yocto workspace
 
-This repository provides a Yocto Scarthgap workspace with shared Alpine-like
-musl/IPK/BusyBox runtime and switchable board support. `meta-alpine-like` owns
+This repository provides a Yocto Scarthgap workspace with shared Albox
+musl/IPK/BusyBox runtime and switchable board support. `meta-albox` owns
 the distro, generic images and shared runtime recipes. `meta-solovox` is the
 Solovox Z8Pro BSP; upstream `meta-raspberrypi` provides Raspberry Pi 5 support.
 The existing `alpine-build` workspace remains a separate image builder.
@@ -28,7 +28,7 @@ Inside the container, initialize the build directory:
 ```sh
 cd /home/kiewn/Projects/yocto
 set +u
-TEMPLATECONF=/home/kiewn/Projects/yocto/meta-alpine-like/conf/templates/default \
+TEMPLATECONF=/home/kiewn/Projects/yocto/meta-albox/conf/templates/default \
   source poky/oe-init-build-env build
 set -u
 bitbake-layers show-layers
@@ -36,20 +36,20 @@ bitbake-layers show-layers
 
 `oe-init-build-env` uses shell variables that conflict with `set -u`; keep
 `nounset` disabled while sourcing it. The template selects machine
-`solovox-z8pro`, distro `alpine-like`, and both board layers. To switch boards
+`solovox-z8pro`, distro `albox`, and both board layers. To switch boards
 without editing configuration, prefix a command with `MACHINE=raspberrypi5` or
 `MACHINE=solovox-z8pro`.
 
 ## Build images
 
 ```sh
-bitbake alpine-image-headless
-bitbake alpine-image-graphics
+bitbake albox-image-headless
+bitbake albox-image-graphics
 # Compatibility aliases remain available for the Solovox BSP:
 bitbake solovox-image-headless
 bitbake solovox-image-graphics
 # Raspberry Pi 5:
-MACHINE=raspberrypi5 bitbake alpine-image-headless
+MACHINE=raspberrypi5 bitbake albox-image-headless
 ```
 
 The headless image is the minimal starting point. The graphics image adds Mesa
@@ -114,8 +114,8 @@ an image:
 ```sh
 bitbake-layers show-layers
 bitbake -p
-MACHINE=solovox-z8pro bitbake -g alpine-image-headless alpine-image-graphics
-MACHINE=raspberrypi5 bitbake -g alpine-image-headless alpine-image-graphics
+MACHINE=solovox-z8pro bitbake -g albox-image-headless albox-image-graphics
+MACHINE=raspberrypi5 bitbake -g albox-image-headless albox-image-graphics
 ```
 
 `bitbake -p` parses recipes; `bitbake -g` writes the dependency graph and
