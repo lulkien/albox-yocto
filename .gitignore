@@ -1,5 +1,6 @@
 poky/
 meta-openembedded/
+meta-raspberrypi/
 build/
 .vscode/
 .idea/

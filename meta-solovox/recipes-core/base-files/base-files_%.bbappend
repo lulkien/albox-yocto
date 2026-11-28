@@ -1,3 +1,3 @@
-FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
+FILESEXTRAPATHS:prepend:solovox-z8pro := "${THISDIR}/files:"
 
-hostname = "solovox"
+hostname:solovox-z8pro = "solovox"

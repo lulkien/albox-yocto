@@ -1,6 +1,7 @@
 SUMMARY = "Ophub Allwinner BSP kernel and H618 Z8Pro device trees"
 LICENSE = "CLOSED"
 inherit deploy
+COMPATIBLE_MACHINE = "^solovox-z8pro$"
 SRC_URI = "https://github.com/ophub/kernel/releases/download/kernel_stable/6.18.53.tar.gz;downloadfilename=6.18.53.tar.gz \
            file://sun50i-h618-z8pro-ethfix.dtso \
            file://extlinux.conf"

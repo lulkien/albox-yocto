@@ -1,0 +1,9 @@
+Alpine-like multi-board Yocto environment
+
+Images:
+  bitbake alpine-image-headless
+  bitbake alpine-image-graphics
+
+Supported machines: solovox-z8pro, raspberrypi5
+Switch board: MACHINE=<board> bitbake <image>
+Distro: alpine-like (musl + opkg)

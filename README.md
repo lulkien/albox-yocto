@@ -1,11 +1,10 @@
-# Solovox Z8Pro Yocto workspace
+# Multi-board Alpine-like Yocto workspace
 
-This repository provides a Yocto Scarthgap setup for the Solovox Z8Pro (an
-X98H clone using the Allwinner H618). It builds a small musl-based system with
-IPK packages and BusyBox/mdev startup. The existing `alpine-build` workspace
-remains a separate image builder; its board data maps here to a Yocto machine,
-its profiles map to image recipes, and its runtime files map to normal Yocto
-recipes.
+This repository provides a Yocto Scarthgap workspace with shared Alpine-like
+musl/IPK/BusyBox runtime and switchable board support. `meta-alpine-like` owns
+the distro, generic images and shared runtime recipes. `meta-solovox` is the
+Solovox Z8Pro BSP; upstream `meta-raspberrypi` provides Raspberry Pi 5 support.
+The existing `alpine-build` workspace remains a separate image builder.
 
 ## First setup
 
@@ -18,8 +17,9 @@ directory:
 ./scripts/yocto-docker.sh bash
 ```
 
-The first command checks out the Yocto Project `scarthgap` release and
-`meta-openembedded` at fixed commits. The clones are ignored by this repository.
+The first command checks out the Yocto Project `scarthgap` release,
+`meta-openembedded`, and `meta-raspberrypi` at fixed commits. The clones are
+ignored by this repository.
 The Docker wrapper builds the host image on first use, mounts this workspace at
 the same path inside the container, and runs as your host UID/GID.
 
@@ -28,7 +28,7 @@ Inside the container, initialize the build directory:
 ```sh
 cd /home/kiewn/Projects/yocto
 set +u
-TEMPLATECONF=/home/kiewn/Projects/yocto/meta-solovox/conf/templates/default \
+TEMPLATECONF=/home/kiewn/Projects/yocto/meta-alpine-like/conf/templates/default \
   source poky/oe-init-build-env build
 set -u
 bitbake-layers show-layers
@@ -36,18 +36,26 @@ bitbake-layers show-layers
 
 `oe-init-build-env` uses shell variables that conflict with `set -u`; keep
 `nounset` disabled while sourcing it. The template selects machine
-`solovox-z8pro`, distro `alpine-like`, and the `meta-solovox` layer.
+`solovox-z8pro`, distro `alpine-like`, and both board layers. To switch boards
+without editing configuration, prefix a command with `MACHINE=raspberrypi5` or
+`MACHINE=solovox-z8pro`.
 
 ## Build images
 
 ```sh
+bitbake alpine-image-headless
+bitbake alpine-image-graphics
+# Compatibility aliases remain available for the Solovox BSP:
 bitbake solovox-image-headless
 bitbake solovox-image-graphics
+# Raspberry Pi 5:
+MACHINE=raspberrypi5 bitbake alpine-image-headless
 ```
 
 The headless image is the minimal starting point. The graphics image adds Mesa
-userspace configured for Panfrost/KMSRO, GBM, EGL, GLES, and DejaVu fonts. Image
-artifacts are written under `build/tmp/deploy/images/solovox-z8pro/`. The WIC
+userspace, GBM, EGL, GLES, and DejaVu fonts; the BSP selects board-specific Mesa
+drivers. Image artifacts are written under
+`build/tmp/deploy/images/<machine>/`. The Solovox WIC
 layout writes the Allwinner U-Boot SPL at 8 KiB and an ext4 root partition at
 1 MiB, with the project’s fixed partition UUIDs and MBR disk identifier.
 
@@ -61,7 +69,7 @@ opkg list-installed
 
 ## Machine and BSP details
 
-The machine config selects the Cortex-A53 tuning, Ophub's pinned 6.18.53 BSP
+The Solovox machine config selects the Cortex-A53 tuning, Ophub's pinned 6.18.53 BSP
 kernel and X98H U-Boot. Mainline kernel support is not substituted: the board's
 wired Ethernet relies on H618 vendor BSP support. The layer compiles and applies
 the Z8Pro overlay that changes the Ethernet PHY's MDIO address to zero. Its
@@ -74,6 +82,19 @@ BusyBox/mdev for device and init handling. This initial setup does not install
 OpenRC. OpenRC can be evaluated later if service compatibility becomes a
 requirement; existing Alpine OpenRC scripts need porting to Yocto packaging and
 service conventions first.
+
+The Raspberry Pi 5 machine is supplied by `meta-raspberrypi` and uses its
+kernel, boot files, WIC layout, and VC4/V3D Mesa configuration. Because this
+distro sets `NO_RECOMMENDATIONS = "1"`, the proprietary
+`linux-firmware-rpidistro-*` and `bluez-firmware-rpidistro-*` packages are not
+included by default, so onboard Wi-Fi and Bluetooth firmware is absent. If you
+accept the firmware license, enable it with
+`LICENSE_FLAGS_ACCEPTED:append = " synaptics-killswitch"` in local.conf.
+
+To add another board, add its BSP layer to `bblayers.conf`, define a machine
+configuration with its kernel, bootloader, storage format and machine
+overrides, then verify both generic image recipes with `bitbake -p`, `bitbake
+-g`, and `bitbake -e`. Keep board-specific recipes and overrides in that BSP.
 
 ## Optional graphics daemon
 
@@ -93,7 +114,8 @@ an image:
 ```sh
 bitbake-layers show-layers
 bitbake -p
-bitbake -g solovox-image-headless solovox-image-graphics
+MACHINE=solovox-z8pro bitbake -g alpine-image-headless alpine-image-graphics
+MACHINE=raspberrypi5 bitbake -g alpine-image-headless alpine-image-graphics
 ```
 
 `bitbake -p` parses recipes; `bitbake -g` writes the dependency graph and
