@@ -8,8 +8,8 @@ and image overview is in [`README.md`](README.md).
 
 - `meta-albox/` is the `albox` distribution and shared layer (priority 7,
   Scarthgap). It provides `albox-image-headless`, `albox-image-graphics`, shared
-  `dropbear` and `init-ifupdown` appends, and the currently skipped
-  `simple-graphics-controller` placeholder. Its default build template is in
+  `dropbear` and `init-ifupdown` appends, and the
+  `simple-graphics-controller` recipe. Its default build template is in
   `conf/templates/default/`.
 - `meta-solovox/` is the Solovox Z8Pro BSP (priority 8; depends on `core`,
   `openembedded-layer`, and `albox`). It contains the Ophub 6.18.53 kernel,
@@ -109,8 +109,11 @@ packages also include `libegl-mesa`, `libgles2-mesa`, `mesa-megadriver`, and
   and `solovox-wic-diskid.bbclass` set MBR ID `abcd1234`; extlinux uses
   `PARTUUID=abcd1234-01`; the WIC layout and `base-files` fstab use rootfs UUID
   `9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90`.
-- `simple-graphics-controller` is skipped until the Scarthgap Rust layer and
-  generated Cargo crate checksums are available.
+- `simple-graphics-controller` is built from its pinned source and Cargo crate
+  checksums using the pinned Scarthgap Rust layer in `build/meta-lts-mixins`.
+  It is included in the Solovox graphics image and started at boot through its
+  `/etc/rc5.d/S90simple-graphics-controller` link; it is not added to the
+  Raspberry Pi image.
 - With `NO_RECOMMENDATIONS = "1"`, Raspberry Pi firmware packages are omitted.
   Accepting their license requires
   `LICENSE_FLAGS_ACCEPTED:append = " synaptics-killswitch"` in `local.conf`.

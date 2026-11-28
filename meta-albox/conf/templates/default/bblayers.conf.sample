@@ -6,4 +6,5 @@ BBLAYERS ?= " \
   ##OEROOT##/../meta-albox \
   ##OEROOT##/../meta-solovox \
   ##OEROOT##/../meta-raspberrypi \
+  ##OEROOT##/../build/meta-lts-mixins \
   "

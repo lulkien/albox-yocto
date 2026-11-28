@@ -120,13 +120,10 @@ overrides, then verify both generic image recipes with `bitbake -p`, `bitbake
 
 ## Optional graphics daemon
 
-The current Yocto graphics image supplies the graphics libraries but does not
-yet package `simple-graphics-controller`. Its Rust requirements exceed the
-Rust version available in the base Scarthgap layers. To add it, add the
-`scarthgap/rust` branch of `meta-lts-mixins`, enable the Rust layer, and generate
-the crate dependency include with `cargo-update-recipe-crates`. The placeholder
-recipe records the source pins and intentionally has a parse-time skip until
-those prerequisites are added.
+The Solovox `albox-image-graphics` includes `simple-graphics-controller` and
+starts it at boot through `/etc/rc5.d/S90simple-graphics-controller`. The recipe
+uses the pinned Scarthgap Rust layer from `meta-lts-mixins` and checked-in Cargo
+crate checksums. Raspberry Pi graphics images do not include the controller.
 
 ## Setup checks without building an image
 
