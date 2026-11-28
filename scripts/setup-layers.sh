@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+checkout() {
+	url=$1
+	dir=$2
+	commit=$3
+	if [ -d "$dir/.git" ]; then
+		actual=$(git -C "$dir" rev-parse HEAD)
+		if [ "$actual" = "$commit" ]; then
+			echo "$dir already at $commit"
+			return
+		fi
+		git -C "$dir" fetch --depth 1 origin "$commit"
+		git -C "$dir" checkout --detach FETCH_HEAD
+	else
+		git clone --filter=blob:none "$url" "$dir"
+		git -C "$dir" fetch --depth 1 origin "$commit"
+		git -C "$dir" checkout --detach FETCH_HEAD
+	fi
+	actual=$(git -C "$dir" rev-parse HEAD)
+	[ "$actual" = "$commit" ] || { echo "wrong revision in $dir: $actual" >&2; exit 1; }
+	printf '%s at %s\n' "$dir" "$actual"
+}
+
+checkout https://git.yoctoproject.org/poky "$ROOT/poky" 1397cd85032d1582fa4f2512a3f378d71ca39291
+checkout https://git.openembedded.org/meta-openembedded "$ROOT/meta-openembedded" 96c2c78e13ff1b954715ff3c6d26bddd50a02509

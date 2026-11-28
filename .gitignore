@@ -1,0 +1,7 @@
+poky/
+meta-openembedded/
+build/
+.vscode/
+.idea/
+*~
+.DS_Store

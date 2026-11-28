@@ -1,0 +1,7 @@
+Solovox Z8Pro Yocto environment
+
+Images:
+  bitbake solovox-image-headless
+  bitbake solovox-image-graphics
+
+Machine: solovox-z8pro | Distro: alpine-like (musl + opkg)

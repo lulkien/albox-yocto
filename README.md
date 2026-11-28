@@ -1,0 +1,101 @@
+# Solovox Z8Pro Yocto workspace
+
+This repository provides a Yocto Scarthgap setup for the Solovox Z8Pro (an
+X98H clone using the Allwinner H618). It builds a small musl-based system with
+IPK packages and BusyBox/mdev startup. The existing `alpine-build` workspace
+remains a separate image builder; its board data maps here to a Yocto machine,
+its profiles map to image recipes, and its runtime files map to normal Yocto
+recipes.
+
+## First setup
+
+The host needs Docker and Git. Yocto is built in a Debian 12 container so its
+host dependencies do not need to be installed on the workstation. From this
+directory:
+
+```sh
+./scripts/setup-layers.sh
+./scripts/yocto-docker.sh bash
+```
+
+The first command checks out the Yocto Project `scarthgap` release and
+`meta-openembedded` at fixed commits. The clones are ignored by this repository.
+The Docker wrapper builds the host image on first use, mounts this workspace at
+the same path inside the container, and runs as your host UID/GID.
+
+Inside the container, initialize the build directory:
+
+```sh
+cd /home/kiewn/Projects/yocto
+set +u
+TEMPLATECONF=/home/kiewn/Projects/yocto/meta-solovox/conf/templates/default \
+  source poky/oe-init-build-env build
+set -u
+bitbake-layers show-layers
+```
+
+`oe-init-build-env` uses shell variables that conflict with `set -u`; keep
+`nounset` disabled while sourcing it. The template selects machine
+`solovox-z8pro`, distro `alpine-like`, and the `meta-solovox` layer.
+
+## Build images
+
+```sh
+bitbake solovox-image-headless
+bitbake solovox-image-graphics
+```
+
+The headless image is the minimal starting point. The graphics image adds Mesa
+userspace configured for Panfrost/KMSRO, GBM, EGL, GLES, and DejaVu fonts. Image
+artifacts are written under `build/tmp/deploy/images/solovox-z8pro/`. The WIC
+layout writes the Allwinner U-Boot SPL at 8 KiB and an ext4 root partition at
+1 MiB, with the project’s fixed partition UUIDs and MBR disk identifier.
+
+On the target, IPK package management is enabled and the package manager is
+`opkg`:
+
+```sh
+opkg update
+opkg list-installed
+```
+
+## Machine and BSP details
+
+The machine config selects the Cortex-A53 tuning, Ophub's pinned 6.18.53 BSP
+kernel and X98H U-Boot. Mainline kernel support is not substituted: the board's
+wired Ethernet relies on H618 vendor BSP support. The layer compiles and applies
+the Z8Pro overlay that changes the Ethernet PHY's MDIO address to zero. Its
+kernel recipe packages the prebuilt kernel, DTBs, and module tree; it does not
+inherit the kernel build class, so it does not create `kernel-module-*`
+subpackage output or support `KERNEL_MODULE_AUTOLOAD`.
+
+The machine boots with `extlinux.conf` from the root filesystem and uses
+BusyBox/mdev for device and init handling. This initial setup does not install
+OpenRC. OpenRC can be evaluated later if service compatibility becomes a
+requirement; existing Alpine OpenRC scripts need porting to Yocto packaging and
+service conventions first.
+
+## Optional graphics daemon
+
+The current Yocto graphics image supplies the graphics libraries but does not
+yet package `simple-graphics-controller`. Its Rust requirements exceed the
+Rust version available in the base Scarthgap layers. To add it, add the
+`scarthgap/rust` branch of `meta-lts-mixins`, enable the Rust layer, and generate
+the crate dependency include with `cargo-update-recipe-crates`. The placeholder
+recipe records the source pins and intentionally has a parse-time skip until
+those prerequisites are added.
+
+## Setup checks without building an image
+
+To check layer parsing and image dependency graphs without fetching or compiling
+an image:
+
+```sh
+bitbake-layers show-layers
+bitbake -p
+bitbake -g solovox-image-headless solovox-image-graphics
+```
+
+`bitbake -p` parses recipes; `bitbake -g` writes the dependency graph and
+`pn-buildlist` into the current build directory. Neither command builds the
+images. A full image build is a separate, potentially lengthy operation.
