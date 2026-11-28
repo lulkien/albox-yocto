@@ -121,3 +121,12 @@ MACHINE=raspberrypi5 bitbake -g alpine-image-headless alpine-image-graphics
 `bitbake -p` parses recipes; `bitbake -g` writes the dependency graph and
 `pn-buildlist` into the current build directory. Neither command builds the
 images. A full image build is a separate, potentially lengthy operation.
+
+## bitbake-mcp
+
+The installed host `bitbake-mcp` server uses
+`~/.config/bitbake-mcp.toml`, with `init_script` set to
+`/home/kiewn/Projects/yocto/scripts/bitbake-mcp-init.sh` and `build_dir` set to
+`/home/kiewn/Projects/yocto/build`. The init script bridges BitBake and
+devtool into the `solovox-yocto-host:scarthgap` container; a detached watchdog
+removes the per-call container if the MCP client cancels a command.
