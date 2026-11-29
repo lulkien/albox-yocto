@@ -81,6 +81,13 @@ switch boards without editing `local.conf`. `bitbake-mcp` uses the machine from
 `conf/local.conf` because its Docker invocation does not pass `MACHINE`.
 Keep board-specific recipes and overrides in the relevant BSP layer.
 
+The host container ships `openssh-client` and mounts the host `~/.ssh`
+read-only at `/home/builder/.ssh`; bitbake-mcp's `devtool_deploy_target` passes
+`-c` (no host key checking) by default, so no known_hosts or agent socket is
+needed. An interactive ssh from the manual shell cannot persist new host keys
+(read-only mount, warning only) and deploys are unaffected because devtool uses
+`UserKnownHostsFile=/dev/null`.
+
 Useful non-building checks:
 
 ```sh

@@ -62,7 +62,12 @@ EOF
     docker rm -f "$cname" >/dev/null 2>&1 || true
   ' -- "$wrapper_pid" "$cname" </dev/null >/dev/null 2>&1 &
 
-  docker run --rm --network host -i --name "$cname" \
+  ssh_mount_args=""
+  if [ -d "$HOME/.ssh" ]; then
+    ssh_mount_args="-v $HOME/.ssh:/home/builder/.ssh:ro"
+  fi
+
+  docker run --rm --network host -i --name "$cname" $ssh_mount_args \
     -v "$_bitbake_mcp_yocto_root:$_bitbake_mcp_yocto_root" \
     -w "$_bitbake_mcp_yocto_root" "$_bitbake_mcp_image" bash -c '
       set -eu
