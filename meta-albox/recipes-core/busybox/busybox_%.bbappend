@@ -1,3 +1,5 @@
+FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
+
 do_install:append() {
 	# The distro omits sysvinit, so update-rc.d does not create the coldplug link.
 	if [ "${VIRTUAL-RUNTIME_dev_manager}" = "busybox-mdev" ] && [ -x ${D}${sysconfdir}/init.d/mdev ]; then

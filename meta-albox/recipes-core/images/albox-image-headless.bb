@@ -6,5 +6,6 @@ inherit core-image
 CORE_IMAGE_BASE_INSTALL = "packagegroup-core-boot"
 IMAGE_INSTALL:append = " dropbear openssh-ssh openssh-keygen opkg tzdata e2fsprogs-resize2fs dosfstools init-ifupdown busybox-udhcpc ca-certificates"
 IMAGE_INSTALL:append = " shadow"
+IMAGE_INSTALL:append = " wireless-regdb-static"
 IMAGE_FEATURES += "empty-root-password allow-empty-password allow-root-login package-management"
 IMAGE_INSTALL:append:rpi = " kernel-modules"
