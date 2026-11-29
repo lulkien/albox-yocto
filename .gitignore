@@ -4,5 +4,6 @@ meta-raspberrypi/
 build/
 .vscode/
 .idea/
+.commandcode/
 *~
 .DS_Store
