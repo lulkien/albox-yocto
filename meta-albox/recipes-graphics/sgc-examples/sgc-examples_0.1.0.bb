@@ -9,7 +9,7 @@ SRCREV_simple-graphics = "ee2e6355b146ad18ecb3b7a9541d4e62b291f6be"
 SRCREV_FORMAT = "examples_simple-graphics"
 
 S = "${WORKDIR}/sgc-examples"
-DEPENDS += "fontconfig pkgconfig-native"
+DEPENDS += "fontconfig pkgconfig-native mesa"
 RDEPENDS:${PN} += "fontconfig"
 CARGO_BUILD_FLAGS:append = " -p sgc-demo -p sgc-demo-slint"
 
