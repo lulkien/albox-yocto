@@ -27,13 +27,13 @@ ignored by this repository.
 The Docker wrapper builds the host image on first use, mounts this workspace at
 the same path inside the container, and runs as your host UID/GID.
 
-Inside the container, initialize the build directory:
+Inside the container, use the repository root as the build directory:
 
 ```sh
 cd /home/kiewn/Projects/yocto
 set +u
 TEMPLATECONF=/home/kiewn/Projects/yocto/meta-albox/conf/templates/default \
-  source poky/oe-init-build-env build
+  source poky/oe-init-build-env .
 set -u
 bitbake-layers show-layers
 ```
@@ -59,7 +59,7 @@ MACHINE=raspberrypi5 bitbake albox-image-headless
 The headless image is the minimal starting point. The graphics image adds Mesa
 userspace, GBM, EGL, GLES, and DejaVu fonts; the BSP selects board-specific Mesa
 drivers. Image artifacts are written under
-`build/tmp/deploy/images/<machine>/`. The Solovox WIC
+`tmp/deploy/images/<machine>/`. The Solovox WIC
 layout writes the Allwinner U-Boot SPL at 8 KiB and an ext4 root partition at
 1 MiB, with the project’s fixed partition UUIDs and MBR disk identifier.
 
@@ -96,7 +96,7 @@ inherit the kernel build class, so it does not create `kernel-module-*`
 subpackage output or support `KERNEL_MODULE_AUTOLOAD`.
 
 The upstream Ophub download URL for kernel 6.18.53 currently returns 404. Keep
-the verified `build/downloads/6.18.53.tar.gz` cache (and its `.done` metadata);
+the verified `downloads/6.18.53.tar.gz` cache (and its `.done` metadata);
 do not delete it or run `cleanall` for `linux-solovox-bsp`.
 
 The machine boots with `extlinux.conf` from the root filesystem and uses
@@ -146,6 +146,6 @@ images. A full image build is a separate, potentially lengthy operation.
 The installed host `bitbake-mcp` server uses
 `~/.config/bitbake-mcp.toml`, with `init_script` set to
 `/home/kiewn/Projects/yocto/scripts/bitbake-mcp-init.sh` and `build_dir` set to
-`/home/kiewn/Projects/yocto/build`. The init script bridges BitBake and
+`/home/kiewn/Projects/yocto`. The init script bridges BitBake and
 devtool into the `solovox-yocto-host:scarthgap` container; a detached watchdog
 removes the per-call container if the MCP client cancels a command.

@@ -19,8 +19,9 @@ and image overview is in [`README.md`](README.md).
   `bitbake-mcp-init.sh`. `docker/Dockerfile` defines the Debian Bookworm host
   image `solovox-yocto-host:scarthgap`.
 - `poky/`, `meta-openembedded/`, and `meta-raspberrypi/` are pinned external
-  checkouts managed by `scripts/setup-layers.sh`. `build/` holds configuration,
-  downloads, sstate, and deploy output. These paths are ignored by git.
+  checkouts managed by `scripts/setup-layers.sh`. The repository root is also
+  the BitBake build directory: `conf/`, `downloads/`, `sstate-cache/`, `tmp/`,
+  `cache/`, and `workspace/` live here and are ignored by git.
 - `/home/kiewn/Projects/alpine-build` is a separate repository; do not modify it
   from this workspace.
 
@@ -52,7 +53,9 @@ The default template sets the weak defaults `MACHINE ??= "solovox-z8pro"` and
 
 Prefer the configured `bitbake-mcp` tools for recipe builds and devtool work.
 The host configuration at `~/.config/bitbake-mcp.toml` points to this
-repository's `scripts/bitbake-mcp-init.sh` and `build/`. That script runs each
+repository's `scripts/bitbake-mcp-init.sh` and the repository root. Pass
+`build_dir="/home/kiewn/Projects/yocto"` explicitly to MCP tools, since an
+already-running MCP server may have cached the old path. That script runs each
 command in `solovox-yocto-host:scarthgap`; its detached watchdog removes a
 per-call container if the MCP client cancels the command. Use `job_wait` for a
 detached job (typically commands taking over 50 seconds); do not retry a
@@ -67,7 +70,7 @@ For BitBake commands not exposed through MCP, start the manual container:
 ./scripts/yocto-docker.sh bash
 set +u
 TEMPLATECONF=/home/kiewn/Projects/yocto/meta-albox/conf/templates/default \
-  source poky/oe-init-build-env build
+  source poky/oe-init-build-env .
 set -u
 ```
 
@@ -75,7 +78,7 @@ This manual shell is appropriate for `bitbake-layers`, parse/dependency graph
 inspection, environment inspection, and command-line machine overrides. Use
 `MACHINE=raspberrypi5 bitbake ...` or `MACHINE=solovox-z8pro bitbake ...` to
 switch boards without editing `local.conf`. `bitbake-mcp` uses the machine from
-`build/conf/local.conf` because its Docker invocation does not pass `MACHINE`.
+`conf/local.conf` because its Docker invocation does not pass `MACHINE`.
 Keep board-specific recipes and overrides in the relevant BSP layer.
 
 Useful non-building checks:
@@ -89,7 +92,7 @@ MACHINE=raspberrypi5 bitbake -g albox-image-headless albox-image-graphics
 
 Build an image through MCP with `bitbake_recipe(recipe="albox-image-graphics")`
 (or `albox-image-headless`). Check output under
-`build/tmp/deploy/images/<machine>/`. For Solovox graphics builds, the IPK
+`tmp/deploy/images/<machine>/`. For Solovox graphics builds, the IPK
 manifest names GBM `libgbm1` (renamed by `debian.bbclass`); expected graphics
 packages also include `libegl-mesa`, `libgles2-mesa`, `mesa-megadriver`, and
 `ttf-dejavu-sans`. Check repository changes with `git status --short`.
@@ -97,7 +100,7 @@ packages also include `libegl-mesa`, `libgles2-mesa`, `mesa-megadriver`, and
 ## Known constraints and caveats
 
 - The upstream Ophub URL for kernel `6.18.53.tar.gz` currently returns 404.
-  This workspace has a SHA-256-verified copy in `build/downloads/6.18.53.tar.gz`
+  This workspace has a SHA-256-verified copy in `downloads/6.18.53.tar.gz`
   and its `.done` metadata. Do not delete or tidy these downloads, including
   temporary files, or run `cleanall` on `linux-solovox-bsp`.
 - `linux-solovox-bsp` is a monolithic recipe, not a kernel-class build. It
@@ -110,7 +113,7 @@ packages also include `libegl-mesa`, `libgles2-mesa`, `mesa-megadriver`, and
   `PARTUUID=abcd1234-01`; the WIC layout and `base-files` fstab use rootfs UUID
   `9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90`.
 - `simple-graphics-controller` is built from its pinned source and Cargo crate
-  checksums using the pinned Scarthgap Rust layer in `build/meta-lts-mixins`.
+  checksums using the pinned Scarthgap Rust layer in `meta-lts-mixins/`.
   It is included in the Solovox graphics image and started at boot through its
   `/etc/rc5.d/S90simple-graphics-controller` link; it is not added to the
   Raspberry Pi image.

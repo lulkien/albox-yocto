@@ -28,5 +28,4 @@ checkout() {
 checkout https://git.yoctoproject.org/poky "$ROOT/poky" 1397cd85032d1582fa4f2512a3f378d71ca39291
 checkout https://git.openembedded.org/meta-openembedded "$ROOT/meta-openembedded" 96c2c78e13ff1b954715ff3c6d26bddd50a02509
 checkout https://git.yoctoproject.org/meta-raspberrypi "$ROOT/meta-raspberrypi" 018d44467c4f09eb63f8ea5e86e85d755250cf89
-mkdir -p "$ROOT/build"
-checkout https://git.yoctoproject.org/meta-lts-mixins "$ROOT/build/meta-lts-mixins" eedcdc7486ff15c3510c2ceff68c87d9db141312
+checkout https://git.yoctoproject.org/meta-lts-mixins "$ROOT/meta-lts-mixins" eedcdc7486ff15c3510c2ceff68c87d9db141312
