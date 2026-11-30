@@ -1,7 +1,7 @@
 SUMMARY = "Solovox DRM lease demonstration"
 LICENSE = "CLOSED"
 
-SRC_URI = "git://github.com/sg-project/sgc-examples.git;protocol=https;branch=main;name=examples;destsuffix=sgc-examples \
+SRC_URI = "git://git@github.com/sg-project/sgc-examples.git;protocol=ssh;branch=main;name=examples;destsuffix=sgc-examples \
            git://github.com/sg-project/simple-graphics.git;protocol=https;branch=main;name=simple-graphics;destsuffix=simple-graphics"
 SRCREV_examples = "706900ec3ef8581513c8167a4f81e888c9febce3"
 SRCREV_simple-graphics = "ee2e6355b146ad18ecb3b7a9541d4e62b291f6be"
