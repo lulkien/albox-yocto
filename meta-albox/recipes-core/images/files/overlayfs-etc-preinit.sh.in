@@ -11,6 +11,21 @@ fail_closed() {{
 	while :; do sleep 3600; done
 }}
 
+valid_token() {{
+	case "$1" in
+		""|*[!A-Za-z0-9._-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}}
+
+atomic_stamp() {{
+	target="$1"
+	token="$2"
+	tmp="${{target}}.tmp.$$"
+	(umask 077; printf '%s\n' "$token" >"$tmp") || return 1
+	mv -f "$tmp" "$target"
+}}
+
 mount -t proc proc /proc || fail_closed proc
 if ! grep -q ' /dev devtmpfs ' /proc/mounts; then
 	mount -t devtmpfs devtmpfs /dev || fail_closed devtmpfs
@@ -18,18 +33,104 @@ fi
 mount -t sysfs sysfs /sys || fail_closed sysfs
 mdev -s || fail_closed device-discovery
 
+lower_generation=$(cat /etc/albox-mp-generation 2>/dev/null) || fail_closed lower-generation-read
+valid_token "$lower_generation" || fail_closed lower-generation-invalid
+
 # Resolve p2 by its filesystem label, as the grow-data service does.
 data_device=$(blkid -L data) || fail_closed data-label-resolution
 [ -n "$data_device" ] || fail_closed data-label-resolution
-
-# Capture blkid separately so awk cannot hide an inventory-command failure.
 blkid_inventory=$(blkid) || fail_closed data-label-scan
 label_devices=$(printf '%s\n' "$blkid_inventory" | awk -F: '$2 ~ /LABEL="data"/ {{print $1}}') || fail_closed data-label-scan
 set -- $label_devices
 [ "$#" -eq 1 ] && [ "$1" = "$data_device" ] || fail_closed data-label-duplicate
 [ -b "$data_device" ] || fail_closed data-device-node
 mount -t {OVERLAYFS_ETC_FSTYPE} "$data_device" /mnt/data || fail_closed data-mount
-mkdir -p /mnt/data/overlay/etc/upper /mnt/data/overlay/etc/work || fail_closed upper-work-creation
-mount -t overlay overlay -o lowerdir=/etc,upperdir=/mnt/data/overlay/etc/upper,workdir=/mnt/data/overlay/etc/work /etc || fail_closed etc-overlay-mount
 
+state=/mnt/data/overlay/etc
+upper=$state/upper
+work=$state/work
+applied=$state/applied-generation
+journal=$state/transition
+mkdir -p "$state" || fail_closed state-directory-creation
+
+recover_transition() {{
+	[ -f "$journal" ] || return 0
+	old=$(sed -n '1p' "$journal") || return 1
+	new=$(sed -n '2p' "$journal") || return 1
+	backup=$(sed -n '3p' "$journal") || return 1
+	valid_token "$old" && valid_token "$new" || return 1
+	case "$backup" in "$state"/backup-*) ;; *) return 1 ;; esac
+	# Complete the recorded transition idempotently. Move whichever old
+	# directory remains active into the same backup before creating a fresh pair.
+	if [ -d "$backup/upper" ] && [ ! -d "$backup/work" ] && [ -d "$work" ]; then
+		mv "$work" "$backup/work" || return 1
+	fi
+	if [ -d "$backup/work" ] && [ ! -d "$backup/upper" ] && [ -d "$upper" ]; then
+		mv "$upper" "$backup/upper" || return 1
+	fi
+	if [ -d "$backup/upper" ] && [ -d "$backup/work" ]; then
+		[ -d "$upper" ] || mkdir "$upper" || return 1
+		[ -d "$work" ] || mkdir "$work" || return 1
+	elif [ ! -d "$backup/upper" ] && [ ! -d "$backup/work" ]; then
+		return 1
+	else
+		return 1
+	fi
+	atomic_stamp "$applied" "$new" || return 1
+	rm -f "$journal" || return 1
+}}
+
+recover_transition || fail_closed transition-recovery
+
+if [ ! -f "$applied" ]; then
+	[ ! -e "$upper" ] && [ ! -e "$work" ] || fail_closed initial-state-ambiguous
+	mkdir -p "$upper" "$work" || fail_closed initial-upper-work-creation
+	atomic_stamp "$applied" "$lower_generation" || fail_closed initial-stamp-write
+else
+	applied_generation=$(cat "$applied" 2>/dev/null) || fail_closed applied-generation-read
+	valid_token "$applied_generation" || fail_closed applied-generation-invalid
+	if [ "$applied_generation" != "$lower_generation" ]; then
+		[ -d "$upper" ] && [ -d "$work" ] || fail_closed transition-state-invalid
+		index=0
+		while [ -e "$state/backup-$index" ]; do index=$((index + 1)); done
+		backup=$state/backup-$index
+		(umask 077; printf '%s\n%s\n%s\n' "$applied_generation" "$lower_generation" "$backup" >"$journal.tmp.$$" && mv "$journal.tmp.$$" "$journal") || fail_closed transition-journal-write
+		mkdir "$backup" || fail_closed transition-backup-create
+		mv "$upper" "$backup/upper" || fail_closed transition-upper-backup
+		mv "$work" "$backup/work" || fail_closed transition-work-backup
+		mkdir "$upper" "$work" || fail_closed transition-upper-work-create
+		# Migration allowlist is intentionally empty: no validated MP settings
+		# schema exists. User data and /mnt/data remain untouched.
+		atomic_stamp "$applied" "$lower_generation" || fail_closed transition-stamp-write
+		rm -f "$journal" || fail_closed transition-journal-clear
+		# Retain the two newest completed transition backups. Numeric suffixes
+		# represent transition order and cannot collide on version rollback.
+		prune=0
+		while [ "$prune" -lt "$index" ]; do
+			if [ "$prune" -le $((index - 2)) ] && [ -d "$state/backup-$prune" ]; then
+				rm -rf "$state/backup-$prune" || fail_closed backup-prune
+			fi
+			prune=$((prune + 1))
+		done
+	fi
+fi
+
+[ -d "$upper" ] && [ -d "$work" ] || fail_closed upper-work-validation
+
+seed_persistent_dir() {{
+	source_dir="$1"
+	target_dir="$2"
+	[ -d "$source_dir" ] && [ ! -L "$source_dir" ] || return 1
+	if [ ! -e "$target_dir" ] || {{ [ -d "$target_dir" ] && [ ! -L "$target_dir" ] && [ -z "$(ls -A "$target_dir")" ]; }}; then
+		mkdir -p "$target_dir" || return 1
+		cp -R "$source_dir"/. "$target_dir"/ || return 1
+	fi
+	[ -d "$target_dir" ] && [ ! -L "$target_dir" ]
+}}
+seed_persistent_dir /home /mnt/data/home || fail_closed home-seed
+seed_persistent_dir /root /mnt/data/root || fail_closed root-seed
+mount --bind /mnt/data/home /home || fail_closed home-bind
+mount --bind /mnt/data/root /root || fail_closed root-bind
+
+mount -t overlay overlay -o lowerdir=/etc,upperdir="$upper",workdir="$work" /etc || fail_closed etc-overlay-mount
 exec {SBIN_INIT_NAME}

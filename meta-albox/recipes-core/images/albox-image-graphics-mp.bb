@@ -7,6 +7,11 @@ IMAGE_INSTALL:append:solovox-z8pro = " sgc-examples"
 IMAGE_FEATURES += "read-only-rootfs overlayfs-etc"
 IMAGE_FEATURES:remove = "package-management"
 
+# Bump this token for every MP p1 release. It identifies the configuration
+# schema represented by the lower /etc; it is deliberately explicit rather
+# than inferred from DISTRO_VERSION.
+ALBOX_MP_GENERATION = "1"
+
 # The kernel has no initramfs, so it cannot resolve a filesystem LABEL for /
 # while mounting the root filesystem. Keep the stable PARTUUID for root there.
 OVERLAYFS_ETC_MOUNT_POINT = "/etc"
@@ -22,6 +27,17 @@ SRC_URI:append = " file://overlayfs-etc-preinit.sh.in"
 ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_read_only_rootfs;"
 
 albox_mp_read_only_rootfs() {
+	if [ -z "${ALBOX_MP_GENERATION}" ]; then
+		bbfatal "ALBOX_MP_GENERATION must be set for MP images"
+	fi
+	case "${ALBOX_MP_GENERATION}" in
+		*[!A-Za-z0-9._-]*|"") bbfatal "ALBOX_MP_GENERATION must be a safe token" ;;
+	esac
+	install -d ${IMAGE_ROOTFS}${sysconfdir}
+	printf '%s\n' "${ALBOX_MP_GENERATION}" > ${IMAGE_ROOTFS}${sysconfdir}/albox-mp-generation
+	install -d ${IMAGE_ROOTFS}/home ${IMAGE_ROOTFS}/root
+	chmod 755 ${IMAGE_ROOTFS}/home
+	chmod 700 ${IMAGE_ROOTFS}/root
 	# The class template is mode 1: this wrapper runs before BusyBox init.
 	install -d ${IMAGE_ROOTFS}${sysconfdir}/default
 	if [ -f ${IMAGE_ROOTFS}${sysconfdir}/fstab ]; then
