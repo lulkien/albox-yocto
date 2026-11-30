@@ -1,0 +1,131 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          grow-data
+# Required-Start:    checkroot
+# Should-Start:
+# Required-Stop:
+# Default-Start:     S
+# Default-Stop:
+# Short-Description: Grow the data partition to fill the card
+### END INIT INFO
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+log() {
+	echo "grow-data: $*" >&2
+}
+
+mount_data() {
+	target=$1
+	if busybox mount -o rw,nodev,nosuid "$target" /mnt/data 2>/dev/null; then
+		return 0
+	fi
+	if busybox mount -o remount,rw,nodev,nosuid /mnt/data 2>/dev/null; then
+		return 0
+	fi
+	log "cannot mount $target on /mnt/data"
+	return 1
+}
+
+fail() {
+	log "$*"
+	if [ -n "$dev" ]; then
+		mount_data "$dev" || true
+	else
+		mount_data LABEL=data || true
+	fi
+	exit 1
+}
+
+mdev -s
+
+dev=$(busybox blkid | sed -n 's/^\([^:]*\):.*LABEL="data".*/\1/p' | head -n 1)
+if [ -z "$dev" ]; then
+	fail "no device with LABEL=data found"
+fi
+
+part=$(basename "$dev")
+partno=$(cat "/sys/class/block/$part/partition" 2>/dev/null)
+case "$partno" in
+	''|*[!0-9]*)
+		fail "cannot read partition number for $dev"
+		;;
+esac
+if [ "$partno" -lt 1 ] || [ "$partno" -gt 4 ]; then
+	fail "invalid partition number $partno for $dev"
+fi
+
+diskdir=$(readlink -f "/sys/class/block/$part/..")
+disk=$(basename "$diskdir")
+if [ ! -r "/sys/class/block/$part/start" ] || [ ! -r "/sys/class/block/$part/size" ] || [ ! -r "/sys/class/block/$disk/size" ]; then
+	fail "cannot read partition geometry for $dev"
+fi
+
+start=$(cat "/sys/class/block/$part/start")
+psize=$(cat "/sys/class/block/$part/size")
+dsize=$(cat "/sys/class/block/$disk/size")
+last=$((dsize - 1))
+
+table_bounds() {
+	busybox fdisk -l -u "/dev/$disk" 2>/dev/null |
+		busybox awk -v dev="$dev" '$1 == dev && NF >= 9 { print $(NF-5), $(NF-4); exit }'
+}
+
+bounds=$(table_bounds)
+set -- $bounds
+table_start=$1
+table_end=$2
+if [ -z "$table_start" ] || [ -z "$table_end" ]; then
+	fail "cannot read on-disk partition table for /dev/$disk"
+fi
+if [ "$table_start" != "$start" ]; then
+	fail "on-disk start $table_start differs from kernel start $start for $part"
+fi
+
+if [ "$table_end" -lt "$last" ]; then
+	log "growing $part from $table_end to $last sectors"
+	umount /mnt/data 2>/dev/null || true
+	fdisk_rc=0
+	printf 'd\n%s\nn\np\n%s\n%s\n%s\nw\n' "$partno" "$partno" "$table_start" "$last" |
+		busybox fdisk -u "/dev/$disk" >/dev/null 2>&1 || fdisk_rc=$?
+
+	bounds=$(table_bounds)
+	set -- $bounds
+	newstart=$1
+	newend=$2
+	if [ "$newstart" != "$table_start" ] || [ "$newend" != "$last" ]; then
+		fail "fdisk exit $fdisk_rc left $part at ${newend:-unknown} instead of $last; not rebooting"
+	fi
+	sync
+	log "partition table now $newstart..$newend; rebooting"
+	exec reboot -f
+fi
+
+blocks=$(busybox dd if="$dev" bs=1 skip=1028 count=4 2>/dev/null | busybox od -D | busybox awk 'NR == 1 { print ($2 + 0); exit }')
+log2=$(busybox dd if="$dev" bs=1 skip=1048 count=1 2>/dev/null | busybox od -D | busybox awk 'NR == 1 { print ($2 + 0); exit }')
+case "${blocks}x${log2}" in
+	x*|*x|*[!0-9x]*)
+		fail "cannot parse ext4 superblock size from $dev"
+		;;
+esac
+if [ "$blocks" -eq 0 ] || [ "$log2" -gt 6 ]; then
+	fail "invalid ext4 superblock size from $dev"
+fi
+fsbytes=$(( blocks * (1024 << log2) ))
+pbytes=$(( psize * 512 ))
+
+if [ "$fsbytes" -lt "$((pbytes - 1048576))" ]; then
+	log "resizing $dev filesystem from $fsbytes to $pbytes bytes"
+	umount /mnt/data 2>/dev/null || true
+	if ! resize2fs -f "$dev"; then
+		fail "resize2fs failed on $dev"
+	fi
+	sync
+else
+	log "$dev filesystem already fills $part ($fsbytes bytes)"
+fi
+
+mount_data "$dev" || exit 1
+
+log "data ready on $dev"
+exit 0

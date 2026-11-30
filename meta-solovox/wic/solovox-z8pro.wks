@@ -6,5 +6,5 @@
 # user data and grows to the card end at first boot (grow-data initscript).
 part u-boot --source rawcopy --sourceparams="file=u-boot-sunxi-with-spl.bin" --no-table --align 8
 part / --source rootfs --fstype=ext4 --label rootfs --active --align 1024 --fixed-size 1024M --fsuuid 9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90
-part /mnt/data --fstype=ext4 --label data --align 1024 --size 256M --use-label --fsoptions "defaults,nodev,nosuid" --fspassno 2
+part /mnt/data --fstype=ext4 --label data --align 1024 --size 256M --use-label --fsoptions "noauto,nodev,nosuid" --fspassno 2
 bootloader --ptable msdos
