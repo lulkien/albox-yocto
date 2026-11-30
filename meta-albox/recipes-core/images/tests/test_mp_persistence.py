@@ -10,7 +10,9 @@ import subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[4]
 TEMPLATE = ROOT / "meta-albox/recipes-core/images/files/overlayfs-etc-preinit.sh.in"
 RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
-SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T557")
+FSTAB = ROOT / "meta-solovox/recipes-core/base-files/files/fstab"
+WKS = ROOT / "meta-solovox/wic/solovox-z8pro.wks"
+SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T556")
 
 
 def render():
@@ -93,7 +95,7 @@ def seed_case(name, lower="g1", applied="g1", journal=None, missing_p2=False, em
     (fakebin / "blkid").write_text(
         "#!/bin/sh\n"
         "if [ \"$1\" = -L ]; then [ \"${T557_MISSING_P2:-0}\" = 0 ] || exit 1; [ \"${T557_EMPTY_P2_LABEL:-0}\" = 0 ] || exit 0; echo /dev/fake-data; "
-        "else [ \"${T557_MISSING_P2:-0}\" = 0 ] || exit 0; echo '/dev/fake-data: LABEL=\"data\"'; fi\n"
+        "else [ \"${T557_MISSING_P2:-0}\" = 0 ] || exit 0; echo '/dev/fake-data: LABEL=\"data\"'; [ \"${T556_DUPLICATE_DATA_LABEL:-0}\" = 0 ] || echo '/dev/fake-data2: LABEL=\"data\"'; fi\n"
     )
     (fakebin / "mdev").write_text("#!/bin/sh\nexit 0\n")
     (fakebin / "mkdir").write_text(
@@ -239,6 +241,17 @@ def main():
     assert not list(state.glob("backup-*"))
     print("PASS same-generation (settings survive; no backup created)")
 
+    fstab = FSTAB.read_text()
+    assert "LABEL=rootfs / ext4 noatime,errors=remount-ro 0 1" in fstab
+    assert "LABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2" in fstab
+    assert "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90" not in fstab
+    wks = WKS.read_text()
+    assert "--label rootfs" in wks and "--fsuuid 9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90" in wks
+    mp_root_line = re.sub(r"^[^ ]* / ext4 .*", "LABEL=rootfs / ext4 ro,noatime,errors=remount-ro 0 0", fstab.splitlines()[0])
+    assert mp_root_line == "LABEL=rootfs / ext4 ro,noatime,errors=remount-ro 0 0"
+    assert "LABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2" in fstab
+    print("PASS fstab labels (rootfs/data source entries; MP root remount rule preserves data entry)")
+
     p, _, data, state, _ = run("changed-generation", lower="g2", applied="g1")
     assert "INIT_REACHED" in p.stdout
     assert not (state / "upper/settings").exists()
@@ -276,6 +289,10 @@ def main():
 
     p, root, _, _, _ = run("missing-p2", missing_p2=True)
     assert_fail_closed(p, root, "data-label-resolution")
+    p, root, _, _, env = run("duplicate-p2-label")
+    env["T556_DUPLICATE_DATA_LABEL"] = "1"
+    p = subprocess.run(["/bin/sh", str(SCRATCH / "duplicate-p2-label/preinit.sh")], env=env, capture_output=True, text=True, timeout=5)
+    assert_fail_closed(p, root, "data-label-duplicate")
     p, root, _, _, env = run("p2-mount-failure")
     env["T557_FAIL_DATA_MOUNT"] = "1"
     p = subprocess.run(["/bin/sh", str(SCRATCH / "p2-mount-failure/preinit.sh")], env=env, capture_output=True, text=True, timeout=5)
