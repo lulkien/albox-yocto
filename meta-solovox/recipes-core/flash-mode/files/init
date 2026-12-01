@@ -3,6 +3,8 @@ set -u
 
 LIB=${ALBOX_LIB:-/usr/sbin/albox-flash-lib.sh}
 . "$LIB"
+WRITER=${ALBOX_WRITER:-/usr/sbin/albox-flash-writer.sh}
+. "$WRITER"
 
 PROC=${ALBOX_PROC:-/proc}
 SYSFS=${ALBOX_SYSFS:-/sys}
@@ -24,10 +26,11 @@ P1_BAK=
 NEW=
 BMAP=
 BMAP_ZERO=
+RANGES=
 DISK_IDS=
 DHCP_ATTEMPTS=${ALBOX_DHCP_ATTEMPTS:-3}
 
-echo "ALBOX flash init: C2 pre-write path"
+echo "ALBOX flash init: C3 p1 writer"
 
 park() {
 	echo "PARKED"
@@ -38,6 +41,13 @@ park() {
 cleanup() {
 	[ -z "$NEW" ] || [ ! -e "$NEW" ] || rm -f "$NEW"
 	[ -z "$BMAP" ] || [ ! -e "$BMAP" ] || rm -f "$BMAP" "$BMAP_ZERO"
+	[ -z "$RANGES" ] || [ ! -e "$RANGES" ] || rm -f "$RANGES"
+	for stage in wget gunzip dd extra; do
+		[ ! -e "$WORK/${stage}.status" ] || rm -f "$WORK/${stage}.status"
+	done
+	[ ! -e "$WORK/write.step" ] || rm -f "$WORK/write.step"
+	[ ! -e "$WORK/dd.log" ] || rm -f "$WORK/dd.log"
+	[ ! -e "$WORK/extra.log" ] || rm -f "$WORK/extra.log"
 }
 trap cleanup EXIT INT TERM
 
@@ -54,6 +64,13 @@ h2() {
 	echo "H2 boot config on p1 may be damaged; in a reader copy extlinux.conf.bak over extlinux.conf or flash the full wic"
 	park
 	exit 91
+}
+
+h3() {
+	echo "H3: step=$1"
+	echo "H3 p1 write or verification failed; in a reader flash the full wic (SPL and p2 are not updated by flash mode)"
+	park
+	exit 92
 }
 
 partition_devices() {
@@ -243,6 +260,15 @@ wget -q -O "$BMAP" "$(bmap_url_for "$FLASH_URL")" || restore_and_reboot "http-fa
 fetched=$(bmap_validate "$BMAP" "$BMAP_ZERO") || restore_and_reboot "invalid-bmap"
 [ "$fetched" = "$FLASH_BMAP" ] || restore_and_reboot "bmap-checksum-mismatch"
 
-echo "PREWRITE-HANDOFF: bmap verified; C2 stops before any p1 write"
-park
-exit 0
+RANGES="$WORK/albox-flash-$$.ranges"
+bmap_ranges_file "$BMAP" "$RANGES" || restore_and_reboot "invalid-bmap-ranges"
+
+echo "WRITE: streaming p1 from $FLASH_URL"
+if write_p1 "$FLASH_URL" "$P1" "$WORK" && verify_p1 "$P1" "$RANGES" "$WORK"; then
+	echo "WRITE-OK: p1 checksums, gaps, LABEL and UUID verified"
+	echo "REBOOT-REQUEST"
+	reboot
+	exit 0
+fi
+step=$(cat "$WORK/write.step" 2>/dev/null) || step=unknown
+h3 "$step"

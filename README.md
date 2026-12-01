@@ -96,6 +96,55 @@ image. `DEPLOY_DIR_IMAGE` is sstate-managed and keeps only the latest build of
 each image, so an older URL can become 404 after a rebuild. Fetch and verify
 the bmap and image pair before arming an update.
 
+## Flash a Solovox p1 update
+
+On the board, arm a timestamped artifact from the image server, then reboot into
+the `flash` extlinux label:
+
+```sh
+albox-flash http://10.21.50.2:8080/solovox-z8pro/<timestamped>.p1img.gz
+albox-flash --status
+albox-flash --cancel
+```
+
+Arming validates the URL stamp and the bmap checksum, and binds the update to
+the boot disk's mmC CID. It does not write the disk. On a read-only root it
+briefly remounts read-write for the extlinux edit and restores read-only.
+
+Flash mode identifies the disk by CID, never trusts the kernel mmc number, and
+checks p1's PARTUUID, label, size and mounts before doing anything. It streams
+the whole 1 GiB p1 through `wget | gunzip | dd`, then verifies every mapped
+range, every gap and the ext4 label/UUID before requesting a reboot. The MBR,
+SPL at 8 KiB and p2 are never opened. The console reports one outcome:
+
+- `WRITE-OK` then `REBOOT-REQUEST`: p1 matches the image. On the next boot the
+  build stamp must match the timestamp in the armed URL.
+- `R:` then `REBOOT-REQUEST`: a pre-write failure restored `extlinux.conf.bak`
+  and rebooted; no image was written.
+- `H1:` no writes, no reboot. The target was unsafe; the next power-on enters
+  flash mode again. Remove an extra card and power-cycle, or in a reader copy
+  `extlinux.conf.bak` over `extlinux.conf` and restore `DEFAULT bsp`.
+- `H2:` no reboot. The boot-config restore was interrupted; boot config on p1
+  may be damaged. Use the reader recovery above.
+- `H3:` no reboot or restore. The image stream, write or read-back failed;
+  reflash the full WIC in a reader. p1 may be partially written; SPL and p2
+  are untouched.
+
+Without a card, the proof script builds a disposable WIC-layout loop disk with
+an armed ext4 p1 and a sentinel p2, runs all five outcomes in a privileged
+container, and byte-compares p1, `[0, 1 MiB)` and p2:
+
+```sh
+python3 meta-solovox/recipes-core/flash-mode/tests/test_flash_writer_loop.py \
+  --wic tmp/deploy/images/solovox-z8pro/<timestamped>.wic \
+  --p1img tmp/deploy/images/solovox-z8pro/<timestamped>.p1img.gz \
+  --bmap tmp/deploy/images/solovox-z8pro/<timestamped>.p1img.bmap
+```
+
+The final real-board check is manual: write a file to p2, arm and flash an
+update, boot the new image, then confirm the build stamp matches and the p2
+file is still present.
+
 ## Machine and BSP details
 
 The Solovox machine config selects the Cortex-A53 tuning, Ophub's pinned 6.18.53 BSP
