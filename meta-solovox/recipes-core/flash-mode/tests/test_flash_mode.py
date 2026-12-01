@@ -3,6 +3,7 @@ import hashlib
 import os
 import pathlib
 import pty
+import re
 import shutil
 import subprocess
 import unittest
@@ -22,6 +23,7 @@ CID = "1234567890abcdef1234567890abcdef"
 OTHER_CID = "fedcba0987654321fedcba0987654321"
 PARTUUID = "abcd1234-01"
 IMAGE_SIZE = 1073741824
+FIXTURE_SHA256 = "81f37deb06c974421c6bd91d361472865b05cb0c74fd53235f65c7d6f3ee31de"
 FLASH_APPEND = "  APPEND console=ttyS0,115200 console=tty0 panic=30 clk_ignore_unused\n"
 PROMPT = "Reboot now and flash? [y/N]"
 ARMED_HINT = (
@@ -274,12 +276,25 @@ printf 'sleep %s\\n' "$*" >> "$ALBOX_TRACE"
     "dd": """#!/bin/sh
 printf 'dd %s\\n' "$*" >> "$ALBOX_TRACE"
 out=
+in=
+skip=
 for arg in "$@"; do
-  case "$arg" in of=*) out=${arg#of=} ;; esac
+  case "$arg" in
+    of=*) out=${arg#of=} ;;
+    if=*) in=${arg#if=} ;;
+    skip=*) skip=${arg#skip=} ;;
+  esac
 done
 case "${T562_DD:-stub}" in
   stub) exit 99 ;;
   real) exec /bin/dd "$@" ;;
+  busybox) exec /usr/bin/busybox dd "$@" ;;
+  gap-read-error)
+    case "$in:$skip" in
+      *p1:1) printf 'dd: reading: Input/output error\\n' >&2; exit 1 ;;
+    esac
+    exec /usr/bin/busybox dd "$@"
+    ;;
   fail-after-write)
     /bin/dd "$@" || exit $?
     exit 1
@@ -306,7 +321,56 @@ case "${T562_GUNZIP:-real}" in
     [ -z "${T562_IMAGE_FILE:-}" ] || cat "$T562_IMAGE_FILE"
     [ -z "${T562_EXTRA:-}" ] || printf '%s' "$T562_EXTRA"
     ;;
+  throttle)
+    exec /usr/bin/python3 "$ALBOX_THROTTLE_HELPER" "$T562_IMAGE_FILE" "$T562_THROTTLE_LOG"
+    ;;
 esac
+""",
+    "head": """#!/bin/sh
+printf 'head %s\\n' "$*" >> "$ALBOX_TRACE"
+exec /usr/bin/busybox head "$@"
+""",
+    "tee": """#!/bin/sh
+printf 'tee %s\\n' "$*" >> "$ALBOX_TRACE"
+exec /usr/bin/busybox tee "$@"
+""",
+    "wc": """#!/bin/sh
+printf 'wc %s\\n' "$*" >> "$ALBOX_TRACE"
+exec /usr/bin/busybox wc "$@"
+""",
+    "mkfifo": """#!/bin/sh
+printf 'mkfifo %s\\n' "$*" >> "$ALBOX_TRACE"
+exec /usr/bin/busybox mkfifo "$@"
+""",
+    "throttle-gunzip": """#!/usr/bin/python3
+import os
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+source_path, log_path = sys.argv[1:3]
+delivered = 0
+with open(source_path, "rb") as source:
+    while True:
+        size = 1024 if delivered < 65536 else 1 << 20
+        chunk = source.read(size)
+        if not chunk:
+            break
+        view = memoryview(chunk)
+        while view:
+            try:
+                written = os.write(1, view)
+            except BrokenPipeError:
+                with open(log_path, "w") as log:
+                    log.write(str(delivered))
+                sys.exit(0)
+            delivered += written
+            view = view[written:]
+        if delivered <= 65536:
+            time.sleep(0.02)
+with open(log_path, "w") as log:
+    log.write(str(delivered))
 """,
     "awk": """#!/bin/sh
 printf 'awk %s\\n' "$*" >> "$ALBOX_TRACE"
@@ -430,6 +494,8 @@ def make_case(name, **options):
             "T562_GUNZIP": options.get("gunzip", "real"),
             "T562_SHORT_BYTES": str(options.get("short_bytes", 0)),
             "T562_EXTRA": options.get("extra", ""),
+            "T562_THROTTLE_LOG": str(case / "throttled-bytes"),
+            "ALBOX_THROTTLE_HELPER": str(case / "bin/throttle-gunzip"),
             "T562_FAIL_FLUSH": "1" if options.get("fail_flush") else "0",
             "T562_WGET_ROOTFS_FAIL": "1" if options.get("wget_rootfs_fail") else "0",
             "T562_LABEL_AFTER_DD": "1" if options.get("label_after_dd") else "0",
@@ -518,10 +584,17 @@ class FlashModeTest(unittest.TestCase):
     def output(self, result):
         return result.stdout + result.stderr
 
+    def detail(self, result, prefix):
+        for line in self.output(result).splitlines():
+            if line.startswith(prefix + " detail:"):
+                return line
+        self.fail("missing %s detail in %s" % (prefix, self.output(result)))
+
     def writer_case(self, name, writer_options=None, **options):
         options.setdefault("dd", "plain")
         options.setdefault("gunzip", "cat")
         case = make_case(name, **options)
+        self.addCleanup(shutil.rmtree, case["path"], ignore_errors=True)
         return case, prepare_writer(case, **(writer_options or {}))
 
     def assert_no_writes(self, lines, allow_rw_attempt=False):
@@ -868,6 +941,42 @@ class FlashModeTest(unittest.TestCase):
         self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), sha256_file(case["image"]))
         print("PASS writer streams exact 1 GiB, verifies ranges/gaps/label/UUID and reboots")
 
+    def test_full_stream_with_short_pipe_reads_is_exact_for_busybox_dd(self):
+        case, checksum = self.writer_case("writer-short-reads", dd="busybox", gunzip="throttle")
+        image = pathlib.Path(case["image"])
+        self.assertEqual(image.stat().st_size, IMAGE_SIZE)
+        self.assertEqual(sha256_file(image), FIXTURE_SHA256)
+        p2 = case["path"] / "dev/mmcblk0p2"
+        before = p2.read_bytes()
+        result = run(case, INIT)
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("WRITE-OK", output, output)
+        self.assertNotIn("H3:", output, output)
+        self.assertIn("REBOOT-REQUEST", output, output)
+        delivered = int((case["path"] / "throttled-bytes").read_text())
+        self.assertEqual(delivered, IMAGE_SIZE, output)
+        self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), FIXTURE_SHA256)
+        self.assertEqual(p2.read_bytes(), before)
+        self.assertIn("head -c %d" % IMAGE_SIZE, "\n".join(trace(case)))
+        print("PASS throttled complete 1 GiB stream is exact through BusyBox head + dd with p2 untouched")
+
+    def test_gap_read_error_fails_closed_with_offset_diagnostics(self):
+        case, checksum = self.writer_case("writer-gap-read-error", dd="gap-read-error")
+        result = run(case, INIT)
+        output = self.output(result)
+        self.assertEqual(result.returncode, 92, output)
+        self.assertIn("H3: step=gap", output, output)
+        detail = self.detail(result, "H3")
+        for fragment in ("first=1", "count=8191", "nonzero=0", "read_error=yes"):
+            self.assertIn(fragment, detail, output)
+        self.assertNotIn("REBOOT-REQUEST", output, output)
+        lines = trace(case)
+        self.assertLess(trace_index(lines, "reboot "), 0, lines)
+        self.assertLess(trace_index(lines, "cp "), 0, lines)
+        self.assertLess(trace_index(lines, "mv "), 0, lines)
+        print("PASS gap dd read error fails closed and reports first block, count and read error")
+
     def test_init_selects_armed_cid_with_duplicate_identities(self):
         case, checksum = self.writer_case("init-cid")
         result = run(case, INIT)
@@ -940,6 +1049,18 @@ class FlashModeTest(unittest.TestCase):
             "foreign-partuuid-mount": {"mounts": ["PARTUUID=abcd1234-01 /mnt/backups ext4 ro 0 0"]},
             "rw-mount-failure": {"http": "404", "fail_rw": 1},
         }
+        details = {
+            "missing-cid": "expected=cid actual=" + "0" * 32,
+            "wrong-label": "actual=data expected=rootfs",
+            "missing-backup": "expected=readable",
+            "untrustworthy-backup": "rc=1",
+            "ro-mount-failure": "rc=1",
+            "preflight-umount-failure": "rc=1",
+            "foreign-mount": "observed=mounted expected=none",
+            "foreign-label-mount": "observed=mounted expected=none",
+            "foreign-partuuid-mount": "observed=mounted expected=none",
+            "rw-mount-failure": "rc=1",
+        }
         for name, options in scenarios.items():
             with self.subTest(name=name):
                 case = make_case("h1-" + name, **options)
@@ -947,6 +1068,7 @@ class FlashModeTest(unittest.TestCase):
                 result = run(case, INIT)
                 self.assertEqual(result.returncode, 90, self.output(result))
                 self.assertIn("H1:", result.stdout, name)
+                self.assertIn(details[name], self.detail(result, "H1"), name)
                 self.assertIn("next power-on re-enters flash mode", result.stdout, name)
                 self.assertNotIn("REBOOT-REQUEST", result.stdout, name)
                 self.assert_no_writes(trace(case), allow_rw_attempt=(name == "rw-mount-failure"))
@@ -958,6 +1080,7 @@ class FlashModeTest(unittest.TestCase):
         result = run(duplicate, INIT)
         self.assertEqual(result.returncode, 90, self.output(result))
         self.assertIn("H1: armed CID matched 2 disks", result.stdout)
+        self.assertIn("found=2 expected=1", self.detail(result, "H1"))
         self.assert_no_writes(trace(duplicate))
         self.assertEqual(snapshot(duplicate), before)
         print("PASS H1 missing/duplicate CID, wrong label, backup/mount failures and foreign mounts are zero-write")
@@ -1007,6 +1130,11 @@ exit 0
                 result = run(case, INIT)
                 self.assertEqual(result.returncode, 91, self.output(result))
                 self.assertIn("H2: step=" + name, result.stdout, name)
+                detail = self.detail(result, "H2")
+                if name == "compare":
+                    self.assertIn("expected=identical actual=mismatch", detail, name)
+                else:
+                    self.assertIn("rc=1", detail, name)
                 self.assertNotIn("REBOOT-REQUEST", result.stdout, name)
                 self.assertNotIn("dd ", "\n".join(trace(case)))
                 if name == "compare":
@@ -1021,19 +1149,25 @@ exit 0
 
     def test_writer_stream_failures_halt_without_restore(self):
         scenarios = (
-            ("short", {"gunzip": "prefix", "short_bytes": 4096 * 100}, "stream-size"),
-            ("overlong", {"extra": "OVERLONG-BYTES"}, "stream-overlong"),
-            ("wget", {"wget_rootfs_fail": 1}, "wget"),
-            ("gunzip", {"gunzip": "fail"}, "gunzip"),
-            ("dd", {"dd": "fail-after-write"}, "dd"),
-            ("flush", {"fail_flush": 1}, "flushbufs"),
+            ("short", {"gunzip": "prefix", "short_bytes": 4096 * 100}, "stream-size", "expected=%d" % IMAGE_SIZE),
+            ("overlong", {"extra": "OVERLONG-BYTES"}, "stream-overlong", "expected=0"),
+            ("wget", {"wget_rootfs_fail": 1}, "wget", "wget=1"),
+            ("gunzip", {"gunzip": "fail"}, "gunzip", "gunzip=1"),
+            ("dd", {"dd": "fail-after-write"}, "dd", "dd=1"),
+            ("flush", {"fail_flush": 1}, "flushbufs", "rc=1"),
         )
-        for name, options, step in scenarios:
+        for name, options, step, detail_fragment in scenarios:
             with self.subTest(name=name):
                 case, checksum = self.writer_case("writer-" + name, **options)
                 result = run(case, INIT)
                 self.assertEqual(result.returncode, 92, self.output(result))
                 self.assertIn("H3: step=" + step, result.stdout, name)
+                detail = self.detail(result, "H3")
+                self.assertIn(detail_fragment, detail, name)
+                if name == "overlong":
+                    counted = re.search(r"stream_bytes=(\d+)", detail)
+                    self.assertIsNotNone(counted, detail)
+                    self.assertGreater(int(counted.group(1)), IMAGE_SIZE, detail)
                 self.assertIn("flash the full wic", result.stdout, name)
                 self.assertNotIn("REBOOT-REQUEST", result.stdout, name)
                 self.assertNotIn("R:", result.stdout, name)
@@ -1046,15 +1180,16 @@ exit 0
 
     def test_writer_filesystem_guard_halts_after_write(self):
         scenarios = (
-            ("label", {"label_after_dd": 1}),
-            ("uuid", {"uuid": "11111111-2222-4333-8444-555555555555"}),
+            ("label", {"label_after_dd": 1}, "label=data expected_label=rootfs"),
+            ("uuid", {"uuid": "11111111-2222-4333-8444-555555555555"}, "expected_uuid=9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"),
         )
-        for name, options in scenarios:
+        for name, options, detail_fragment in scenarios:
             with self.subTest(name=name):
                 case, checksum = self.writer_case("writer-fs-" + name, **options)
                 result = run(case, INIT)
                 self.assertEqual(result.returncode, 92, self.output(result))
                 self.assertIn("H3: step=filesystem", result.stdout, name)
+                self.assertIn(detail_fragment, self.detail(result, "H3"), name)
                 self.assertIn("flash the full wic", result.stdout, name)
                 self.assertNotIn("REBOOT-REQUEST", result.stdout, name)
                 self.assertNotIn("R:", result.stdout, name)
@@ -1098,16 +1233,18 @@ exit 0
         gap_blocks = WRITER_BLOCKS + ((8, b"GAP-BLOCK"),)
         trailing_blocks = WRITER_BLOCKS + ((262143, b"TRAILING-BLOCK"),)
         scenarios = (
-            ("range", {"body": writer_bmap(WRITER_RANGES, bad_range)}, "range"),
-            ("gap", {"blocks": gap_blocks}, "gap"),
-            ("trailing-gap", {"blocks": trailing_blocks}, "gap"),
+            ("range", {"body": writer_bmap(WRITER_RANGES, bad_range)}, "range",
+             "first=0 last=0 expected=%s actual=" % ("b" * 64)),
+            ("gap", {"blocks": gap_blocks}, "gap", "first=1 count=8191 nonzero="),
+            ("trailing-gap", {"blocks": trailing_blocks}, "gap", "first=200001 count=62143 nonzero="),
         )
-        for name, writer_options, step in scenarios:
+        for name, writer_options, step, detail_fragment in scenarios:
             with self.subTest(name=name):
                 case, checksum = self.writer_case("writer-corrupt-" + name, writer_options=writer_options)
                 result = run(case, INIT)
                 self.assertEqual(result.returncode, 92, self.output(result))
                 self.assertIn("H3: step=" + step, result.stdout, name)
+                self.assertIn(detail_fragment, self.detail(result, "H3"), name)
                 self.assertNotIn("REBOOT-REQUEST", result.stdout, name)
                 lines = trace(case)
                 self.assertLess(trace_index(lines, "cp "), 0, lines)
@@ -1182,9 +1319,12 @@ exit 0
             "usr/bin/wget": "/bin/busybox.nosuid",
             "bin/gunzip": "/bin/busybox.nosuid",
             "bin/dd": "/bin/busybox.nosuid",
+            "usr/bin/head": "/bin/busybox.nosuid",
+            "usr/bin/tee": "/bin/busybox.nosuid",
+            "usr/bin/mkfifo": "/bin/busybox.nosuid",
+            "usr/bin/wc": "/bin/busybox.nosuid",
             "usr/bin/sha256sum": "/bin/busybox.nosuid",
             "usr/bin/tr": "/bin/busybox.nosuid",
-            "usr/bin/wc": "/bin/busybox.nosuid",
             "bin/sed": "/bin/busybox.nosuid",
             "bin/grep": "/bin/busybox.nosuid",
             "bin/sync": "/bin/busybox.nosuid",

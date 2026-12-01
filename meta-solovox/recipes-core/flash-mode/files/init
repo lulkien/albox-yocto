@@ -42,17 +42,18 @@ cleanup() {
 	[ -z "$NEW" ] || [ ! -e "$NEW" ] || rm -f "$NEW"
 	[ -z "$BMAP" ] || [ ! -e "$BMAP" ] || rm -f "$BMAP" "$BMAP_ZERO"
 	[ -z "$RANGES" ] || [ ! -e "$RANGES" ] || rm -f "$RANGES"
-	for stage in wget gunzip dd extra; do
+	for stage in wget gunzip tee wc head dd extra; do
 		[ ! -e "$WORK/${stage}.status" ] || rm -f "$WORK/${stage}.status"
 	done
-	[ ! -e "$WORK/write.step" ] || rm -f "$WORK/write.step"
-	[ ! -e "$WORK/dd.log" ] || rm -f "$WORK/dd.log"
-	[ ! -e "$WORK/extra.log" ] || rm -f "$WORK/extra.log"
+	for file in write.step write.detail dd.log extra.log gap.log gap.rc tee.log stream.size albox-flash-stream.fifo; do
+		[ ! -e "$WORK/$file" ] || rm -f "$WORK/$file"
+	done
 }
 trap cleanup EXIT INT TERM
 
 h1() {
 	echo "H1: $1"
+	echo "H1 detail: ${2:-none}"
 	echo "H1 armed-cid=${FLASH_CID:-unknown} found-cids=${FOUND_CIDS:-none}"
 	echo "H1 next power-on re-enters flash mode; remove an extra card and power-cycle, or in a reader copy extlinux.conf.bak over extlinux.conf and restore the unarmed DEFAULT bsp"
 	park
@@ -61,6 +62,7 @@ h1() {
 
 h2() {
 	echo "H2: step=$1"
+	echo "H2 detail: ${2:-none}"
 	echo "H2 boot config on p1 may be damaged; in a reader copy extlinux.conf.bak over extlinux.conf or flash the full wic"
 	park
 	exit 91
@@ -68,6 +70,7 @@ h2() {
 
 h3() {
 	echo "H3: step=$1"
+	echo "H3 detail: ${2:-none}"
 	echo "H3 p1 write or verification failed; in a reader flash the full wic (SPL and p2 are not updated by flash mode)"
 	park
 	exit 92
@@ -165,29 +168,30 @@ dhcp_lease() {
 
 restore_and_reboot() {
 	echo "R: $1"
-	mount -t ext4 -o rw "$P1" "$P1_MNT" || h1 "rw mount failed"
+	mount -t ext4 -o rw "$P1" "$P1_MNT" || h1 "rw mount failed" "rc=$?"
 	NEW="$P1_CONF.new"
-	cp "$P1_BAK" "$NEW" || h2 cp
-	sync || h2 sync-before-mv
-	mv "$NEW" "$P1_CONF" || h2 mv
+	cp "$P1_BAK" "$NEW" || h2 cp "rc=$?"
+	sync || h2 sync-before-mv "rc=$?"
+	mv "$NEW" "$P1_CONF" || h2 mv "rc=$?"
 	NEW=
-	sync || h2 sync-after-mv
-	cmp -s "$P1_CONF" "$P1_BAK" || h2 compare
-	umount "$P1_MNT" || h2 umount
+	sync || h2 sync-after-mv "rc=$?"
+	cmp -s "$P1_CONF" "$P1_BAK" || h2 compare "expected=identical actual=mismatch"
+	umount "$P1_MNT" || h2 umount "rc=$?"
 	echo "REBOOT-REQUEST"
 	reboot
 	exit 0
 }
 
-mount -t proc proc "$PROC" || h1 "proc mount failed"
-mount -t sysfs sysfs "$SYSFS" || h1 "sysfs mount failed"
-if ! awk '$2 == "/dev" { found = 1 } END { exit !found }' "$MOUNTS"; then
-	mount -t devtmpfs devtmpfs "$DEV" || h1 "devtmpfs mount failed"
-fi
-mkdir -p "$P1_MNT" || h1 "scratch mount point failed"
-mount -t tmpfs tmpfs "$P1_MNT" || h1 "scratch tmpfs failed"
+mount -t proc proc "$PROC" || h1 "proc mount failed" "rc=$?"
+mount -t sysfs sysfs "$SYSFS" || h1 "sysfs mount failed" "rc=$?"
+awk '$2 == "/dev" { found = 1 } END { exit !found }' "$MOUNTS" || {
+	rc=$?
+	mount -t devtmpfs devtmpfs "$DEV" || h1 "devtmpfs mount failed" "rc=$?"
+}
+mkdir -p "$P1_MNT" || h1 "scratch mount point failed" "rc=$?"
+mount -t tmpfs tmpfs "$P1_MNT" || h1 "scratch tmpfs failed" "rc=$?"
 
-cmdline=$(cat "$CMDLINE" 2>/dev/null) || h1 "cmdline read failed"
+cmdline=$(cat "$CMDLINE" 2>/dev/null) || h1 "cmdline read failed" "rc=$? file=$CMDLINE"
 set -f
 for token in $cmdline; do
 	case "$token" in
@@ -197,9 +201,9 @@ for token in $cmdline; do
 	esac
 done
 set +f
-url_ok "$FLASH_URL" || h1 "missing or unsafe flash_url"
-valid_hex64 "$FLASH_BMAP" || h1 "missing or invalid flash_bmap"
-valid_cid "$FLASH_CID" || h1 "missing or invalid flash_cid"
+url_ok "$FLASH_URL" || h1 "missing or unsafe flash_url" "expected=stamped-http-url actual=${FLASH_URL:-none}"
+valid_hex64 "$FLASH_BMAP" || h1 "missing or invalid flash_bmap" "expected=hex64 actual=${FLASH_BMAP:-none}"
+valid_cid "$FLASH_CID" || h1 "missing or invalid flash_cid" "expected=cid actual=${FLASH_CID:-none}"
 
 wait_count=0
 cid_count=0
@@ -222,40 +226,42 @@ while [ "$wait_count" -lt 10 ]; do
 	wait_count=$((wait_count + 1))
 	sleep 1
 done
-[ "$cid_count" -eq 1 ] || h1 "armed CID matched $cid_count disks"
+[ "$cid_count" -eq 1 ] || h1 "armed CID matched $cid_count disks" "found=$cid_count expected=1 disks=${FOUND_CIDS:-none}"
 P1="$DEV/${DISK}p1"
 if [ "$TEST_MODE" = 1 ]; then
-	[ -e "$P1" ] || h1 "p1 device node missing"
+	[ -e "$P1" ] || h1 "p1 device node missing" "device=$P1 expected=present"
 else
-	[ -b "$P1" ] || h1 "p1 device node missing"
+	[ -b "$P1" ] || h1 "p1 device node missing" "device=$P1 expected=block-device"
 fi
 
 partuuid=$(blkid -s PARTUUID -o value "$P1" 2>/dev/null | tr 'A-Z' 'a-z') || partuuid=
 label=$(blkid -p -s LABEL -o value "$P1" 2>/dev/null) || label=
 size=$(blockdev --getsize64 "$P1" 2>/dev/null) || size=
-[ "$partuuid" = abcd1234-01 ] || h1 "wrong p1 PARTUUID"
-[ "$label" = rootfs ] || h1 "wrong p1 LABEL"
-[ "$size" = "$ALBOX_IMAGE_SIZE" ] || h1 "wrong p1 size"
+[ "$partuuid" = abcd1234-01 ] || h1 "wrong p1 PARTUUID" "actual=${partuuid:-none} expected=abcd1234-01"
+[ "$label" = rootfs ] || h1 "wrong p1 LABEL" "actual=${label:-none} expected=rootfs"
+[ "$size" = "$ALBOX_IMAGE_SIZE" ] || h1 "wrong p1 size" "actual=${size:-none} expected=$ALBOX_IMAGE_SIZE"
 collect_disk_identities
-target_mounted && h1 "target disk already mounted"
+target_mounted && h1 "target disk already mounted" "observed=mounted expected=none"
 
-mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || h1 "ro,noload preflight mount failed"
+mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || h1 "ro,noload preflight mount failed" "rc=$? device=$P1"
 P1_CONF="$P1_MNT/boot/extlinux/extlinux.conf"
 P1_BAK="$P1_CONF.bak"
 if [ ! -f "$P1_BAK" ] || [ ! -r "$P1_BAK" ]; then
-	umount "$P1_MNT" || h1 "preflight umount failed"
-	h1 "backup missing or unreadable"
+	umount "$P1_MNT" || h1 "preflight umount failed" "rc=$?"
+	h1 "backup missing or unreadable" "file=$P1_BAK expected=readable"
 fi
-if ! config_is_unarmed "$P1_BAK"; then
-	umount "$P1_MNT" || h1 "preflight umount failed"
-	h1 "backup is not an unarmed baseline"
-fi
-if ! config_is_armed "$P1_CONF" "$FLASH_URL" "$FLASH_BMAP" "$FLASH_CID"; then
-	umount "$P1_MNT" || h1 "preflight umount failed"
-	h1 "armed config does not match cmdline"
-fi
-umount "$P1_MNT" || h1 "preflight umount failed"
-target_mounted && h1 "target still mounted after preflight"
+config_is_unarmed "$P1_BAK" || {
+	rc=$?
+	umount "$P1_MNT" || h1 "preflight umount failed" "rc=$?"
+	h1 "backup is not an unarmed baseline" "rc=$rc file=$P1_BAK expected=unarmed"
+}
+config_is_armed "$P1_CONF" "$FLASH_URL" "$FLASH_BMAP" "$FLASH_CID" || {
+	rc=$?
+	umount "$P1_MNT" || h1 "preflight umount failed" "rc=$?"
+	h1 "armed config does not match cmdline" "rc=$rc file=$P1_CONF expected=armed-match"
+}
+umount "$P1_MNT" || h1 "preflight umount failed" "rc=$?"
+target_mounted && h1 "target still mounted after preflight" "observed=mounted expected=none"
 dhcp_lease || restore_and_reboot "dhcp-no-lease"
 
 BMAP="$WORK/albox-flash-$$.bmap"
@@ -275,4 +281,5 @@ if write_p1 "$FLASH_URL" "$P1" "$WORK" && verify_p1 "$P1" "$RANGES" "$WORK"; the
 	exit 0
 fi
 step=$(cat "$WORK/write.step" 2>/dev/null) || step=unknown
-h3 "$step"
+detail=$(cat "$WORK/write.detail" 2>/dev/null) || detail=unknown
+h3 "$step" "$detail"
