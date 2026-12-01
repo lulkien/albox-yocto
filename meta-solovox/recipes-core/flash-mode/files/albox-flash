@@ -12,6 +12,8 @@ BAK="${CONF}.bak"
 NEW="${CONF}.new"
 WORK=${ALBOX_TMP:-/tmp}
 
+USAGE="usage: albox-flash <http-url> [--test] [--now] | --status | --cancel"
+
 DISK=
 CID=
 P1=
@@ -145,29 +147,101 @@ cancel() {
 	fi
 }
 
-case "${1:-}" in
+armed_hint() {
+	echo "ARMED: not rebooted"
+	echo "To flash: reboot"
+	echo "To disarm: albox-flash --cancel"
+}
+
+release_root_ro() {
+	[ "$RW_HELD" = 1 ] || return 0
+	if mount -o remount,ro /; then
+		RW_HELD=0
+		return 0
+	fi
+	echo "albox-flash: failed to restore read-only root" >&2
+	armed_hint
+	return 1
+}
+
+prompt_and_reboot() {
+	release_root_ro || return 1
+	if [ ! -t 0 ]; then
+		armed_hint
+		return 0
+	fi
+	printf 'Reboot now and flash? [y/N]'
+	answer=
+	if ! IFS= read -r answer; then
+		printf '\n'
+		armed_hint
+		return 0
+	fi
+	printf '\n'
+	case "$answer" in
+		y|Y) ;;
+		*) armed_hint; return 0 ;;
+	esac
+	if ! sync; then
+		echo "albox-flash: sync before reboot failed" >&2
+		armed_hint
+		return 1
+	fi
+	if ! reboot; then
+		echo "albox-flash: reboot failed" >&2
+		armed_hint
+		return 1
+	fi
+}
+
+URL_ARG=
+TEST_ONLY=0
+NOW=0
+MODE=
+
+for arg do
+	case "$arg" in
+		--status|--cancel)
+			[ -z "$MODE" ] || die "$USAGE"
+			MODE=$arg
+			;;
+		--test)
+			[ "$TEST_ONLY" = 0 ] || die "$USAGE"
+			TEST_ONLY=1
+			;;
+		--now)
+			[ "$NOW" = 0 ] || die "$USAGE"
+			NOW=1
+			;;
+		-*)
+			die "unknown option: $arg"
+			;;
+		*)
+			[ -z "$URL_ARG" ] || die "too many arguments"
+			URL_ARG=$arg
+			;;
+	esac
+done
+
+case "$MODE" in
 	--status)
-		[ "$#" -eq 1 ] || die "--status takes no URL"
+		[ "$NOW" = 0 ] && [ "$TEST_ONLY" = 0 ] || die "$USAGE"
+		[ -z "$URL_ARG" ] || die "--status takes no URL"
 		status
+		exit 0
 		;;
 	--cancel)
-		[ "$#" -eq 1 ] || die "--cancel takes no URL"
+		[ "$NOW" = 0 ] && [ "$TEST_ONLY" = 0 ] || die "$USAGE"
+		[ -z "$URL_ARG" ] || die "--cancel takes no URL"
 		cancel
-		;;
-	--test)
-		[ "$#" -eq 2 ] || die "--test needs one URL"
-		arm "$2" 1
-		;;
-	'')
-		die "usage: albox-flash <http-url> [--test] | --status | --cancel"
-		;;
-	*)
-		[ "$#" -le 2 ] || die "too many arguments"
-		if [ "$#" -eq 2 ]; then
-			[ "$2" = "--test" ] || die "unknown option: $2"
-			arm "$1" 1
-		else
-			arm "$1" 0
-		fi
+		exit 0
 		;;
 esac
+
+[ -n "$URL_ARG" ] || die "$USAGE"
+[ "$NOW" = 0 ] || [ "$TEST_ONLY" = 0 ] || die "usage: --now cannot be used with --test"
+
+arm "$URL_ARG" "$TEST_ONLY"
+if [ "$NOW" = 1 ]; then
+	prompt_and_reboot
+fi

@@ -103,13 +103,23 @@ the `flash` extlinux label:
 
 ```sh
 albox-flash http://10.21.50.2:8080/solovox-z8pro/<timestamped>.rootfs.gz
+albox-flash --now http://10.21.50.2:8080/solovox-z8pro/<timestamped>.rootfs.gz
 albox-flash --status
 albox-flash --cancel
 ```
 
+`--now` can follow the URL as well as precede it.
+
 Arming validates the URL stamp and the bmap checksum, and binds the update to
 the boot disk's mmC CID. It does not write the disk. On a read-only root it
 briefly remounts read-write for the extlinux edit and restores read-only.
+
+With `--now`, arming completes before the console asks `Reboot now and flash?
+[y/N]`. Only an interactive `y` syncs and reboots into flash mode. An empty
+answer, `n`, EOF, non-interactive stdin, a failed arm, or a failed reboot leaves
+the board ARMED and prints the next steps: `reboot` to flash, or
+`albox-flash --cancel` to disarm. `--now` is rejected with `--test`, `--status`
+and `--cancel`, so dry runs and those modes keep their existing behavior.
 
 Flash mode identifies the disk by CID, never trusts the kernel mmc number, and
 checks p1's PARTUUID, label, size and mounts before doing anything. It streams

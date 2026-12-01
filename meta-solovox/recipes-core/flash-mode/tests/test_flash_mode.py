@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import os
 import pathlib
+import pty
 import shutil
 import subprocess
 import unittest
@@ -22,6 +23,12 @@ OTHER_CID = "fedcba0987654321fedcba0987654321"
 PARTUUID = "abcd1234-01"
 IMAGE_SIZE = 1073741824
 FLASH_APPEND = "  APPEND console=ttyS0,115200 console=tty0 panic=30 clk_ignore_unused\n"
+PROMPT = "Reboot now and flash? [y/N]"
+ARMED_HINT = (
+    "ARMED: not rebooted",
+    "To flash: reboot",
+    "To disarm: albox-flash --cancel",
+)
 
 UNARMED = (
     "DEFAULT bsp\n"
@@ -222,6 +229,7 @@ printf '%s\\n' "${T561_ROOT_SOURCE:-/dev/mmcblk0p2}"
 printf 'mount %s\\n' "$*" >> "$ALBOX_TRACE"
 case "$*" in
   *'ro,noload'*) [ "${T561_FAIL_RO:-0}" = 0 ] || exit 1 ;;
+  *'remount,ro'*) [ "${T572_FAIL_REMOUNT_RO:-0}" = 0 ] || exit 1 ;;
   *'remount,rw'*) [ "${T561_FAIL_REMOUNT_RW:-0}" = 0 ] || exit 1 ;;
   *'-o rw'*) [ "${T561_FAIL_RW:-0}" = 0 ] || exit 1 ;;
 esac
@@ -247,10 +255,18 @@ exec /bin/mv "$@"
 """,
     "sync": """#!/bin/sh
 printf 'sync %s\\n' "$*" >> "$ALBOX_TRACE"
+if [ -n "${T572_FAIL_SYNC_CALL:-}" ]; then
+  count=0
+  [ -f "$T572_SYNC_COUNT" ] && read count < "$T572_SYNC_COUNT"
+  count=$((count + 1))
+  printf '%s\\n' "$count" > "$T572_SYNC_COUNT"
+  [ "$count" -eq "$T572_FAIL_SYNC_CALL" ] && exit 1
+fi
 [ "${T561_FAIL_SYNC:-0}" = 0 ] || exit 1
 """,
     "reboot": """#!/bin/sh
 printf 'reboot %s\\n' "$*" >> "$ALBOX_TRACE"
+[ "${T572_REBOOT_FAIL:-0}" = 0 ] || exit 1
 """,
     "sleep": """#!/bin/sh
 printf 'sleep %s\\n' "$*" >> "$ALBOX_TRACE"
@@ -417,6 +433,10 @@ def make_case(name, **options):
             "T562_FAIL_FLUSH": "1" if options.get("fail_flush") else "0",
             "T562_WGET_ROOTFS_FAIL": "1" if options.get("wget_rootfs_fail") else "0",
             "T562_LABEL_AFTER_DD": "1" if options.get("label_after_dd") else "0",
+            "T572_FAIL_REMOUNT_RO": "1" if options.get("fail_remount_ro") else "0",
+            "T572_FAIL_SYNC_CALL": "",
+            "T572_REBOOT_FAIL": "1" if options.get("reboot_fail") else "0",
+            "T572_SYNC_COUNT": str(case / "sync-count"),
         }
     )
     return {
@@ -430,15 +450,47 @@ def make_case(name, **options):
     }
 
 
-def run(case, script, *args):
+def run(case, script, *args, stdin=None):
     return subprocess.run(
         ["/bin/sh", str(script), *args],
         env=case["env"],
         cwd=str(case["path"]),
+        input=stdin,
         capture_output=True,
         text=True,
         timeout=15,
     )
+
+
+def run_pty(case, script, *args, answer=None, eof=False):
+    master, slave = pty.openpty()
+    process = None
+    try:
+        process = subprocess.Popen(
+            ["/bin/sh", str(script), *args],
+            env=case["env"],
+            cwd=str(case["path"]),
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        os.close(slave)
+        slave = None
+        if eof:
+            os.write(master, b"\x04")
+        elif answer is not None:
+            os.write(master, answer.encode())
+        out, err = process.communicate(timeout=15)
+        return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
 
 
 def trace(case):
@@ -519,6 +571,157 @@ class FlashModeTest(unittest.TestCase):
         self.assertFalse(case["bak"].exists())
         self.assertEqual(run(case, ALBOX_FLASH, "--status").stdout.strip(), "state=unarmed")
         print("PASS dev arm/status/cancel byte-exact round trip and --test no changes")
+
+    def assert_armed_and_hinted(self, case, result, tty=True):
+        output = self.output(result)
+        self.assertEqual(case["conf"].read_bytes(), case["path"].joinpath("expected-armed").read_bytes(), output)
+        self.assertEqual(case["bak"].read_bytes(), UNARMED.encode(), output)
+        lines = trace(case)
+        self.assertNotIn("reboot ", "\n".join(lines), lines)
+        self.assertEqual(len([line for line in lines if line.startswith("sync ")]), 2, lines)
+        for hint in ARMED_HINT:
+            self.assertIn(hint, output, output)
+        if tty:
+            self.assertIn(PROMPT, output, output)
+        else:
+            self.assertNotIn(PROMPT, output, output)
+
+    def test_now_y_on_tty_arms_then_syncs_and_reboots_once(self):
+        case = make_case("now-yes", mp=True)
+        result = run_pty(case, ALBOX_FLASH, "--now", URL, answer="y\n")
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("ARMED url=%s bmap=%s cid=%s" % (URL, BMAP_CHECKSUM, CID), output)
+        self.assertIn(PROMPT, output, output)
+        self.assertLess(output.index("ARMED "), output.index(PROMPT), output)
+        for hint in ARMED_HINT:
+            self.assertNotIn(hint, output, output)
+        self.assertEqual(case["conf"].read_bytes(), case["path"].joinpath("expected-armed").read_bytes())
+        self.assertEqual(case["bak"].read_bytes(), UNARMED.encode())
+        lines = trace(case)
+        syncs = [index for index, line in enumerate(lines) if line.startswith("sync ")]
+        reboots = [index for index, line in enumerate(lines) if line.startswith("reboot ")]
+        rw = trace_index(lines, "mount -o remount,rw /")
+        ro = trace_index(lines, "mount -o remount,ro /")
+        self.assertEqual(len(syncs), 3, lines)
+        self.assertEqual(len(reboots), 1, lines)
+        self.assertGreater(rw, -1, lines)
+        self.assertGreater(ro, syncs[1], lines)
+        self.assertGreater(syncs[2], ro, lines)
+        self.assertGreater(reboots[0], syncs[2], lines)
+        print("PASS --now y: arm and ro release precede prompt, one post-prompt sync and one reboot")
+
+    def test_now_refusals_leave_board_armed_without_reboot(self):
+        for name, answer, options in (
+            ("n", "n\n", {"mp": True}),
+            ("empty", "\n", {}),
+            ("eof", None, {}),
+            ("other", "yes\n", {}),
+        ):
+            with self.subTest(name=name):
+                case = make_case("now-" + name, **options)
+                result = run_pty(case, ALBOX_FLASH, "--now", URL, answer=answer, eof=answer is None)
+                self.assertEqual(result.returncode, 0, self.output(result))
+                self.assert_armed_and_hinted(case, result)
+
+        piped = make_case("now-pipe-y")
+        result = run(piped, ALBOX_FLASH, URL, "--now", stdin="y\n")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assert_armed_and_hinted(piped, result, tty=False)
+        print("PASS --now n/empty/EOF/other/non-tty: armed with reboot and cancel hint, no reboot")
+
+    def test_now_failed_arm_never_prompts_or_reboots(self):
+        bad_url = "http://10.21.50.2:8080/no-stamp.rootfs.gz"
+        for name, url, options in (
+            ("bad-url", bad_url, {}),
+            ("wrong-partuuid", URL, {"partuuid": "deadbeef-01"}),
+        ):
+            with self.subTest(name=name):
+                case = make_case("now-fail-" + name, **options)
+                result = run_pty(case, ALBOX_FLASH, "--now", url, answer="y\n")
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertNotIn(PROMPT, output, output)
+                self.assertNotIn("reboot ", "\n".join(trace(case)), trace(case))
+                self.assertEqual(case["conf"].read_bytes(), UNARMED.encode())
+                self.assertFalse(case["bak"].exists())
+        print("PASS --now with failed arm: no prompt and no reboot on bad URL or PARTUUID mismatch")
+
+    def test_now_failure_paths_keep_armed_state(self):
+        remount = make_case("now-remount-fail", mp=True, fail_remount_ro=True)
+        result = run_pty(remount, ALBOX_FLASH, "--now", URL, answer="y\n")
+        output = self.output(result)
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("failed to restore read-only root", output, output)
+        self.assertNotIn(PROMPT, output, output)
+        self.assertNotIn("reboot ", "\n".join(trace(remount)), trace(remount))
+        for hint in ARMED_HINT:
+            self.assertIn(hint, output, output)
+        self.assertEqual(remount["conf"].read_bytes(), remount["path"].joinpath("expected-armed").read_bytes())
+
+        sync = make_case("now-sync-fail")
+        sync["env"]["T572_FAIL_SYNC_CALL"] = "3"
+        result = run_pty(sync, ALBOX_FLASH, "--now", URL, answer="y\n")
+        output = self.output(result)
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("sync before reboot failed", output, output)
+        self.assertIn(PROMPT, output, output)
+        self.assertNotIn("reboot ", "\n".join(trace(sync)), trace(sync))
+        self.assertEqual(len([line for line in trace(sync) if line.startswith("sync ")]), 3, trace(sync))
+        for hint in ARMED_HINT:
+            self.assertIn(hint, output, output)
+        self.assertEqual(sync["conf"].read_bytes(), sync["path"].joinpath("expected-armed").read_bytes())
+
+        reboot = make_case("now-reboot-fail", reboot_fail=True)
+        result = run_pty(reboot, ALBOX_FLASH, "--now", URL, answer="y\n")
+        output = self.output(result)
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("reboot failed", output, output)
+        self.assertEqual(len([line for line in trace(reboot) if line.startswith("reboot ")]), 1, trace(reboot))
+        for hint in ARMED_HINT:
+            self.assertIn(hint, output, output)
+        self.assertEqual(reboot["conf"].read_bytes(), reboot["path"].joinpath("expected-armed").read_bytes())
+        print("PASS --now remount/sync/reboot failures keep armed config and never complete a reboot")
+
+    def test_now_argument_forms_and_dry_run(self):
+        case = make_case("now-url-first")
+        result = run(case, ALBOX_FLASH, URL, "--now", stdin="n\n")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assert_armed_and_hinted(case, result, tty=False)
+
+        usage = run(case, ALBOX_FLASH, "--now")
+        self.assertNotEqual(usage.returncode, 0, self.output(usage))
+        self.assertIn("usage:", self.output(usage))
+        self.assertIn("[--now]", self.output(usage))
+        self.assertNotIn("reboot ", "\n".join(trace(case)), trace(case))
+
+        dry = make_case("now-test-conflict")
+        before = snapshot(dry)
+        result = run(dry, ALBOX_FLASH, "--test", URL, "--now", stdin="y\n")
+        self.assertNotEqual(result.returncode, 0, self.output(result))
+        self.assertIn("usage:", self.output(result))
+        self.assertNotIn(PROMPT, self.output(result))
+        self.assertEqual(snapshot(dry), before)
+        self.assertNotIn("reboot ", "\n".join(trace(dry)), trace(dry))
+
+        held = make_case("now-modes-conflict", armed=True)
+        before = snapshot(held)
+        result = run(held, ALBOX_FLASH, "--now", "--status")
+        self.assertNotEqual(result.returncode, 0, self.output(result))
+        self.assertNotIn("state=", self.output(result))
+        self.assertEqual(snapshot(held), before)
+        result = run(held, ALBOX_FLASH, "--now", "--cancel")
+        self.assertNotEqual(result.returncode, 0, self.output(result))
+        self.assertNotIn("CANCELLED", self.output(result))
+        self.assertEqual(snapshot(held), before)
+
+        plain = make_case("now-plain-url")
+        result = run(plain, ALBOX_FLASH, URL)
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("ARMED url=", result.stdout)
+        self.assertNotIn(PROMPT, self.output(result))
+        self.assertNotIn("reboot ", "\n".join(trace(plain)), trace(plain))
+        print("PASS --now argument forms, usage, dry-run/mode rejection and plain arm unchanged")
 
     def test_p1_partuuid_uses_partition_table_probe(self):
         case = make_case("real-blkid-arm")
