@@ -1,0 +1,5 @@
+# Solovox: the LABEL=data partition is mounted once, at /mnt/data, by
+# /etc/init.d/grow-data; mdev must not automount it under /run/media.
+case "$(blkid "/dev/$MDEV" 2>/dev/null)" in
+	*' LABEL="data"'*) MDEV_AUTOMOUNT=n ;;
+esac

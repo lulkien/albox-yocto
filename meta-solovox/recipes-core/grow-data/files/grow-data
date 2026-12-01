@@ -17,7 +17,7 @@ log() {
 
 mount_data() {
 	target=$1
-	if busybox mount -o rw,nodev,nosuid "$target" /mnt/data 2>/dev/null; then
+	if busybox mount -t ext4 -o rw,nodev,nosuid "$target" /mnt/data 2>/dev/null; then
 		return 0
 	fi
 	if busybox mount -o remount,rw,nodev,nosuid /mnt/data 2>/dev/null; then
@@ -84,7 +84,9 @@ fi
 
 if [ "$table_end" -lt "$last" ]; then
 	log "growing $part from $table_end to $last sectors"
-	umount /mnt/data 2>/dev/null || true
+	if grep -q ' /mnt/data ' /proc/mounts && ! umount /mnt/data; then
+		fail "cannot unmount /mnt/data before growing the partition table"
+	fi
 	fdisk_rc=0
 	printf 'd\n%s\nn\np\n%s\n%s\n%s\nw\n' "$partno" "$partno" "$table_start" "$last" |
 		busybox fdisk -u "/dev/$disk" >/dev/null 2>&1 || fdisk_rc=$?
@@ -98,7 +100,25 @@ if [ "$table_end" -lt "$last" ]; then
 	fi
 	sync
 	log "partition table now $newstart..$newend; rebooting"
-	exec reboot -f
+	# Backstop: an open, unfed watchdog resets the SoC if the restart hangs.
+	wd=
+	if { exec 3>/dev/watchdog; } 2>/dev/null; then wd=1; else log "no /dev/watchdog; rebooting without backstop"; fi
+	disarm() { if [ -n "$wd" ]; then printf V >&3; exec 3>&-; wd=; fi; }
+	if ! busybox mount -o remount,ro /; then
+		disarm
+		fail "cannot remount / read-only; not rebooting; table grown, next boot resizes"
+	fi
+	sync
+	reboot -f
+	rc=$?
+	# Only reached if the restart call failed.
+	if busybox mount -o remount,rw /; then
+		disarm
+		fail "reboot -f returned $rc; table grown, next boot resizes"
+	fi
+	log "reboot -f returned $rc and / is read-only; halting boot (watchdog/sysrq reset)"
+	echo b > /proc/sysrq-trigger 2>/dev/null
+	while :; do sleep 60; done
 fi
 
 blocks=$(busybox dd if="$dev" bs=1 skip=1028 count=4 2>/dev/null | busybox od -D | busybox awk 'NR == 1 { print ($2 + 0); exit }')
@@ -115,9 +135,13 @@ fsbytes=$(( blocks * (1024 << log2) ))
 pbytes=$(( psize * 512 ))
 
 if [ "$fsbytes" -lt "$((pbytes - 1048576))" ]; then
-	log "resizing $dev filesystem from $fsbytes to $pbytes bytes"
-	umount /mnt/data 2>/dev/null || true
-	if ! resize2fs -f "$dev"; then
+	log "resizing $dev filesystem from $fsbytes to $pbytes bytes online"
+	mount_data "$dev" || fail "cannot mount $dev for online resize"
+	data_src=$(busybox awk '$2 == "/mnt/data" { print $1; exit }' /proc/mounts)
+	if [ "$data_src" != "$dev" ]; then
+		fail "/mnt/data is mounted from ${data_src:-nothing}, not $dev; not resizing"
+	fi
+	if ! resize2fs "$dev"; then
 		fail "resize2fs failed on $dev"
 	fi
 	sync
