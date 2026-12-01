@@ -70,6 +70,32 @@ Alpine's main repositories are not a safe drop-in source for packages: they
 replace Yocto's `musl`, BusyBox, and OpenSSL with incompatible builds, which
 can make the board unbootable. Use packages built in this project.
 
+## Serve built images
+
+A systemd user unit serves `tmp/deploy/images/` read-only over HTTP. Install and
+start it from this repository on the host:
+
+```sh
+systemctl --user link "$PWD/scripts/yocto-images.service"
+systemctl --user daemon-reload
+systemctl --user enable --now yocto-images.service
+systemctl --user is-active yocto-images.service
+```
+
+Browse `http://10.21.50.2:8080/solovox-z8pro/` or download a file directly with
+`curl -sI http://10.21.50.2:8080/solovox-z8pro/<timestamped-name>`. The server
+binds `0.0.0.0:8080`, so it answers on the LAN via `enp6s0` and also on
+`tailscale0` and Docker bridge addresses when those networks are reachable.
+Port 8080 must be free before starting the unit.
+
+Use the timestamped artifact names (for example
+`albox-image-graphics-solovox-z8pro.rootfs-YYYYmmddHHMMSS.p1img.gz`), not the
+moving `.rootfs.wic` symlinks. Solovox builds publish `.p1img.gz` and
+`.p1img.bmap` beside the WIC; the bmap describes the uncompressed 1 GiB p1
+image. `DEPLOY_DIR_IMAGE` is sstate-managed and keeps only the latest build of
+each image, so an older URL can become 404 after a rebuild. Fetch and verify
+the bmap and image pair before arming an update.
+
 ## Machine and BSP details
 
 The Solovox machine config selects the Cortex-A53 tuning, Ophub's pinned 6.18.53 BSP
