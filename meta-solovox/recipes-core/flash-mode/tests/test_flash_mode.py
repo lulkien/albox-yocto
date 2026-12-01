@@ -14,7 +14,7 @@ WRITER = FILES / "albox-flash-writer.sh"
 EXTLINUX = ROOT / "meta-solovox/recipes-kernel/linux/files/extlinux.conf"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T561")
 
-URL = "http://10.21.50.2:8080/solovox-z8pro/albox-image-graphics-solovox-z8pro.rootfs-20261201001348.p1img.gz"
+URL = "http://10.21.50.2:8080/solovox-z8pro/albox-image-graphics-solovox-z8pro.rootfs-20261201001348.rootfs.gz"
 CID = "1234567890abcdef1234567890abcdef"
 OTHER_CID = "fedcba0987654321fedcba0987654321"
 PARTUUID = "abcd1234-01"
@@ -165,7 +165,7 @@ case "$url" in
       other) body="${T561_BMAP_OTHER}" ;;
       *) body="${T561_BMAP}" ;;
     esac ;;
-  *.p1img.gz)
+  *.rootfs.gz)
     [ -z "${T562_IMAGE_FILE:-}" ] || body="$T562_IMAGE_FILE" ;;
 esac
 if [ -n "$output" ] && [ "$output" != - ]; then
@@ -176,7 +176,7 @@ else
   printf 'image-stream\\n'
 fi
 case "$url" in
-  *.p1img.gz) [ "${T562_WGET_P1IMG_FAIL:-0}" = 0 ] || exit 1 ;;
+  *.rootfs.gz) [ "${T562_WGET_ROOTFS_FAIL:-0}" = 0 ] || exit 1 ;;
 esac
 """,
     "blkid": """#!/bin/sh
@@ -413,7 +413,7 @@ def make_case(name, **options):
             "T562_SHORT_BYTES": str(options.get("short_bytes", 0)),
             "T562_EXTRA": options.get("extra", ""),
             "T562_FAIL_FLUSH": "1" if options.get("fail_flush") else "0",
-            "T562_WGET_P1IMG_FAIL": "1" if options.get("wget_p1img_fail") else "0",
+            "T562_WGET_ROOTFS_FAIL": "1" if options.get("wget_rootfs_fail") else "0",
             "T562_LABEL_AFTER_DD": "1" if options.get("label_after_dd") else "0",
         }
     )
@@ -582,15 +582,19 @@ class FlashModeTest(unittest.TestCase):
         print("PASS MP arm/cancel remount rw then restore ro on every mutation")
 
     def test_bad_url_and_bmap_refuse_before_edit(self):
-        for name, args, env in (
-            ("bad-url", ["http://10.21.50.2:8080/no-stamp.p1img.gz"], {}),
-            ("unsafe-url", ["http://10.21.50.2:8080/a b-20261201001348.p1img.gz"], {}),
-            ("http-404", [URL], {"http": "404"}),
-            ("bad-bmap", [URL], {"bmap": "badchecksum"}),
+        for name, args, env, message in (
+            ("bad-url", ["http://10.21.50.2:8080/no-stamp.rootfs.gz"], {}, "unsafe or unstamped URL"),
+            ("unsafe-url", ["http://10.21.50.2:8080/a b-20261201001348.rootfs.gz"], {}, "unsafe or unstamped URL"),
+            ("old-suffix", ["http://10.21.50.2:8080/albox-image-graphics-solovox-z8pro.rootfs-20261201001348.p1img.gz"], {}, "unsafe or unstamped URL"),
+            ("http-404", [URL], {"http": "404"}, None),
+            ("bad-bmap", [URL], {"bmap": "badchecksum"}, None),
         ):
             case = make_case("refuse-" + name, **env)
             result = run(case, ALBOX_FLASH, *args)
             self.assertNotEqual(result.returncode, 0, name)
+            if message:
+                self.assertIn(message, self.output(result), name)
+                self.assertNotIn("wget ", "\n".join(trace(case)), name)
             self.assertEqual(case["conf"].read_bytes(), UNARMED.encode(), name)
             self.assertFalse(case["bak"].exists(), name)
             self.assert_no_writes(trace(case))
@@ -599,7 +603,7 @@ class FlashModeTest(unittest.TestCase):
         result = run(bad, ALBOX_FLASH, URL)
         self.assertNotEqual(result.returncode, 0, self.output(result))
         self.assertEqual(bad["conf"].read_bytes(), UNARMED.encode())
-        print("PASS malformed URL, 404 and invalid bmap refuse before any edit")
+        print("PASS malformed/old-suffix URL, 404 and invalid bmap refuse before any edit")
 
     def test_repeated_arm_and_stale_backup(self):
         case = make_case("repeat-arm", armed=True)
@@ -814,7 +818,7 @@ exit 0
         scenarios = (
             ("short", {"gunzip": "prefix", "short_bytes": 4096 * 100}, "stream-size"),
             ("overlong", {"extra": "OVERLONG-BYTES"}, "stream-overlong"),
-            ("wget", {"wget_p1img_fail": 1}, "wget"),
+            ("wget", {"wget_rootfs_fail": 1}, "wget"),
             ("gunzip", {"gunzip": "fail"}, "gunzip"),
             ("dd", {"dd": "fail-after-write"}, "dd"),
             ("flush", {"fail_flush": 1}, "flushbufs"),

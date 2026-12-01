@@ -53,7 +53,7 @@ set -u
 DISK=@DISK@
 SCENARIO=@SCENARIO@
 LOOP=@LOOP@
-P1IMG=@P1IMG@
+ROOTFS=@ROOTFS@
 URL=@URL@
 CHECKSUM=@CHECKSUM@
 LABEL=@LABEL@
@@ -201,7 +201,7 @@ cat "$OUT"
 MBR_AFTER=$(sha256_range "$DISK" 0 1)
 P2_AFTER=$(sha256_range "$DISK" 1025 256)
 P1_AFTER=$(sha256_device "${LOOP}p1")
-P1_EXPECTED=$(gunzip -c "$P1IMG" | sha256sum | awk '{print $1}')
+P1_EXPECTED=$(gunzip -c "$ROOTFS" | sha256sum | awk '{print $1}')
 echo "MBR_BEFORE=$MBR_BEFORE"
 echo "MBR_AFTER=$MBR_AFTER"
 echo "P2_BEFORE=$P2_BEFORE"
@@ -266,7 +266,7 @@ def runner_for(case, args, loop, served, url, checksum, label, conf, bak):
         "@DISK@": str(case / "disk.img"),
         "@SCENARIO@": args.scenario,
         "@LOOP@": loop,
-        "@P1IMG@": str(served / args.p1img.name),
+        "@ROOTFS@": str(served / args.rootfs.name),
         "@URL@": url,
         "@CHECKSUM@": checksum,
         "@LABEL@": label,
@@ -293,19 +293,19 @@ def runner_for(case, args, loop, served, url, checksum, label, conf, bak):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wic", required=True)
-    parser.add_argument("--p1img", required=True)
+    parser.add_argument("--rootfs", required=True)
     parser.add_argument("--bmap", required=True)
     args = parser.parse_args()
     wic = pathlib.Path(args.wic).resolve()
-    p1img = pathlib.Path(args.p1img).resolve()
+    rootfs = pathlib.Path(args.rootfs).resolve()
     bmap_path = pathlib.Path(args.bmap).resolve()
-    for path in (wic, p1img, bmap_path):
+    for path in (wic, rootfs, bmap_path):
         if not path.is_file():
             parser.error("missing artifact: %s" % path)
-    stamp = re.search(r"-(\d{14})\.p1img\.gz$", p1img.name)
+    stamp = re.search(r"-(\d{14})\.rootfs\.gz$", rootfs.name)
     if not stamp:
-        parser.error("p1img.gz name has no YYYYmmddHHMMSS stamp")
-    args.p1img = p1img
+        parser.error("rootfs.gz name has no YYYYmmddHHMMSS stamp")
+    args.rootfs = rootfs
 
     SCRATCH.mkdir(parents=True, exist_ok=True)
     serve_root = SCRATCH / "serve"
@@ -336,14 +336,14 @@ def main():
         case.mkdir(parents=True)
         served = serve_root / name
         served.mkdir(parents=True)
-        (served / p1img.name).symlink_to(p1img)
-        (served / (p1img.name.replace(".p1img.gz", ".p1img.bmap"))).write_text(bmap_text)
+        (served / rootfs.name).symlink_to(rootfs)
+        (served / (rootfs.name.replace(".rootfs.gz", ".rootfs.bmap"))).write_text(bmap_text)
         if name == "truncated":
-            with open(p1img, "rb") as source, open(served / "truncated.gz", "wb") as target:
+            with open(rootfs, "rb") as source, open(served / "truncated.gz", "wb") as target:
                 target.write(source.read(MIB))
-            (served / p1img.name).unlink()
-            (served / p1img.name).write_bytes((served / "truncated.gz").read_bytes())
-        url = "http://127.0.0.1:%d/%s/%s" % (port, name, p1img.name)
+            (served / rootfs.name).unlink()
+            (served / rootfs.name).write_bytes((served / "truncated.gz").read_bytes())
+        url = "http://127.0.0.1:%d/%s/%s" % (port, name, rootfs.name)
         make_disk(case / "disk.img", wic)
         args.scenario = name
         conf = case / "extlinux.conf"
@@ -398,7 +398,7 @@ def main():
         if not output.count("DETACHED=") or "DETACH_FAILED" in output:
             problems.append("loop not detached")
         if name == "success" and values.get("P1_MATCH") != "yes":
-            problems.append("p1 differs from decompressed p1img")
+            problems.append("p1 differs from decompressed rootfs")
         if name == "h1-guard" and values.get("P1_UNCHANGED") != "yes":
             problems.append("H1 changed p1")
         if name == "checksum-mismatch" and values.get("CONFIG_RESTORED") != "yes":

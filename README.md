@@ -89,9 +89,9 @@ binds `0.0.0.0:8080`, so it answers on the LAN via `enp6s0` and also on
 Port 8080 must be free before starting the unit.
 
 Use the timestamped artifact names (for example
-`albox-image-graphics-solovox-z8pro.rootfs-YYYYmmddHHMMSS.p1img.gz`), not the
-moving `.rootfs.wic` symlinks. Solovox builds publish `.p1img.gz` and
-`.p1img.bmap` beside the WIC; the bmap describes the uncompressed 1 GiB p1
+`albox-image-graphics-solovox-z8pro.rootfs-YYYYmmddHHMMSS.rootfs.gz`), not the
+moving `.rootfs.wic` symlinks. Solovox builds publish `.rootfs.gz` and
+`.rootfs.bmap` beside the WIC; the bmap describes the uncompressed 1 GiB p1
 image. `DEPLOY_DIR_IMAGE` is sstate-managed and keeps only the latest build of
 each image, so an older URL can become 404 after a rebuild. Fetch and verify
 the bmap and image pair before arming an update.
@@ -102,7 +102,7 @@ On the board, arm a timestamped artifact from the image server, then reboot into
 the `flash` extlinux label:
 
 ```sh
-albox-flash http://10.21.50.2:8080/solovox-z8pro/<timestamped>.p1img.gz
+albox-flash http://10.21.50.2:8080/solovox-z8pro/<timestamped>.rootfs.gz
 albox-flash --status
 albox-flash --cancel
 ```
@@ -137,8 +137,8 @@ container, and byte-compares p1, `[0, 1 MiB)` and p2:
 ```sh
 python3 meta-solovox/recipes-core/flash-mode/tests/test_flash_writer_loop.py \
   --wic tmp/deploy/images/solovox-z8pro/<timestamped>.wic \
-  --p1img tmp/deploy/images/solovox-z8pro/<timestamped>.p1img.gz \
-  --bmap tmp/deploy/images/solovox-z8pro/<timestamped>.p1img.bmap
+  --rootfs tmp/deploy/images/solovox-z8pro/<timestamped>.rootfs.gz \
+  --bmap tmp/deploy/images/solovox-z8pro/<timestamped>.rootfs.bmap
 ```
 
 The final real-board check is manual: write a file to p2, arm and flash an

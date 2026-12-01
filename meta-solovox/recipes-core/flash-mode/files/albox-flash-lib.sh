@@ -10,11 +10,11 @@ valid_cid() {
 }
 
 url_ok() {
-	printf '%s\n' "$1" | grep -Eq '^http://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]*-[0-9]{14}\.p1img\.gz$'
+	printf '%s\n' "$1" | grep -Eq '^http://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]*-[0-9]{14}\.rootfs\.gz$'
 }
 
 bmap_url_for() {
-	printf '%s\n' "${1%.p1img.gz}.p1img.bmap"
+	printf '%s\n' "${1%.rootfs.gz}.rootfs.bmap"
 }
 
 bmap_validate() {

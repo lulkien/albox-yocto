@@ -1,10 +1,10 @@
 # Extract the fixed 1 GiB root partition from the final Solovox WIC image.
 # The disk ID class patches the WIC first; this class never writes the WIC.
-IMAGE_TYPEDEP:p1img = "wic"
+IMAGE_TYPEDEP:rootfs = "wic"
 
-IMAGE_CMD:p1img () {
+IMAGE_CMD:rootfs () {
 	wic="${IMGDEPLOYDIR}/${IMAGE_NAME}.wic"
-	out="${IMGDEPLOYDIR}/${IMAGE_NAME}.p1img"
+	out="${IMGDEPLOYDIR}/${IMAGE_NAME}.rootfs"
 
 	[ -f "$wic" ] || bbfatal "Missing WIC image: $wic"
 
