@@ -91,7 +91,11 @@ $part"
 		[ "$resolved" = "$part" ] || DISK_IDS="$DISK_IDS
 $resolved"
 		for key in PARTUUID LABEL UUID; do
-			value=$(blkid -p -s "$key" -o value "$part" 2>/dev/null | tr 'A-Z' 'a-z') || continue
+			if [ "$key" = PARTUUID ]; then
+				value=$(blkid -s PARTUUID -o value "$part" 2>/dev/null | tr 'A-Z' 'a-z') || continue
+			else
+				value=$(blkid -p -s "$key" -o value "$part" 2>/dev/null | tr 'A-Z' 'a-z') || continue
+			fi
 			[ -n "$value" ] || continue
 			name=$(printf '%s\n' "$key" | tr 'A-Z' 'a-z')
 			DISK_IDS="$DISK_IDS
@@ -226,7 +230,7 @@ else
 	[ -b "$P1" ] || h1 "p1 device node missing"
 fi
 
-partuuid=$(blkid -p -s PARTUUID -o value "$P1" 2>/dev/null | tr 'A-Z' 'a-z') || partuuid=
+partuuid=$(blkid -s PARTUUID -o value "$P1" 2>/dev/null | tr 'A-Z' 'a-z') || partuuid=
 label=$(blkid -p -s LABEL -o value "$P1" 2>/dev/null) || label=
 size=$(blockdev --getsize64 "$P1" 2>/dev/null) || size=
 [ "$partuuid" = abcd1234-01 ] || h1 "wrong p1 PARTUUID"

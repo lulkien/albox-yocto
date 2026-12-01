@@ -139,7 +139,7 @@ esac
 case "$key" in
   PARTUUID)
     case "$*" in
-      *mmcblk0p1*) printf '%s\\n' "@PARTUUID@" ;;
+      "-s PARTUUID -o value /dev/mmcblk0p1") printf '%s\\n' "@PARTUUID@" ;;
     esac
     exit 0
     ;;

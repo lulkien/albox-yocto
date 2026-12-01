@@ -182,8 +182,14 @@ esac
     "blkid": """#!/bin/sh
 printf 'blkid %s\\n' "$*" >> "$ALBOX_TRACE"
 case "$*" in
-  *PARTUUID*) printf '%s\n' "${T561_PARTUUID:-abcd1234-01}" ;;
-  *LABEL*)
+  *PARTUUID*)
+    case " $* " in
+      *' -p '*) exit 0 ;;
+    esac
+    value=${T561_PARTUUID-abcd1234-01}
+    printf '%s\n' "$value"
+    ;;
+   *LABEL*)
     if [ "${T562_LABEL_AFTER_DD:-0}" = 1 ] && grep -q 'dd of=' "$ALBOX_TRACE"; then
       printf 'data\n'
     else
@@ -512,6 +518,54 @@ class FlashModeTest(unittest.TestCase):
         self.assertEqual(run(case, ALBOX_FLASH, "--status").stdout.strip(), "state=unarmed")
         print("PASS dev arm/status/cancel byte-exact round trip and --test no changes")
 
+    def test_p1_partuuid_uses_partition_table_probe(self):
+        case = make_case("real-blkid-arm")
+        before = snapshot(case)
+        result = run(case, ALBOX_FLASH, URL, "--test")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("TEST url=%s bmap=%s cid=%s" % (URL, BMAP_CHECKSUM, CID), result.stdout)
+        self.assertIn("blkid -s PARTUUID -o value " + str(case["path"] / "dev/mmcblk0p1"), trace(case))
+        self.assertNotIn("blkid -p -s PARTUUID", "\n".join(trace(case)))
+        self.assertEqual(snapshot(case), before)
+        self.assert_no_writes(trace(case))
+
+        for name, partuuid in (("empty", ""), ("wrong", "deadbeef-01")):
+            with self.subTest(name=name):
+                case = make_case("real-blkid-refuse-" + name, partuuid=partuuid)
+                before = snapshot(case)
+                result = run(case, ALBOX_FLASH, URL, "--test")
+                self.assertNotEqual(result.returncode, 0, self.output(result))
+                self.assertIn("p1 PARTUUID mismatch on mmcblk0", self.output(result))
+                self.assertEqual(snapshot(case), before)
+                self.assert_no_writes(trace(case))
+        print("PASS arm reads p1 PARTUUID from the partition table and refuses empty or wrong values")
+
+    def test_init_p1_partuuid_uses_partition_table_probe_without_write(self):
+        case, checksum = self.writer_case("real-blkid-init", http="404")
+        result = run(case, INIT)
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("R: http-failure", result.stdout)
+        self.assertNotIn("H1: wrong p1 PARTUUID", result.stdout)
+        lines = trace(case)
+        probe = "blkid -s PARTUUID -o value " + str(case["path"] / "dev/mmcblk0p1")
+        self.assertIn(probe, lines)
+        self.assertNotIn("blkid -p -s PARTUUID", "\n".join(lines))
+        self.assertLess(trace_index(lines, probe), trace_index(lines, "wget "))
+        self.assertNotIn("dd ", "\n".join(lines))
+        self.assert_restore_order(case)
+
+        for name, partuuid in (("empty", ""), ("wrong", "deadbeef-01")):
+            with self.subTest(name=name):
+                case, checksum = self.writer_case("real-blkid-h1-" + name, partuuid=partuuid, http="404")
+                before = snapshot(case)
+                result = run(case, INIT)
+                self.assertEqual(result.returncode, 90, self.output(result))
+                self.assertIn("H1: wrong p1 PARTUUID", result.stdout)
+                self.assertNotIn("REBOOT-REQUEST", result.stdout)
+                self.assert_no_writes(trace(case))
+                self.assertEqual(snapshot(case), before)
+        print("PASS init reads p1 PARTUUID from the partition table, writes nothing on HTTP failure, and halts on empty or wrong values")
+
     def test_mp_remount_discipline(self):
         case = make_case("arming-mp", mp=True)
         result = run(case, ALBOX_FLASH, URL)
@@ -611,10 +665,13 @@ class FlashModeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, self.output(result))
         self.assertIn("WRITE-OK", result.stdout)
         self.assertIn("/dev/mmcblk0p1", "\n".join(trace(case)))
-        partuuid_lines = [line for line in trace(case) if line.startswith("blkid -p -s PARTUUID")]
+        partuuid_lines = [line for line in trace(case) if line.startswith("blkid -s PARTUUID")]
         self.assertTrue(partuuid_lines, trace(case))
-        self.assertIn("/dev/mmcblk0p1", partuuid_lines[0])
-        self.assertNotIn("/dev/mmcblk1p1", "\n".join(partuuid_lines))
+        self.assertNotIn("blkid -p -s PARTUUID", "\n".join(trace(case)))
+        self.assertEqual(partuuid_lines[0], "blkid -s PARTUUID -o value " + str(case["path"] / "dev/mmcblk0p1"))
+        self.assertNotIn("blkid -s PARTUUID -o value " + str(case["path"] / "dev/mmcblk1p1"), partuuid_lines)
+        self.assertIn("dd of=" + str(case["path"] / "dev/mmcblk0p1"), "\n".join(trace(case)))
+        self.assertNotIn("dd of=" + str(case["path"] / "dev/mmcblk1p1"), "\n".join(trace(case)))
         print("PASS init selects the CID-bound disk among duplicate PARTUUID/LABEL disks")
 
     def test_init_dhcp_retries_before_fetch(self):
