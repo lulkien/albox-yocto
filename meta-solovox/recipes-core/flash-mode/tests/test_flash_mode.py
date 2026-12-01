@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import os
 import pathlib
@@ -13,6 +14,7 @@ LIB = FILES / "albox-flash-lib.sh"
 WRITER = FILES / "albox-flash-writer.sh"
 EXTLINUX = ROOT / "meta-solovox/recipes-kernel/linux/files/extlinux.conf"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T561")
+INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
 
 URL = "http://10.21.50.2:8080/solovox-z8pro/albox-image-graphics-solovox-z8pro.rootfs-20261201001348.rootfs.gz"
 CID = "1234567890abcdef1234567890abcdef"
@@ -909,6 +911,106 @@ exit 0
                 self.assertLess(trace_index(lines, "mv "), 0, lines)
                 self.assertNotIn("R:", result.stdout, name)
         print("PASS corrupted mapped range and non-zero intermediate/trailing gap exit 92 after write with no restore")
+
+    def initramfs_archive(self):
+        self.assertTrue(INITRAMFS.is_file(), "missing built initramfs: %s" % INITRAMFS)
+        with gzip.open(INITRAMFS, "rb") as source:
+            data = source.read()
+        result = subprocess.run(["cpio", "-itv"], input=data, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        entries = {}
+        for line in result.stdout.decode(errors="replace").splitlines():
+            fields = line.split()
+            if len(fields) < 9:
+                continue
+            name_field = fields[9:] if fields[0][0] in "bc" else fields[8:]
+            name, _, target = " ".join(name_field).partition(" -> ")
+            entries[name] = {"mode": fields[0], "line": line, "target": target}
+        return data, entries
+
+    def assert_archive_entry(self, entries, name, kind=None, executable=False):
+        self.assertTrue(name in entries, "missing %s in built initramfs" % name)
+        mode = entries[name]["mode"]
+        if kind:
+            self.assertEqual(mode[0], kind, "%s: %s" % (name, entries[name]["line"]))
+        if executable:
+            self.assertIn("x", mode[1:], "%s: %s" % (name, entries[name]["line"]))
+
+    def assert_archive_link(self, entries, name, target):
+        self.assertTrue(name in entries, "missing %s in built initramfs" % name)
+        self.assertEqual(entries[name]["target"], target, entries[name]["line"])
+
+    def assert_archive_device(self, entries, name, kind, major, minor):
+        self.assertTrue(name in entries, "missing %s in built initramfs" % name)
+        fields = entries[name]["line"].split()
+        self.assertEqual(fields[0][0], kind, entries[name]["line"])
+        self.assertEqual((fields[4], fields[5]), ("%d," % major, str(minor)), entries[name]["line"])
+
+    def initramfs_file(self, data, name):
+        result = subprocess.run(["cpio", "-i", "--to-stdout", name], input=data, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        return result.stdout.decode(errors="replace")
+
+    def test_built_initramfs_has_real_boot_root_and_dependencies(self):
+        data, entries = self.initramfs_archive()
+        for path in (
+            "proc", "sys", "dev", "tmp", "run", "etc", "bin", "sbin",
+            "usr/bin", "usr/sbin", "lib", "usr/share/udhcpc", "etc/udhcpc.d",
+        ):
+            self.assert_archive_entry(entries, path, kind="d")
+        for name, major, minor in (("dev/console", 5, 1), ("dev/null", 1, 3)):
+            self.assert_archive_device(entries, name, "c", major, minor)
+        self.assert_archive_entry(entries, "init", kind="-", executable=True)
+        for script in (
+            "usr/sbin/albox-flash-lib.sh",
+            "usr/sbin/albox-flash-writer.sh",
+            "usr/share/udhcpc/default.script",
+            "etc/udhcpc.d/50default",
+        ):
+            self.assert_archive_entry(entries, script, kind="-", executable=True)
+        applets = {
+            "bin/sh": "/bin/busybox.nosuid",
+            "bin/mount": "/bin/busybox.nosuid",
+            "bin/umount": "/bin/busybox.nosuid",
+            "usr/bin/awk": "/bin/busybox.nosuid",
+            "sbin/blkid": "/sbin/blkid.util-linux",
+            "sbin/blockdev": "/sbin/blockdev.util-linux",
+            "sbin/udhcpc": "/bin/busybox.nosuid",
+            "usr/bin/wget": "/bin/busybox.nosuid",
+            "bin/gunzip": "/bin/busybox.nosuid",
+            "bin/dd": "/bin/busybox.nosuid",
+            "usr/bin/sha256sum": "/bin/busybox.nosuid",
+            "usr/bin/tr": "/bin/busybox.nosuid",
+            "usr/bin/wc": "/bin/busybox.nosuid",
+            "bin/sed": "/bin/busybox.nosuid",
+            "bin/grep": "/bin/busybox.nosuid",
+            "bin/sync": "/bin/busybox.nosuid",
+            "sbin/reboot": "/bin/busybox.nosuid",
+            "bin/sleep": "/bin/busybox.nosuid",
+            "bin/mkdir": "/bin/busybox.nosuid",
+            "bin/cp": "/bin/busybox.nosuid",
+            "bin/mv": "/bin/busybox.nosuid",
+            "bin/rm": "/bin/busybox.nosuid",
+            "bin/cat": "/bin/busybox.nosuid",
+            "usr/bin/cmp": "/bin/busybox.nosuid",
+            "usr/bin/readlink": "/bin/busybox.nosuid",
+            "bin/run-parts": "/bin/busybox.nosuid",
+            "sbin/ip": "/bin/busybox.nosuid",
+        }
+        for name, target in applets.items():
+            self.assert_archive_link(entries, name, target)
+            self.assert_archive_entry(entries, target.lstrip("/"), kind="-", executable=True)
+        self.assert_archive_link(entries, "lib/ld-musl-aarch64.so.1", "../usr/lib/libc.so")
+        self.assert_archive_entry(entries, "usr/lib/libc.so", kind="-", executable=True)
+        self.assert_archive_link(entries, "lib/libblkid.so.1", "libblkid.so.1.1.0")
+        self.assert_archive_entry(entries, "lib/libblkid.so.1.1.0", kind="-", executable=True)
+        default_script = self.initramfs_file(data, "usr/share/udhcpc/default.script")
+        self.assertIn("run-parts", default_script)
+        self.assertIn("/etc/udhcpc.d", default_script)
+        dhcp_config = self.initramfs_file(data, "etc/udhcpc.d/50default")
+        for needle in ("/sbin/ip", "/proc/mounts", "/etc/resolv.conf"):
+            self.assertIn(needle, dhcp_config, needle)
+        print("PASS built initramfs: mount targets, console/null nodes, applets, loader and DHCP scripts")
 
     def test_extlinux_source_keeps_bsp_and_adds_flash(self):
         text = EXTLINUX.read_text()
