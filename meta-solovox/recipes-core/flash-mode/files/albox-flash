@@ -1,0 +1,173 @@
+#!/bin/sh
+set -u
+
+LIB=${ALBOX_LIB:-$(dirname "$0")/albox-flash-lib.sh}
+. "$LIB"
+
+SYSFS=${ALBOX_SYSFS:-/sys}
+PROC=${ALBOX_PROC:-/proc}
+DEV=${ALBOX_DEV:-/dev}
+CONF=${ALBOX_EXTLINUX:-/boot/extlinux/extlinux.conf}
+BAK="${CONF}.bak"
+NEW="${CONF}.new"
+WORK=${ALBOX_TMP:-/tmp}
+
+DISK=
+CID=
+P1=
+bm=
+RW_HELD=0
+
+die() {
+	echo "albox-flash: $*" >&2
+	exit 1
+}
+
+cleanup() {
+	[ -z "$NEW" ] || [ ! -e "$NEW" ] || rm -f "$NEW"
+	[ -z "$bm" ] || [ ! -e "$bm" ] || rm -f "$bm" "$bm.zero"
+	if [ "$RW_HELD" = 1 ]; then
+		mount -o remount,ro / || echo "albox-flash: failed to restore read-only root" >&2
+	fi
+}
+trap cleanup EXIT INT TERM
+
+root_is_ro() {
+	awk '$2 == "/" {
+		for (i = 4; i <= NF; i++) if ($i ~ /(^|,)ro(,|$)/) found = 1
+	}
+	END { exit !found }' "$PROC/mounts"
+}
+
+begin_mutation() {
+	if root_is_ro; then
+		mount -o remount,rw / || die "cannot remount root read-write"
+		RW_HELD=1
+	fi
+}
+
+resolve_root_disk() {
+	root_src=$(findmnt -no SOURCE / 2>/dev/null) || die "findmnt failed"
+	[ -n "$root_src" ] || die "no root device"
+	case "$root_src" in
+		/dev/root) root_src=$(readlink -f "$root_src" 2>/dev/null || printf '%s\n' "$root_src") ;;
+	esac
+	case "$root_src" in
+		/dev/*) ;;
+		*) die "unexpected root source: $root_src" ;;
+	esac
+	root_part=${root_src##*/}
+	for dir in "$SYSFS"/block/mmcblk*; do
+		[ -d "$dir" ] || continue
+		candidate=${dir##*/}
+		[ -e "$dir/$root_part" ] || continue
+		cid=$(tr -d '[:space:]' < "$dir/device/cid" 2>/dev/null) || cid=
+		[ -n "$cid" ] || continue
+		DISK=$candidate
+		CID=$cid
+		P1="$DEV/${candidate}p1"
+		partuuid=$(blkid -p -s PARTUUID -o value "$P1" 2>/dev/null | tr 'A-Z' 'a-z') || partuuid=
+		[ "$partuuid" = abcd1234-01 ] || die "p1 PARTUUID mismatch on $DISK"
+		label=$(blkid -p -s LABEL -o value "$P1" 2>/dev/null) || label=
+		[ "$label" = rootfs ] || die "p1 LABEL mismatch on $DISK"
+		return 0
+	done
+	die "root disk has no bound mmc CID"
+}
+
+fetch_bmap() {
+	url=$1
+	bmap_url=$(bmap_url_for "$url")
+	bm="$WORK/albox-flash-bmap.$$"
+	wget -q -O "$bm" "$bmap_url" || die "bmap fetch failed: $bmap_url"
+	checksum=$(bmap_validate "$bm" "$bm.zero") || die "invalid bmap: $bmap_url"
+}
+
+arm() {
+	url=$1
+	test_only=$2
+	url_ok "$url" || die "unsafe or unstamped URL: $url"
+	fetch_bmap "$url"
+	resolve_root_disk
+	config_is_unarmed "$CONF" || die "extlinux.conf is not in the clean unarmed state"
+	[ ! -e "$BAK" ] || die "unexpected backup: $BAK"
+	[ ! -e "$NEW" ] || die "unexpected staged file: $NEW"
+	if [ "$test_only" = 1 ]; then
+		echo "TEST url=$url bmap=$checksum cid=$CID"
+		return 0
+	fi
+	begin_mutation
+	cp "$CONF" "$BAK" || die "cannot save extlinux.conf.bak"
+	write_armed_config "$CONF" "$NEW" "$url" "$checksum" "$CID" || die "cannot stage armed config"
+	sync || die "sync before rename failed"
+	mv "$NEW" "$CONF" || die "rename of armed config failed"
+	NEW=
+	sync || die "sync after rename failed"
+	echo "ARMED url=$url bmap=$checksum cid=$CID"
+}
+
+status() {
+	if config_is_armed "$CONF"; then
+		url=$(config_read_param "$CONF" flash_url)
+		checksum=$(config_read_param "$CONF" flash_bmap)
+		cid=$(config_read_param "$CONF" flash_cid)
+		printf 'state=armed url=%s bmap=%s cid=%s\n' "$url" "$checksum" "$cid"
+	elif [ -e "$BAK" ]; then
+		if cmp -s "$BAK" "$CONF"; then
+			echo "state=stale-backup identical"
+		else
+			echo "state=stale-backup differs"
+		fi
+	else
+		echo "state=unarmed"
+	fi
+}
+
+cancel() {
+	if config_is_armed "$CONF"; then
+		[ -f "$BAK" ] && [ -r "$BAK" ] || die "armed state has no readable backup"
+		config_is_unarmed "$BAK" || die "backup is not an unarmed baseline"
+		begin_mutation
+		cp "$BAK" "$NEW" || die "cannot stage restored config"
+		sync || die "sync before restore rename failed"
+		mv "$NEW" "$CONF" || die "restore rename failed"
+		NEW=
+		sync || die "sync after restore rename failed"
+		rm -f "$BAK" || die "cannot remove backup"
+		echo "CANCELLED"
+	elif [ -e "$BAK" ]; then
+		cmp -s "$BAK" "$CONF" || die "stale backup differs from extlinux.conf; manual recovery required"
+		begin_mutation
+		rm -f "$BAK" || die "cannot remove stale backup"
+		echo "STALE-BACKUP-REMOVED"
+	else
+		die "not armed and no backup present"
+	fi
+}
+
+case "${1:-}" in
+	--status)
+		[ "$#" -eq 1 ] || die "--status takes no URL"
+		status
+		;;
+	--cancel)
+		[ "$#" -eq 1 ] || die "--cancel takes no URL"
+		cancel
+		;;
+	--test)
+		[ "$#" -eq 2 ] || die "--test needs one URL"
+		arm "$2" 1
+		;;
+	'')
+		die "usage: albox-flash <http-url> [--test] | --status | --cancel"
+		;;
+	*)
+		[ "$#" -le 2 ] || die "too many arguments"
+		if [ "$#" -eq 2 ]; then
+			[ "$2" = "--test" ] || die "unknown option: $2"
+			arm "$1" 1
+		else
+			arm "$1" 0
+		fi
+		;;
+esac

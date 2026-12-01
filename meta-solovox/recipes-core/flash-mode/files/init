@@ -1,0 +1,248 @@
+#!/bin/sh
+set -u
+
+LIB=${ALBOX_LIB:-/usr/sbin/albox-flash-lib.sh}
+. "$LIB"
+
+PROC=${ALBOX_PROC:-/proc}
+SYSFS=${ALBOX_SYSFS:-/sys}
+DEV=${ALBOX_DEV:-/dev}
+MOUNTS=${ALBOX_MOUNTS:-$PROC/mounts}
+CMDLINE=${ALBOX_CMDLINE:-$PROC/cmdline}
+P1_MNT=${ALBOX_P1_MNT:-/flash-p1}
+WORK=${ALBOX_TMP:-$P1_MNT}
+TEST_MODE=${ALBOX_TEST:-0}
+
+FLASH_URL=
+FLASH_BMAP=
+FLASH_CID=
+FOUND_CIDS=
+DISK=
+P1=
+P1_CONF=
+P1_BAK=
+NEW=
+BMAP=
+BMAP_ZERO=
+DISK_IDS=
+DHCP_ATTEMPTS=${ALBOX_DHCP_ATTEMPTS:-3}
+
+echo "ALBOX flash init: C2 pre-write path"
+
+park() {
+	echo "PARKED"
+	[ "$TEST_MODE" = 1 ] && return 0
+	while :; do sleep 3600; done
+}
+
+cleanup() {
+	[ -z "$NEW" ] || [ ! -e "$NEW" ] || rm -f "$NEW"
+	[ -z "$BMAP" ] || [ ! -e "$BMAP" ] || rm -f "$BMAP" "$BMAP_ZERO"
+}
+trap cleanup EXIT INT TERM
+
+h1() {
+	echo "H1: $1"
+	echo "H1 armed-cid=${FLASH_CID:-unknown} found-cids=${FOUND_CIDS:-none}"
+	echo "H1 next power-on re-enters flash mode; remove an extra card and power-cycle, or in a reader copy extlinux.conf.bak over extlinux.conf and restore the unarmed DEFAULT bsp"
+	park
+	exit 90
+}
+
+h2() {
+	echo "H2: step=$1"
+	echo "H2 boot config on p1 may be damaged; in a reader copy extlinux.conf.bak over extlinux.conf or flash the full wic"
+	park
+	exit 91
+}
+
+partition_devices() {
+	for dir in "$SYSFS"/block/"$DISK"/"$DISK"p* "$SYSFS"/block/"$DISK"/"$DISK"[0-9]*; do
+		[ -d "$dir" ] || continue
+		part=${dir##*/}
+		[ -e "$DEV/$part" ] || continue
+		printf '%s\n' "$DEV/$part"
+	done
+}
+
+collect_disk_identities() {
+	DISK_IDS=
+	for part in "$DEV/$DISK" $(partition_devices); do
+		DISK_IDS="$DISK_IDS
+$part"
+		resolved=$(readlink -f "$part" 2>/dev/null || printf '%s\n' "$part")
+		[ "$resolved" = "$part" ] || DISK_IDS="$DISK_IDS
+$resolved"
+		for key in PARTUUID LABEL UUID; do
+			value=$(blkid -p -s "$key" -o value "$part" 2>/dev/null | tr 'A-Z' 'a-z') || continue
+			[ -n "$value" ] || continue
+			name=$(printf '%s\n' "$key" | tr 'A-Z' 'a-z')
+			DISK_IDS="$DISK_IDS
+$name=$value"
+		done
+	done
+}
+
+target_mounted() {
+	while read -r source mountpoint rest; do
+		[ -n "$source" ] || continue
+		[ "$mountpoint" = / ] && continue
+		case "$source" in
+			/dev/*)
+				mapped="$DEV/${source#/dev/}"
+				resolved=$(readlink -f "$mapped" 2>/dev/null || printf '%s\n' "$mapped")
+				for id in $DISK_IDS; do
+					case "$resolved" in
+						"$id"|"$id"/*) return 0 ;;
+					esac
+					[ "${source##*/}" = "${id##*/}" ] && return 0
+				done
+				;;
+			LABEL=*|PARTUUID=*|UUID=*)
+				source=$(printf '%s\n' "$source" | tr 'A-Z' 'a-z')
+				for id in $DISK_IDS; do
+					[ "$source" = "$id" ] && return 0
+				done
+				;;
+		esac
+	done < "$MOUNTS"
+	return 1
+}
+
+dhcp_lease() {
+	found=0
+	net_wait=0
+	while [ "$net_wait" -lt 10 ]; do
+		for dir in "$SYSFS"/class/net/*; do
+			[ -d "$dir" ] || continue
+			iface=${dir##*/}
+			[ "$iface" = lo ] && continue
+			found=1
+		done
+		[ "$found" = 1 ] && break
+		net_wait=$((net_wait + 1))
+		sleep 1
+	done
+	[ "$found" = 1 ] || return 1
+	attempt=1
+	while [ "$attempt" -le "$DHCP_ATTEMPTS" ]; do
+		for dir in "$SYSFS"/class/net/*; do
+			[ -d "$dir" ] || continue
+			iface=${dir##*/}
+			[ "$iface" = lo ] && continue
+			echo "DHCP: attempt $attempt/$DHCP_ATTEMPTS on $iface"
+			if udhcpc -i "$iface" -n -q -t 1 >/dev/null 2>&1; then
+				echo "DHCP: lease acquired on $iface"
+				return 0
+			fi
+		done
+		attempt=$((attempt + 1))
+		[ "$attempt" -le "$DHCP_ATTEMPTS" ] && sleep 1
+	done
+	return 1
+}
+
+restore_and_reboot() {
+	echo "R: $1"
+	mount -t ext4 -o rw "$P1" "$P1_MNT" || h1 "rw mount failed"
+	NEW="$P1_CONF.new"
+	cp "$P1_BAK" "$NEW" || h2 cp
+	sync || h2 sync-before-mv
+	mv "$NEW" "$P1_CONF" || h2 mv
+	NEW=
+	sync || h2 sync-after-mv
+	cmp -s "$P1_CONF" "$P1_BAK" || h2 compare
+	umount "$P1_MNT" || h2 umount
+	echo "REBOOT-REQUEST"
+	reboot
+	exit 0
+}
+
+mount -t proc proc "$PROC" || h1 "proc mount failed"
+mount -t sysfs sysfs "$SYSFS" || h1 "sysfs mount failed"
+if ! awk '$2 == "/dev" { found = 1 } END { exit !found }' "$MOUNTS"; then
+	mount -t devtmpfs devtmpfs "$DEV" || h1 "devtmpfs mount failed"
+fi
+mkdir -p "$P1_MNT" || h1 "scratch mount point failed"
+mount -t tmpfs tmpfs "$P1_MNT" || h1 "scratch tmpfs failed"
+
+cmdline=$(cat "$CMDLINE" 2>/dev/null) || h1 "cmdline read failed"
+set -f
+for token in $cmdline; do
+	case "$token" in
+		flash_url=*) FLASH_URL=${token#flash_url=} ;;
+		flash_bmap=*) FLASH_BMAP=${token#flash_bmap=} ;;
+		flash_cid=*) FLASH_CID=${token#flash_cid=} ;;
+	esac
+done
+set +f
+url_ok "$FLASH_URL" || h1 "missing or unsafe flash_url"
+valid_hex64 "$FLASH_BMAP" || h1 "missing or invalid flash_bmap"
+valid_cid "$FLASH_CID" || h1 "missing or invalid flash_cid"
+
+wait_count=0
+cid_count=0
+while [ "$wait_count" -lt 10 ]; do
+	FOUND_CIDS=
+	cid_count=0
+	for dir in "$SYSFS"/block/mmcblk*; do
+		[ -d "$dir" ] || continue
+		disk=${dir##*/}
+		cid=$(tr -d '[:space:]' < "$dir/device/cid" 2>/dev/null) || cid=
+		[ -n "$cid" ] || continue
+		[ -n "$FOUND_CIDS" ] && FOUND_CIDS="$FOUND_CIDS "
+		FOUND_CIDS="$FOUND_CIDS$disk:$cid"
+		if [ "$cid" = "$FLASH_CID" ]; then
+			cid_count=$((cid_count + 1))
+			DISK=$disk
+		fi
+	done
+	[ "$cid_count" -gt 0 ] && break
+	wait_count=$((wait_count + 1))
+	sleep 1
+done
+[ "$cid_count" -eq 1 ] || h1 "armed CID matched $cid_count disks"
+P1="$DEV/${DISK}p1"
+if [ "$TEST_MODE" = 1 ]; then
+	[ -e "$P1" ] || h1 "p1 device node missing"
+else
+	[ -b "$P1" ] || h1 "p1 device node missing"
+fi
+
+partuuid=$(blkid -p -s PARTUUID -o value "$P1" 2>/dev/null | tr 'A-Z' 'a-z') || partuuid=
+label=$(blkid -p -s LABEL -o value "$P1" 2>/dev/null) || label=
+size=$(blockdev --getsize64 "$P1" 2>/dev/null) || size=
+[ "$partuuid" = abcd1234-01 ] || h1 "wrong p1 PARTUUID"
+[ "$label" = rootfs ] || h1 "wrong p1 LABEL"
+[ "$size" = "$ALBOX_IMAGE_SIZE" ] || h1 "wrong p1 size"
+collect_disk_identities
+target_mounted && h1 "target disk already mounted"
+
+mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || h1 "ro,noload preflight mount failed"
+P1_CONF="$P1_MNT/boot/extlinux/extlinux.conf"
+P1_BAK="$P1_CONF.bak"
+if [ ! -f "$P1_BAK" ] || [ ! -r "$P1_BAK" ]; then
+	umount "$P1_MNT" || h1 "preflight umount failed"
+	h1 "backup missing or unreadable"
+fi
+if ! config_is_unarmed "$P1_BAK"; then
+	umount "$P1_MNT" || h1 "preflight umount failed"
+	h1 "backup is not an unarmed baseline"
+fi
+if ! config_is_armed "$P1_CONF" "$FLASH_URL" "$FLASH_BMAP" "$FLASH_CID"; then
+	umount "$P1_MNT" || h1 "preflight umount failed"
+	h1 "armed config does not match cmdline"
+fi
+umount "$P1_MNT" || h1 "preflight umount failed"
+target_mounted && h1 "target still mounted after preflight"
+dhcp_lease || restore_and_reboot "dhcp-no-lease"
+
+BMAP="$WORK/albox-flash-$$.bmap"
+BMAP_ZERO="$BMAP.zero"
+wget -q -O "$BMAP" "$(bmap_url_for "$FLASH_URL")" || restore_and_reboot "http-failure"
+fetched=$(bmap_validate "$BMAP" "$BMAP_ZERO") || restore_and_reboot "invalid-bmap"
+[ "$fetched" = "$FLASH_BMAP" ] || restore_and_reboot "bmap-checksum-mismatch"
+
+echo "PREWRITE-HANDOFF: bmap verified; C2 stops before any p1 write"
+park
+exit 0
