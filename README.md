@@ -117,8 +117,8 @@ the whole 1 GiB p1 through `wget | gunzip | dd`, then verifies every mapped
 range, every gap and the ext4 label/UUID before requesting a reboot. The MBR,
 SPL at 8 KiB and p2 are never opened. The console reports one outcome:
 
-- `WRITE-OK` then `REBOOT-REQUEST`: p1 matches the image. On the next boot the
-  build stamp must match the timestamp in the armed URL.
+- `WRITE-OK` then `REBOOT-REQUEST`: p1 matches the image. On the next boot
+  `/etc/albox-build` must match the timestamp in the armed URL.
 - `R:` then `REBOOT-REQUEST`: a pre-write failure restored `extlinux.conf.bak`
   and rebooted; no image was written.
 - `H1:` no writes, no reboot. The target was unsafe; the next power-on enters
@@ -142,8 +142,8 @@ python3 meta-solovox/recipes-core/flash-mode/tests/test_flash_writer_loop.py \
 ```
 
 The final real-board check is manual: write a file to p2, arm and flash an
-update, boot the new image, then confirm the build stamp matches and the p2
-file is still present.
+update, boot the new image, then confirm `/etc/albox-build` matches the armed
+URL timestamp and the p2 file is still present.
 
 ## Machine and BSP details
 
