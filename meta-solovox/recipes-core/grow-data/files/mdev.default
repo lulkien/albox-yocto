@@ -1,5 +1,7 @@
 # Solovox: the LABEL=data partition is mounted once, at /mnt/data, by
-# /etc/init.d/grow-data; mdev must not automount it under /run/media.
+# /etc/init.d/grow-data. The duo slot partitions rootfs-A and rootfs-B are
+# either the root filesystem or the inactive upgrade target; mdev must not
+# automount any of them under /run/media.
 case "$(blkid "/dev/$MDEV" 2>/dev/null)" in
-	*' LABEL="data"'*) MDEV_AUTOMOUNT=n ;;
+	*' LABEL="data"'*|*' LABEL="rootfs-A"'*|*' LABEL="rootfs-B"'*) MDEV_AUTOMOUNT=n ;;
 esac
