@@ -266,7 +266,14 @@ p1 at `/slots/{A|B}/<stamp>/boot/`. Only then is the inactive label's `LINUX`,
 `DEFAULT` selecting that inactive label; the active label, its paths and both
 `root=PARTUUID=` entries stay intact for manual rollback. The new selector is
 atomically renamed and read back last, followed by `sync` and a single
-`REBOOT-REQUEST`. Stale files from a failed staging attempt are harmless.
+`REBOOT-REQUEST`. Failed staging directories are removed on failure and swept
+at the next upgrade. Before staging, the updater checks p1 capacity and prunes
+only boot files no longer used by the active selector. The inactive selector
+entry may point to an old, removed tree during staging; DEFAULT continues to
+name the active slot until the final selector rename. A 128 MiB p1 has about
+103.9 MiB usable ext4 space: two observed 46 MiB boot trees leave roughly
+12 MiB before the updater's 1 MiB reserve. Larger future kernels can cause an
+early space refusal.
 
 Any failure before the selector rename leaves the active root, the current
 selector and p4 byte-identical; the inactive slot may be partially written and

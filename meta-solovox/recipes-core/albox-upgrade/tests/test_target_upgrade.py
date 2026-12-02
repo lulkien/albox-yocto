@@ -245,7 +245,7 @@ class TargetUpgradeTest(unittest.TestCase):
             (case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive),
             (case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive),
             (case / "p1/extlinux/extlinux.conf", SELECTOR.format(active=active)),
-            (case / "p1/boot/vmlinuz/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active),
+            (case / "p1/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active),
             (case / "p1/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % active),
             (case / "proc/mounts", "LABEL=rootfs / ext4 rw 0 0\n"),
         ):

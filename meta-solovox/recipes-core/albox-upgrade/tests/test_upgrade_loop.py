@@ -220,6 +220,15 @@ WRAP
 for wrapper in "$CASE"/bin/*; do chmod 0755 "$wrapper"; done
 
 mount -t ext4 -o ro /dev/mmcblk0p@ACTIVE_PART@ "$CASE/active" || exit 1
+mount -t ext4 -o ro /dev/mmcblk0p1 "$CASE/p1" || exit 1
+ACTIVE_REFS=$(awk -v label="bsp-@ACTIVE_SLOT@" '$1 == "LABEL" { inside = ($2 == label) } inside && ($1 == "LINUX" || $1 == "FDT" || $1 == "INITRD") { print $2 }' "$CASE/p1/extlinux/extlinux.conf")
+ACTIVE_REF=$(printf '%s\\n' "$ACTIVE_REFS" | head -1)
+case "$ACTIVE_REF" in /boot/*) ACTIVE_TREE=/boot ;; */boot/*) ACTIVE_TREE=${ACTIVE_REF%%/boot/*}/boot ;; *) exit 1 ;; esac
+ACTIVE_BOOT_BEFORE=$(find "$CASE/p1$ACTIVE_TREE" -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
+ACTIVE_ENTRY_BEFORE=$(awk -v label="bsp-@ACTIVE_SLOT@" '$1 == "LABEL" { inside = ($2 == label) } inside { print }' "$CASE/p1/extlinux/extlinux.conf" | sha256sum | awk '{print $1}')
+P1_TREE_BEFORE=$(find "$CASE/p1" -print | sort | sha256sum | awk '{print $1}')
+P1_FILES_BEFORE=$(find "$CASE/p1" -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
+umount "$CASE/p1" || exit 1
 
 sha256_range() {
   dd if="$DISK" bs=1M skip="$1" count="$2" status=none 2>/dev/null | sha256sum | awk '{print $1}'
@@ -259,6 +268,9 @@ if [ "@SHORT_MODE@" = 1 ]; then
   [ "$ACTIVE_BEFORE" = "$ACTIVE_AFTER" ] && echo "ACTIVE_SAME=yes" || echo "ACTIVE_SAME=no"
   [ "$DATA_BEFORE" = "$DATA_AFTER" ] && echo "DATA_SAME=yes" || echo "DATA_SAME=no"
   mount -t ext4 -o ro "${LOOP}p1" "$CASE/p1" || exit 1
+  P1_TREE_AFTER=$(find "$CASE/p1" -print | sort | sha256sum | awk '{print $1}')
+  P1_FILES_AFTER=$(find "$CASE/p1" -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
+  [ "$P1_TREE_BEFORE" = "$P1_TREE_AFTER" ] && [ "$P1_FILES_BEFORE" = "$P1_FILES_AFTER" ] && echo "P1_TREE_SAME=yes" || echo "P1_TREE_SAME=no"
   head -1 "$CASE/p1/extlinux/extlinux.conf"
   grep -q '^DEFAULT bsp-@ACTIVE_SLOT@$' "$CASE/p1/extlinux/extlinux.conf" && echo "SELECTOR_SAME=yes" || echo "SELECTOR_SAME=no"
   umount "$CASE/p1" || exit 1
@@ -298,6 +310,11 @@ echo "STAGED_SOURCE_MATCH=$?"
 
 mount -t ext4 -o ro "${LOOP}p1" "$CASE/p1" || exit 1
 head -1 "$CASE/p1/extlinux/extlinux.conf"
+ACTIVE_BOOT_AFTER=$(find "$CASE/p1$ACTIVE_TREE" -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
+[ "$ACTIVE_BOOT_BEFORE" = "$ACTIVE_BOOT_AFTER" ] && echo "ACTIVE_BOOT_SAME=yes" || echo "ACTIVE_BOOT_SAME=no"
+ACTIVE_ENTRY_AFTER=$(awk -v label="bsp-@ACTIVE_SLOT@" '$1 == "LABEL" { inside = ($2 == label) } inside { print }' "$CASE/p1/extlinux/extlinux.conf" | sha256sum | awk '{print $1}')
+[ "$ACTIVE_ENTRY_BEFORE" = "$ACTIVE_ENTRY_AFTER" ] && echo "ACTIVE_ENTRY_SAME=yes" || echo "ACTIVE_ENTRY_SAME=no"
+echo "LEAKED_TEMPS=$(find "$CASE/p1/slots" -name '.boot.*' -type d 2>/dev/null | wc -l)"
 cmp -s "$CASE/p1/slots/@INACTIVE_SLOT@/@STAMP@/boot/vmlinuz-6.18.53-ophub" \\
   "$CASE/inactive/boot/vmlinuz-6.18.53-ophub"
 echo "P1_STAGED_MATCH=$?"
@@ -396,8 +413,8 @@ def slot_payload(slot, directory):
         (stage / "etc/albox-rootfs-layout", "duo\n"),
         (stage / "etc/albox-build", STAMP + "\n"),
         (stage / "etc/fstab", "PARTUUID=abcd1234-%s / ext4 ro,noatime 0 1\n" % part),
-        (stage / "boot/vmlinuz-6.18.53-ophub", "kernel-%s-%s\n" % (slot, STAMP)),
-        (stage / "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s-%s\n" % (slot, STAMP)),
+        (stage / "boot/vmlinuz-6.18.53-ophub", ("kernel-%s-%s\n" % (slot, STAMP)).encode() + b"K" * (42 * MIB)),
+        (stage / "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", ("dtb-%s-%s\n" % (slot, STAMP)).encode() + b"D" * (3 * MIB)),
     ):
         write(path, content)
     subprocess.run(["truncate", "-s", str(SLOT_BYTES), str(payload)], check=True)
@@ -423,6 +440,7 @@ def slot_payload(slot, directory):
 
 def small_fs(path, size, label, uuid, files):
     stage = path.parent / (path.name + ".stage")
+    shutil.rmtree(stage, ignore_errors=True)
     for name, content in files.items():
         write(stage / name, content)
     subprocess.run(["truncate", "-s", str(size), str(path)], check=True)
@@ -439,7 +457,8 @@ def write_partition(disk, offset, image):
 
 
 def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_SIZE,
-              data_start=PART_STARTS[3], data_label="data"):
+              data_start=PART_STARTS[3], data_label="data", preloaded=False,
+              unreclaimable=False):
     slot_dir = work / ("disk-" + active)
     slot_dir.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as target:
@@ -459,11 +478,19 @@ def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_S
         target.write(b"SPL-SENTINEL")
 
     boot = slot_dir / "boot.ext4"
-    small_fs(boot, BOOT_BYTES, "boot", BOOT_UUID, {
+    boot_files = {
         "extlinux/extlinux.conf": "DEFAULT bsp-%s\nTIMEOUT 30\n\nLABEL bsp-A\n  LINUX /boot/vmlinuz-6.18.53-ophub\n  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n  APPEND root=PARTUUID=abcd1234-02 rw\n\nLABEL bsp-B\n  LINUX /boot/vmlinuz-6.18.53-ophub\n  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n  APPEND root=PARTUUID=abcd1234-03 rw\n" % active,
-        "boot/vmlinuz-6.18.53-ophub": "initial-kernel\n",
-        "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": "initial-dtb\n",
-    })
+        "boot/vmlinuz-6.18.53-ophub": b"initial-kernel\n" + b"K" * (42 * MIB),
+        "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": b"initial-dtb\n" + b"D" * (3 * MIB),
+    }
+    if preloaded:
+        inactive = "B" if active == "A" else "A"
+        boot_files["slots/%s/old/boot/vmlinuz-6.18.53-ophub" % inactive] = b"old\n" + b"K" * (42 * MIB)
+        boot_files["slots/%s/old/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb" % inactive] = b"old-dtb\n" + b"D" * (3 * MIB)
+        boot_files["slots/%s/old/.boot.591/leak" % inactive] = b"L" * (4 * MIB)
+    if unreclaimable:
+        boot_files["unrelated/filler"] = b"F" * (55 * MIB)
+    small_fs(boot, BOOT_BYTES, "boot", BOOT_UUID, boot_files)
     data = slot_dir / "data.ext4"
     small_fs(data, data_bytes, data_label, DATA_UUID, {"marker": "DATA-SENTINEL\n"})
     inactive = "B" if active == "A" else "A"
@@ -493,7 +520,7 @@ def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_S
 
 def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fail_selector,
                stamp=STAMP, data_mib=DATA_BYTES // MIB, extra_arg="", short_mode=False,
-               expect_refuse=False, refuse_pattern=""):
+               expect_refuse=False, refuse_pattern="", upgrade=UPGRADE):
     inactive = "B" if active == "A" else "A"
     values = {
         "@CASE@": str(case),
@@ -502,7 +529,7 @@ def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fai
         "@URL@": url,
         "@PAYLOAD@": str(slot["payload"]),
         "@CALLS@": str(case / "calls"),
-        "@UPGRADE@": str(UPGRADE),
+        "@UPGRADE@": str(upgrade),
         "@ACTIVE_PART@": "2" if active == "A" else "3",
         "@INACTIVE_PART@": "3" if active == "A" else "2",
         "@ACTIVE_MIB@": "129" if active == "A" else "2177",
@@ -610,6 +637,12 @@ def main():
     refusal_markers = ("REFUSAL_MATCH=yes", "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
                        "SELECTOR_SAME=yes", "CID_NOISE=0", "REBOOT_CALLS=0", "WRITER_CALLS=0")
     scenarios = (
+        ("space-refuse", "A", False, 1,
+         ("RC=1", "p1 boot space insufficient", "P1_TREE_SAME=yes", "SELECTOR_SAME=yes",
+          "REBOOT_CALLS=0"), {"unreclaimable": True, "short_mode": True,
+                               "expect_refuse": True, "refuse_pattern": "p1 boot space insufficient"}),
+        ("space-prune", "A", False, 0, upgrade_markers_a +
+         ("ACTIVE_BOOT_SAME=yes", "ACTIVE_ENTRY_SAME=yes", "LEAKED_TEMPS=0"), {"preloaded": True}),
         ("upgrade-a-to-b", "A", False, 0, upgrade_markers_a, {}),
         ("upgrade-b-to-a", "B", False, 0, upgrade_markers_b, {}),
         ("selector-fault", "A", True, 1, ("RC=1", "selector rename failed", "DEFAULT bsp-A",
@@ -649,6 +682,8 @@ def main():
             disk_size=opts.get("disk_size", DISK_SIZE),
             data_start=opts.get("data_start", PART_STARTS[3]),
             data_label=opts.get("data_label", "data"),
+            preloaded=opts.get("preloaded", False),
+            unreclaimable=opts.get("unreclaimable", False),
         )
         setup = subprocess.run(
             ["/usr/sbin/losetup", "-fP", "--show", str(disk)],
@@ -673,6 +708,27 @@ def main():
         )
         output = ""
         try:
+            if name == "space-prune":
+                old_updater = SCRATCH / "old-albox-upgrade"
+                old_updater.write_bytes(subprocess.run(
+                    ["git", "show", "main:meta-solovox/recipes-core/albox-upgrade/files/albox-upgrade"],
+                    check=True, capture_output=True).stdout)
+                runner_for(case, loop, disk, url, slots[inactive], active, gap_data,
+                           stream_helper, False, stamp=stamp, upgrade=old_updater)
+                red = subprocess.run(
+                    ["docker", "run", "--rm", "--privileged", "--user", "0", "--network", "host",
+                     "--device", loop] +
+                    [arg for part in (1, 2, 3, 4) for arg in ("--device", loop + "p%s" % part)] +
+                    ["-v", "%s:%s" % (ROOT, ROOT), "-w", str(ROOT), CONTAINER,
+                     "/bin/sh", str(script)], capture_output=True, text=True, timeout=900)
+                red_output = red.stdout + red.stderr
+                print("RED old updater: " + " | ".join(line for line in red_output.splitlines()
+                      if "No space left" in line or "cannot copy inactive" in line or line.startswith("RC=")
+                      or line.startswith("UPGRADE-OK")))
+                if "No space left on device" not in red_output or "RC=1" not in red_output or "UPGRADE-OK" in red_output:
+                    failed.append((name + "-red", ["old updater did not reproduce ENOSPC"]))
+                runner_for(case, loop, disk, url, slots[inactive], active, gap_data,
+                           stream_helper, False, stamp=stamp)
             result = subprocess.run(
                 ["docker", "run", "--rm", "--name", container_name, "--privileged", "--user", "0",
                  "--network", "host", "--device", loop] +
@@ -682,6 +738,28 @@ def main():
                 capture_output=True, text=True, timeout=900,
             )
             output = result.stdout + result.stderr
+            if name == "space-prune" and result.returncode == 0 and "RC=0" in output:
+                reverse_case = SCRATCH / "space-cycle-b-to-a"
+                prepare_case(reverse_case)
+                reverse_url = "http://127.0.0.1:%d/%s" % (port, slots["A"]["compressed"].name)
+                reverse_script = runner_for(
+                    reverse_case, loop, disk, reverse_url, slots["A"], "B", gap_data,
+                    stream_helper, False, stamp=stamp)
+                reverse = subprocess.run(
+                    ["docker", "run", "--rm", "--privileged", "--user", "0", "--network", "host",
+                     "--device", loop] +
+                    [arg for part in (1, 2, 3, 4) for arg in ("--device", loop + "p%s" % part)] +
+                    ["-v", "%s:%s" % (ROOT, ROOT), "-w", str(ROOT), CONTAINER,
+                     "/bin/sh", str(reverse_script)], capture_output=True, text=True, timeout=900)
+                reverse_output = reverse.stdout + reverse.stderr
+                print("CYCLE B->A: " + " | ".join(line for line in reverse_output.splitlines()
+                      if line.startswith(("RC=", "UPGRADE-OK", "DEFAULT", "ACTIVE_BOOT_SAME=", "ACTIVE_ENTRY_SAME=", "LEAKED_TEMPS="))))
+                if reverse.returncode != 0 or not all(marker in reverse_output for marker in (
+                    "RC=0", "UPGRADE-OK active=B selected=A", "DEFAULT bsp-A",
+                    "ACTIVE_BOOT_SAME=yes", "ACTIVE_ENTRY_SAME=yes", "LEAKED_TEMPS=0")):
+                    failed.append(("space-cycle-b-to-a", ["same-disk reverse upgrade failed"]))
+                else:
+                    print("PASS loop space-cycle-b-to-a: same 128 MiB p1, active boot unchanged")
         except subprocess.TimeoutExpired as error:
             subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
             output = (error.stdout or b"").decode(errors="replace") + (error.stderr or b"").decode(errors="replace")

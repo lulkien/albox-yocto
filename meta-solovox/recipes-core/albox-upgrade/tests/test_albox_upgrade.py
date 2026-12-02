@@ -94,6 +94,14 @@ def bmap_text(ranges=RANGES, checksums=None):
 
 
 STUBS = {
+    "df": """#!/bin/sh
+if [ -n "${T608_FREE_KIB:-}" ]; then
+  printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+  printf 'fixture 100000 100000 %s 100%% %s\\n' "$T608_FREE_KIB" "$2"
+else
+  exec /bin/df "$@"
+fi
+""",
     "blkid": """#!/bin/sh
 target=
 for arg in "$@"; do
@@ -285,6 +293,53 @@ exec /usr/bin/python3 @WRITER_PY@ "$2" "$3" "$1" "$4" "${T586_WRITER_MODE:-ok}"
 
 
 class UpgradeTest(unittest.TestCase):
+    def test_staging_failure_removes_temp_and_next_run_sweeps_leak(self):
+        fixture = self.make_case("staging-temp", fail_stage_cp=True)
+        leaked = fixture["path"] / "p1/slots/B/old/.boot.591"
+        write(leaked / "partial", "leaked\n")
+        result = self.run_upgrade(fixture)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot copy inactive /boot", self.output(result))
+        self.assertFalse(list((fixture["path"] / "p1/slots").rglob(".boot.*")))
+        self.assertFalse((fixture["path"] / "p1/slots/B/old").exists())
+        fixture["env"]["T586_FAIL_STAGE_CP"] = "0"
+        result = self.run_upgrade(fixture)
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertFalse(list((fixture["path"] / "p1/slots").rglob(".boot.*")))
+        print("PASS staging temp: copy failure cleans temp, next run has no leak")
+
+    def test_boot_space_refusal_and_unsafe_reclaim_leave_p1_unchanged(self):
+        for name, mutate, expected in (
+            ("space", lambda f: f["env"].update(T608_FREE_KIB="0"), "p1 boot space insufficient"),
+            ("directive", lambda f: (f["path"] / "p1/extlinux/extlinux.conf").write_text(
+                (f["path"] / "p1/extlinux/extlinux.conf").read_text().replace(
+                    "  LINUX /boot/", "  FDTOVERLAYS /boot/overlay\n  LINUX /boot/", 1)),
+             "unsafe active extlinux entry"),
+            ("hardlink", lambda f: (f["path"] / "p1/boot/old-link").hardlink_to(
+                f["path"] / "p1/boot/vmlinuz-6.18.53-ophub"), "hard-linked boot reclaim file"),
+        ):
+            with self.subTest(name=name):
+                fixture = self.make_case("boot-" + name)
+                if name == "hardlink":
+                    # Make legacy boot reclaimable while preserving the active stage.
+                    selector = fixture["path"] / "p1/extlinux/extlinux.conf"
+                    selector.write_text(selector.read_text().replace(
+                        "/boot/vmlinuz-6.18.53-ophub", "/slots/A/20261201000000/boot/vmlinuz-6.18.53-ophub", 1).replace(
+                        "/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb",
+                        "/slots/A/20261201000000/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", 1))
+                    stage = fixture["path"] / "p1/slots/A/20261201000000/boot"
+                    stage.mkdir(parents=True)
+                    write(stage / "vmlinuz-6.18.53-ophub", "active\n")
+                    write(stage / "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "active-dtb\n")
+                mutate(fixture)
+                selector = (fixture["path"] / "p1/extlinux/extlinux.conf").read_bytes()
+                result = self.run_upgrade(fixture)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, self.output(result))
+                self.assertEqual((fixture["path"] / "p1/extlinux/extlinux.conf").read_bytes(), selector)
+                self.assertFalse((fixture["path"] / "p1/slots/B").exists())
+        print("PASS boot preflight: space, unknown directive, hard links preserve selector and p1")
+
     def test_missing_work_directory(self):
         fixture = self.make_case("missing-work-dir")
         work = fixture["path"] / "missing" / "nested"
@@ -367,7 +422,7 @@ class UpgradeTest(unittest.TestCase):
 
         selector = SELECTOR.replace("DEFAULT bsp-A", "DEFAULT bsp-" + active)
         write(case / "p1/extlinux/extlinux.conf", selector)
-        write(case / "p1/boot/vmlinuz/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active)
+        write(case / "p1/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active)
         write(case / "p1/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % active)
         write(case / "inactive/etc/albox-rootfs-layout", options.get("inactive_layout", "duo") + "\n")
         write(case / "inactive/etc/albox-build", options.get("inactive_stamp", STAMP) + "\n")

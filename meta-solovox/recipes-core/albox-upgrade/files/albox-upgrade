@@ -49,6 +49,7 @@ NEW_CONF=
 SELECTED=0
 P1_MOUNTED=0
 INACTIVE_MOUNTED=0
+STAGE_TMP=
 
 die() {
 	echo "albox-upgrade: $*" >&2
@@ -62,6 +63,7 @@ canonical_path() {
 }
 
 cleanup() {
+	[ -z "$STAGE_TMP" ] || rm -rf "$STAGE_TMP"
 	[ "$P1_MOUNTED" = 0 ] || umount "$P1_MNT" >/dev/null 2>&1 || true
 	[ "$INACTIVE_MOUNTED" = 0 ] || umount "$INACTIVE_MNT" >/dev/null 2>&1 || true
 	[ -z "$NEW_CONF" ] || [ ! -e "$NEW_CONF" ] || rm -f "$NEW_CONF"
@@ -320,12 +322,112 @@ selector_label() {
 	' "$2"
 }
 
+# All sizes are KiB, matching du -k and df -k. Keep one MiB for ext4
+# metadata, the temporary selector, and allocation rounding.
+BOOT_RESERVE_KIB=1024
+
+boot_kib() {
+	value=$(du -sk "$1" 2>/dev/null) || return 1
+	value=${value%%[!0-9]*}
+	case "$value" in ''|*[!0-9]*) return 1 ;; esac
+	printf '%s\n' "$value"
+}
+
+free_boot_kib() {
+	value=$(df -Pk "$P1_MNT" 2>/dev/null | awk 'NR == 2 { print $4 }') || return 1
+	case "$value" in ''|*[!0-9]*) return 1 ;; esac
+	printf '%s\n' "$value"
+}
+
+active_boot_refs() {
+	awk -v label="bsp-$ACTIVE_SLOT" '
+		$1 == "LABEL" { inside = ($2 == label); if (inside) count++; next }
+		!inside || NF == 0 || $1 ~ /^#/ { next }
+		$1 == "LINUX" || $1 == "FDT" || $1 == "INITRD" {
+			if (NF != 2) bad = 1; else print $2
+			next
+		}
+		$1 == "APPEND" {
+			for (i = 2; i <= NF; i++) if ($i ~ /^\// || $i ~ /=\// || $i ~ /\/boot\// || $i ~ /\/slots\//) bad = 1
+			next
+		}
+		{ bad = 1 }
+		END { if (count != 1 || bad) exit 1 }
+	' "$P1_CONF"
+}
+
+check_candidate() {
+	case "$1" in *[!A-Za-z0-9_./-]*) die "unsafe boot reclaim name: $1" ;; esac
+	[ ! -L "$1" ] && [ -d "$1" ] || die "unsafe boot reclaim candidate: $1"
+	unsafe=$(find "$1" ! -type d ! -type f -print 2>/dev/null) || die "cannot inspect boot reclaim: $1"
+	[ -z "$unsafe" ] || die "unsafe boot reclaim file: $1"
+	unsafe=$(find "$1" -type f -links +1 -print 2>/dev/null) || die "cannot inspect boot links: $1"
+	[ -z "$unsafe" ] || die "hard-linked boot reclaim file: $1"
+	for ref in $ACTIVE_REFS; do
+		case "$P1_MNT$ref" in "$1"|"$1"/*) die "active boot reference overlaps reclaim: $ref" ;; esac
+	done
+}
+
+boot_space_and_prune() {
+	grep -q "^DEFAULT bsp-$ACTIVE_SLOT\$" "$P1_CONF" || die "selector DEFAULT does not name active slot"
+	ACTIVE_REFS=$(active_boot_refs) || die "unsafe active extlinux entry"
+	[ -n "$ACTIVE_REFS" ] || die "active extlinux entry has no boot files"
+	legacy_active=0
+	for ref in $ACTIVE_REFS; do
+		case "$ref" in
+			/boot/*) legacy_active=1 ;;
+			/slots/"$ACTIVE_SLOT"/*/boot/*)
+				stamp_ref=${ref#/slots/$ACTIVE_SLOT/}
+				stamp_ref=${stamp_ref%%/*}
+				case "$stamp_ref" in *[!0-9]*) die "unsafe active boot reference: $ref" ;; esac
+				[ "${#stamp_ref}" -eq 14 ] || die "unsafe active boot reference: $ref"
+				;;
+			*) die "unsafe active boot reference: $ref" ;;
+		esac
+		case "$ref" in *..*|*//*|*'\\'*) die "unsafe active boot reference: $ref" ;; esac
+		[ -f "$P1_MNT$ref" ] && [ ! -L "$P1_MNT$ref" ] || die "missing active boot reference: $ref"
+		resolved=$(readlink -f "$P1_MNT$ref") || die "cannot resolve active boot reference: $ref"
+		[ "$resolved" = "$P1_MNT$ref" ] || die "symlinked active boot reference: $ref"
+	done
+	NEEDED_KIB=$(boot_kib "$INACTIVE_MNT/boot") || die "cannot measure inactive boot"
+	FREE_KIB=$(free_boot_kib) || die "cannot measure p1 free space"
+	RECLAIM_KIB=0
+	CANDIDATES=
+	if [ "$legacy_active" = 0 ] && [ -e "$P1_MNT/boot" ]; then
+		check_candidate "$P1_MNT/boot"
+		CANDIDATES="$CANDIDATES $P1_MNT/boot"
+	fi
+	for candidate in "$P1_MNT"/slots/"$INACTIVE_SLOT"/*; do
+		[ -e "$candidate" ] || continue
+		check_candidate "$candidate"
+		CANDIDATES="$CANDIDATES $candidate"
+	done
+	for candidate in "$P1_MNT"/slots/[AB]/*/.boot.*; do
+		[ -e "$candidate" ] || continue
+		case " $CANDIDATES " in *" $candidate "*) continue ;; esac
+		check_candidate "$candidate"
+		CANDIDATES="$CANDIDATES $candidate"
+	done
+	for candidate in $CANDIDATES; do
+		amount=$(boot_kib "$candidate") || die "cannot measure reclaim candidate: $candidate"
+		RECLAIM_KIB=$((RECLAIM_KIB + amount))
+	done
+	[ "$((FREE_KIB + RECLAIM_KIB))" -ge "$((NEEDED_KIB + BOOT_RESERVE_KIB))" ] ||
+		die "p1 boot space insufficient: needed=${NEEDED_KIB}KiB free=${FREE_KIB}KiB reclaim=${RECLAIM_KIB}KiB reserve=${BOOT_RESERVE_KIB}KiB"
+	for candidate in $CANDIDATES; do rm -rf "$candidate" || die "cannot prune boot candidate: $candidate"; done
+	sync || die "sync after boot prune failed"
+	FREE_KIB=$(free_boot_kib) || die "cannot remeasure p1 free space"
+	[ "$FREE_KIB" -ge "$((NEEDED_KIB + BOOT_RESERVE_KIB))" ] ||
+		die "p1 boot space short after prune: needed=${NEEDED_KIB}KiB free=${FREE_KIB}KiB reserve=${BOOT_RESERVE_KIB}KiB"
+}
+
 stage_boot() {
 	conf=$1
 	stamp=$2
 	stage_prefix="/slots/$INACTIVE_SLOT/$stamp/boot"
 	stage_root="$P1_MNT${stage_prefix}"
-	stage_tmp="$P1_MNT/slots/$INACTIVE_SLOT/$stamp/.boot.$$"
+	STAGE_TMP="$P1_MNT/slots/$INACTIVE_SLOT/$stamp/.boot.$$"
+	stage_tmp=$STAGE_TMP
 	refs=$(selector_label "$INACTIVE_SLOT" "$conf")
 	[ -n "$refs" ] || die "inactive extlinux entry has no boot files"
 	rm -rf "$stage_tmp" || die "cannot clear staging directory"
@@ -342,6 +444,7 @@ stage_boot() {
 	sync || die "sync before staged boot rename failed"
 	rm -rf "$stage_root" || die "cannot replace old staged boot directory"
 	mv "$stage_tmp" "$stage_root" || die "staged boot rename failed"
+	STAGE_TMP=
 	sync || die "sync after staged boot rename failed"
 	STAGE_PREFIX=$stage_prefix
 }
@@ -456,6 +559,7 @@ mount -t ext4 -o rw "$P1" "$P1_MNT" || die "p1 rw mount failed"
 P1_MOUNTED=1
 P1_CONF="$P1_MNT/extlinux/extlinux.conf"
 [ -f "$P1_CONF" ] && [ -r "$P1_CONF" ] || die "p1 selector is missing"
+boot_space_and_prune
 stage_boot "$P1_CONF" "$STAMP"
 rewrite_selector "$P1_CONF"
 preflight || die "state changed before selector replacement"
