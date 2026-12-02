@@ -88,6 +88,60 @@ binds `0.0.0.0:8080`, so it answers on the LAN via `enp6s0` and also on
 `tailscale0` and Docker bridge addresses when those networks are reachable.
 Port 8080 must be free before starting the unit.
 
+## Serve opkg package feeds
+
+IPK feeds are built into `tmp/deploy/ipk/{all,cortexa53,solovox_z8pro}/`.
+Yocto writes `/etc/opkg/base-feeds.conf` into images with `package-management`
+during `do_rootfs`, using `ALBOX_OPKG_FEED_URI` from
+`meta-albox/conf/distro/albox.conf` and `PACKAGE_FEED_ARCHS` from the Solovox
+machine config. The default feed is baked into the image; no target-side edit
+is needed.
+
+Serve the feed with a separate systemd user unit. This does not repoint the
+`:8080` image server or change its flash URLs:
+
+```sh
+systemctl --user link "$PWD/scripts/yocto-ipk.service"
+systemctl --user daemon-reload
+systemctl --user enable --now yocto-ipk.service
+systemctl --user is-active yocto-ipk.service
+```
+
+`scripts/yocto-ipk.service` serves `tmp/deploy/ipk/` on `0.0.0.0:8081`; port
+8081 must be free first. After a package rebuild, refresh the indexes so the
+board sees the new versions:
+
+```sh
+./scripts/yocto-docker.sh bash -c 'set +u; . /home/kiewn/Projects/yocto/poky/oe-init-build-env /home/kiewn/Projects/yocto >/dev/null; set -u; bitbake package-index'
+```
+
+On the board, `opkg update` followed by `opkg install <package>` or `opkg list`
+uses the three baked-in feeds. To use another host or port, override the single
+variable in `conf/local.conf` before building the image:
+
+```
+ALBOX_OPKG_FEED_URI = "http://192.168.1.10:8081"
+```
+
+The override changes all three `src/gz` lines when the image is rebuilt. A
+board that is already flashed keeps its old config until it gets the new
+`/etc/opkg/base-feeds.conf`.
+
+Build the image and its feed from the same checkout state. Installing packages
+built from a different state can replace Yocto's musl, BusyBox or OpenSSL with
+incompatible builds and break the board. The feed is unsigned, so serve it only
+on a trusted network; Yocto `PACKAGE_FEED_SIGN` / `sign_ipk` can add signing
+later. The MP graphics image removes `package-management`, so it gets no
+`base-feeds.conf`; installing into its read-only root needs the MP overlay
+instead.
+
+The config and a loopback feed can be checked without a board or an image
+build:
+
+```sh
+python3 meta-solovox/tests/test_opkg_feed.py
+```
+
 Use the timestamped artifact names (for example
 `albox-image-graphics-solovox-z8pro-single.rootfs-YYYYmmddHHMMSS.rootfs.gz` for
 the single layout), not the moving `.rootfs.wic` symlinks. Solovox builds
