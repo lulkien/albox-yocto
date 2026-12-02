@@ -163,6 +163,38 @@ The final real-board check is manual: write a file to p2, arm and flash an
 update, boot the new image, then confirm `/etc/albox-build` matches the armed
 URL timestamp and the p2 file is still present.
 
+## Flash a full Solovox card on a PC
+
+Use this route when writing a full card image from a PC (distinct from the
+on-board p1 update above). Every Solovox image build publishes `<stamped>.wic.bmap`
+alongside `<stamped>.wic` and `<stamped>.wic.gz` in `tmp/deploy/images/solovox-z8pro/`.
+
+Install `bmap-tools` on a Debian/Ubuntu host:
+
+```sh
+sudo apt install bmap-tools
+```
+
+Check the target card device with `lsblk` before every write so you do not
+overwrite the wrong disk:
+
+```sh
+lsblk
+```
+
+Flash the compressed image directly with `bmaptool` (do not `gunzip` manually;
+`bmaptool` decompresses `.wic.gz` on the fly and skips unmapped sparse blocks):
+
+```sh
+sudo bmaptool copy --bmap tmp/deploy/images/solovox-z8pro/<stamped>.wic.bmap tmp/deploy/images/solovox-z8pro/<stamped>.wic.gz /dev/sdX
+```
+
+If `bmaptool` is unavailable, a slower fallback streams through `dd`:
+
+```sh
+gunzip -c tmp/deploy/images/solovox-z8pro/<stamped>.wic.gz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
 ## Machine and BSP details
 
 The Solovox machine config selects the Cortex-A53 tuning, Ophub's pinned 6.18.53 BSP
