@@ -36,6 +36,17 @@ STAMP = "20261201020000"
 BOOT_BYTES = 134217728
 SLOT_BYTES = 2147483648
 DATA_BYTES = 268435456
+DATA_START_SECTOR = 8652800
+DATA_MIN_SECTORS = DATA_BYTES // 512
+DISK_SECTORS = DATA_START_SECTOR + DATA_MIN_SECTORS
+P3_START_SECTOR = DATA_START_SECTOR - (SLOT_BYTES // 512)
+PART_GEOMETRY = {
+    "mmcblk0p1": (2048, BOOT_BYTES // 512),
+    "mmcblk0p2": (2048 + BOOT_BYTES // 512, SLOT_BYTES // 512),
+    "mmcblk0p3": (P3_START_SECTOR, SLOT_BYTES // 512),
+    "mmcblk0p4": (DATA_START_SECTOR, DATA_MIN_SECTORS),
+}
+GROWN_DISK_SECTORS = 67108864
 COMMANDS = (
     "awk", "cat", "cmp", "cp", "dd", "grep", "gunzip", "mkdir", "mv",
     "od", "readlink", "rm", "sed", "sha256sum", "sync", "tr", "wget",
@@ -197,7 +208,7 @@ class TargetUpgradeTest(unittest.TestCase):
             cls.server.shutdown()
         shutil.rmtree(SCRATCH, ignore_errors=True)
 
-    def make_case(self, name, active="A", url=None, fail_selector=False, late_mount=None):
+    def make_case(self, name, active="A", url=None, fail_selector=False, late_mount=None, **options):
         case = SCRATCH / name
         shutil.rmtree(case, ignore_errors=True)
         for directory in (
@@ -205,6 +216,7 @@ class TargetUpgradeTest(unittest.TestCase):
             case / "inactive/boot/dtbs/allwinner", case / "p1/extlinux",
             case / "p1/boot/vmlinuz", case / "p1/boot/dtbs/allwinner",
             case / "sys/block/mmcblk0/device", case / "sys/block/mmcblk1/device",
+            case / "sys/block/mmcblk1boot0/device", case / "sys/block/mmcblk1boot1/device",
             case / "sys/block/mmcblk0/mmcblk0p1", case / "sys/block/mmcblk0/mmcblk0p2",
             case / "sys/block/mmcblk0/mmcblk0p3", case / "sys/block/mmcblk0/mmcblk0p4",
             case / "dev",
@@ -239,6 +251,30 @@ class TargetUpgradeTest(unittest.TestCase):
         ):
             write(path, content)
 
+        geometry = {name: tuple(values) for name, values in PART_GEOMETRY.items()}
+        disk_sectors = options.get("disk_sectors", DISK_SECTORS)
+        if options.get("grown_data"):
+            disk_sectors = GROWN_DISK_SECTORS
+            geometry["mmcblk0p4"] = (DATA_START_SECTOR, GROWN_DISK_SECTORS - DATA_START_SECTOR)
+        for name, key in (("data_start", 0), ("data_sectors", 1)):
+            if name in options:
+                start, size = geometry["mmcblk0p4"]
+                values = [start, size]
+                values[key] = options[name]
+                geometry["mmcblk0p4"] = tuple(values)
+        if "p3_sectors" in options:
+            start, _ = geometry["mmcblk0p3"]
+            geometry["mmcblk0p3"] = (start, options["p3_sectors"])
+        if options.get("missing_data"):
+            shutil.rmtree(case / "sys/block/mmcblk0/mmcblk0p4")
+        write(case / "sys/block/mmcblk0/size", "%d\n" % disk_sectors)
+        for name, (start, size) in geometry.items():
+            directory = case / "sys/block/mmcblk0" / name
+            if not directory.is_dir():
+                continue
+            write(directory / "start", "%d\n" % start)
+            write(directory / "size", "%d\n" % size)
+
         wrappers = {
             "findmnt": """#!/bin/sh
 printf 'findmnt %s\\n' "$*" >> "$ALBOX_TRACE"
@@ -258,15 +294,15 @@ case "$key:$target" in
   PARTUUID:mmcblk0p1) printf 'abcd1234-01\\n' ;;
   PARTUUID:mmcblk0p2) printf 'abcd1234-02\\n' ;;
   PARTUUID:mmcblk0p3) printf 'abcd1234-03\\n' ;;
-  PARTUUID:mmcblk0p4) printf 'abcd1234-04\\n' ;;
+  PARTUUID:mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf 'abcd1234-04\\n' ;;
   LABEL:mmcblk0p1) printf 'boot\\n' ;;
   LABEL:mmcblk0p2) printf 'rootfs-A\\n' ;;
   LABEL:mmcblk0p3) printf 'rootfs-B\\n' ;;
-  LABEL:mmcblk0p4) printf 'data\\n' ;;
+  LABEL:mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "${T586_P4_LABEL:-data}" ;;
   UUID:mmcblk0p1) printf '%s\\n' "$T586_BOOT_UUID" ;;
   UUID:mmcblk0p2) printf '%s\\n' "$T586_A_UUID" ;;
   UUID:mmcblk0p3) printf '%s\\n' "$T586_B_UUID" ;;
-  UUID:mmcblk0p4) printf '%s\\n' "$T586_DATA_UUID" ;;
+  UUID:mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "$T586_DATA_UUID" ;;
 esac
 exit 0
 """,
@@ -275,7 +311,10 @@ printf 'blockdev %s\\n' "$*" >> "$ALBOX_TRACE"
 [ "$1" != --getsize64 ] || case "$*" in
   *mmcblk0p1) printf '%s\\n' "$T586_BOOT_SIZE" ;;
   *mmcblk0p2|*mmcblk0p3) printf '%s\\n' "$T586_SLOT_SIZE" ;;
-  *mmcblk0p4) printf '%s\\n' "$T586_DATA_SIZE" ;;
+  *mmcblk0p4)
+    [ "${T586_MISSING_P4:-0}" = 1 ] && exit 1
+    printf '%s\\n' "$T586_DATA_SIZE"
+    ;;
   *) printf '%s\\n' "$T586_SLOT_SIZE" ;;
 esac
 exit 0
@@ -350,10 +389,15 @@ exec %s -L %s %s mv "$@"
             "T586_DATA_UUID": DATA_UUID,
             "T586_BOOT_SIZE": str(BOOT_BYTES),
             "T586_SLOT_SIZE": str(SLOT_BYTES),
-            "T586_DATA_SIZE": str(DATA_BYTES),
+            "T586_DATA_SIZE": str(options.get(
+                "data_size",
+                (GROWN_DISK_SECTORS - DATA_START_SECTOR) * 512 if options.get("grown_data") else DATA_BYTES,
+            )),
             "T586_LATE_MOUNT": late_mount or "",
             "T586_MOUNT_LINES": "",
             "T586_FAIL_SELECTOR_MV": "1" if fail_selector else "0",
+            "T586_P4_LABEL": options.get("p4_label", "data"),
+            "T586_MISSING_P4": "1" if options.get("missing_data") else "0",
         })
         return {
             "case": case, "env": env, "active": active, "inactive": inactive,
@@ -362,9 +406,9 @@ exec %s -L %s %s mv "$@"
             "data_dev": case / "dev/mmcblk0p4",
         }
 
-    def run_upgrade(self, fixture, timeout=120):
+    def run_upgrade(self, fixture, *args, timeout=120):
         proc = subprocess.Popen(
-            [self.qemu, "-L", str(self.root), str(self.busybox), "sh", str(UPGRADE), fixture["url"]],
+            [self.qemu, "-L", str(self.root), str(self.busybox), "sh", str(UPGRADE), fixture["url"], *args],
             cwd=str(self.root), env=fixture["env"], stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, start_new_session=True,
         )
@@ -476,6 +520,75 @@ exec %s -L %s %s mv "$@"
                 self.assertNotIn("REBOOT-REQUEST", output)
                 self.assertEqual(self.state(fixture), before)
         print("TARGET-UPGRADE foreign same-basename ro,noload source rejected for A and B under qemu")
+
+    def assert_no_cid_noise(self, output):
+        self.assertNotIn("can't open", output)
+        self.assertNotIn("cannot open", output)
+
+    def test_target_busybox_cid_discovery_ignores_boot_devices_without_cid(self):
+        fixture = self.make_case("target-boot-cid")
+        result = self.run_upgrade(fixture, "--test")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("TEST active=", output)
+        self.assert_no_cid_noise(output)
+        self.assertNotIn("target-writer ", "\n".join(self.trace(fixture)))
+        print("TARGET-UPGRADE CID discovery: mmcblk1boot0/1 without cid print no open errors")
+
+    def test_target_busybox_grown_data_test_and_upgrade(self):
+        fixture = self.make_case("target-grown-test", grown_data=True)
+        result = self.run_upgrade(fixture, "--test")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("TEST active=%s inactive=%s" % (fixture["active"], fixture["inactive"]), output)
+        self.assert_no_cid_noise(output)
+        self.assertNotIn("target-writer ", "\n".join(self.trace(fixture)))
+        print("TARGET-UPGRADE grown p4 --test: accepted, no writer call")
+
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case("target-grown-%s" % active, active=active, grown_data=True)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
+                self.assertIn("REBOOT-REQUEST", output)
+                self.assertTrue(
+                    fixture["selector"].read_text().startswith("DEFAULT bsp-%s\n" % fixture["inactive"]),
+                    output,
+                )
+                self.assertEqual(self.state(fixture)["active"], before["active"])
+                self.assertEqual(self.state(fixture)["data"], before["data"])
+                self.assertIn("target-writer ", "\n".join(self.trace(fixture)))
+                self.assert_no_cid_noise(output)
+                print("TARGET-UPGRADE grown p4 live %s->%s: data untouched, selector switched" % (
+                    active, fixture["inactive"]))
+
+    def test_target_busybox_grown_data_refusals_happen_before_write(self):
+        overrun_sectors = GROWN_DISK_SECTORS - DATA_START_SECTOR + 8
+        scenarios = (
+            ("moved-start", {"data_start": DATA_START_SECTOR + 512}, "data start mismatch"),
+            ("undersize", {"data_sectors": DATA_MIN_SECTORS - 1, "data_size": DATA_BYTES - 512}, "size too small"),
+            ("overrun", {"data_sectors": overrun_sectors, "data_size": overrun_sectors * 512}, "data partition exceeds disk"),
+            ("p3-overlap", {"p3_sectors": DATA_START_SECTOR - P3_START_SECTOR + 1}, "data partition overlaps rootfs-B"),
+            ("wrong-label", {"p4_label": "not-data"}, "LABEL mismatch"),
+            ("missing-p4", {"missing_data": 1}, "cannot read size"),
+        )
+        for name, options, message in scenarios:
+            with self.subTest(name=name):
+                fixture = self.make_case("target-grown-refuse-" + name, grown_data=True, **options)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(message, output)
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertNotIn("target-writer ", "\n".join(self.trace(fixture)))
+                self.assertEqual(self.state(fixture), before)
+                self.assert_no_cid_noise(output)
+                print("TARGET-UPGRADE grown p4 refusal %s: %s, no write or selector change" % (name, message))
 
 
 if __name__ == "__main__":

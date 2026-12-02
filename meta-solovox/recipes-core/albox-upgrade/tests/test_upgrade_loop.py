@@ -40,6 +40,9 @@ BOOT_BYTES = 128 * MIB
 DATA_BYTES = 256 * MIB
 PART_STARTS = (MIB, 129 * MIB, 2177 * MIB, 4225 * MIB)
 DISK_SIZE = 4481 * MIB
+GROWN_DATA_BYTES = 512 * MIB
+GROWN_DISK_SIZE = PART_STARTS[3] + GROWN_DATA_BYTES
+UNDERSIZE_DATA_BYTES = 128 * MIB
 SPL_START = 8192
 CID = "1234567890abcdef1234567890abcdef"
 STAMP = "20261202030000"
@@ -82,6 +85,11 @@ DATA_UUID=@DATA_UUID@
 A_UUID=@A_UUID@
 B_UUID=@B_UUID@
 WORK=@WORK@
+EXTRA_ARG=@EXTRA_ARG@
+SHORT_MODE=@SHORT_MODE@
+EXPECT_REFUSE=@EXPECT_REFUSE@
+REFUSE_PATTERN="@REFUSE_PATTERN@"
+DATA_MIB=@DATA_MIB@
 export LOOP
 cleanup() {
   umount "$CASE/active" >/dev/null 2>&1 || true
@@ -93,12 +101,24 @@ trap cleanup EXIT INT TERM
 mkdir -p "$CASE/bin" "$CASE/work" "$CASE/active" "$CASE/inactive" "$CASE/p1" "$CASE/verify" \\
   "$CASE/sys/block/mmcblk0/device" "$CASE/sys/block/mmcblk0/mmcblk0p1" \\
   "$CASE/sys/block/mmcblk0/mmcblk0p2" "$CASE/sys/block/mmcblk0/mmcblk0p3" \\
-  "$CASE/sys/block/mmcblk0/mmcblk0p4" "$CASE/sys/block/mmcblk1/device"
+  "$CASE/sys/block/mmcblk0/mmcblk0p4" "$CASE/sys/block/mmcblk1/device" \\
+  "$CASE/sys/block/mmcblk1boot0/device" "$CASE/sys/block/mmcblk1boot1/device"
 rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p4
 ln -s "$LOOP" /dev/mmcblk0
 for part in 1 2 3 4; do ln -s "${LOOP}p$part" "/dev/mmcblk0p$part"; done
 printf '%s\\n' "$CID" > "$CASE/sys/block/mmcblk0/device/cid"
 printf '%s\\n' "@OTHER_CID@" > "$CASE/sys/block/mmcblk1/device/cid"
+SYSLOOP=/sys/class/block/${LOOP##*/}
+[ -r "$SYSLOOP/size" ] || exit 1
+cp "$SYSLOOP/size" "$CASE/sys/block/mmcblk0/size"
+for part in 1 2 3 4; do
+  partname=${LOOP##*/}p$part
+  src="$SYSLOOP/$partname"
+  [ -r "$src/start" ] || src="/sys/class/block/$partname"
+  [ -r "$src/start" ] && [ -r "$src/size" ] || exit 1
+  cp "$src/start" "$CASE/sys/block/mmcblk0/mmcblk0p$part/start"
+  cp "$src/size" "$CASE/sys/block/mmcblk0/mmcblk0p$part/size"
+done
 : > "$CALLS"
 
 cat > "$CASE/bin/findmnt" <<'WRAP'
@@ -206,7 +226,7 @@ sha256_range() {
 }
 MBR_BEFORE=$(sha256_range "$DISK" 0 1)
 ACTIVE_BEFORE=$(sha256_range "$DISK" @ACTIVE_MIB@ 2048)
-DATA_BEFORE=$(sha256_range "$DISK" 4225 256)
+DATA_BEFORE=$(sha256_range "$DISK" 4225 @DATA_MIB@)
 
 START=$(date +%s.%N)
 PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_STREAM_HELPER="$CASE/bin/albox-flash-stream" \\
@@ -215,7 +235,7 @@ PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_STREAM_HELPER="$CASE/bin/albox-fl
   ALBOX_INACTIVE_MNT="$CASE/inactive" ALBOX_P1_MNT="$CASE/p1" ALBOX_TMP="$WORK" \\
   ALBOX_IMAGE_SIZE="@SLOT_BYTES@" ALBOX_SLOT_SIZE_FILE="$CASE/no-slot-size" \\
   T586_LOOP_FAIL_SELECTOR="@FAIL_SELECTOR@" \\
-  /bin/sh "$UPGRADE" "$URL" > "$CASE/upgrade.out" 2>&1
+  /bin/sh "$UPGRADE" "$URL" @EXTRA_ARG@ > "$CASE/upgrade.out" 2>&1
 RC=$?
 END=$(date +%s.%N)
 cat "$CASE/upgrade.out"
@@ -225,6 +245,30 @@ echo "RC=$RC"
 echo "WRITE_SECONDS=$ELAPSED"
 echo "MBPS=$MBPS"
 umount "$CASE/active" || exit 1
+
+if [ "@SHORT_MODE@" = 1 ]; then
+  if [ "@EXPECT_REFUSE@" = 1 ]; then
+    grep -Eq "$REFUSE_PATTERN" "$CASE/upgrade.out" && echo "REFUSAL_MATCH=yes" || echo "REFUSAL_MATCH=no"
+  else
+    grep -q '^TEST active=' "$CASE/upgrade.out" && echo "TEST_MATCH=yes" || echo "TEST_MATCH=no"
+  fi
+  MBR_AFTER=$(sha256_range "$DISK" 0 1)
+  ACTIVE_AFTER=$(sha256_range "$DISK" @ACTIVE_MIB@ 2048)
+  DATA_AFTER=$(sha256_range "$DISK" 4225 @DATA_MIB@)
+  [ "$MBR_BEFORE" = "$MBR_AFTER" ] && echo "MBR_SAME=yes" || echo "MBR_SAME=no"
+  [ "$ACTIVE_BEFORE" = "$ACTIVE_AFTER" ] && echo "ACTIVE_SAME=yes" || echo "ACTIVE_SAME=no"
+  [ "$DATA_BEFORE" = "$DATA_AFTER" ] && echo "DATA_SAME=yes" || echo "DATA_SAME=no"
+  mount -t ext4 -o ro "${LOOP}p1" "$CASE/p1" || exit 1
+  head -1 "$CASE/p1/extlinux/extlinux.conf"
+  grep -q '^DEFAULT bsp-@ACTIVE_SLOT@$' "$CASE/p1/extlinux/extlinux.conf" && echo "SELECTOR_SAME=yes" || echo "SELECTOR_SAME=no"
+  umount "$CASE/p1" || exit 1
+  echo "CID_NOISE=$(grep -Eci 'can.t open|cannot open' "$CASE/upgrade.out" || true)"
+  echo "REBOOT_CALLS=$(grep -c '^REBOOT ' "$CALLS" || true)"
+  echo "WRITER_CALLS=$(grep -c '^WRITER ' "$CALLS" || true)"
+  rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p4
+  chmod -R a+rwX "$CASE" 2>/dev/null || true
+  exit 0
+fi
 
 MAPPED_BYTES=$(grep '^MAPPED_BYTES=' "$CALLS" | tail -1 | cut -d= -f2)
 echo "MAPPED_BYTES=${MAPPED_BYTES:-none}"
@@ -267,6 +311,7 @@ DATA_AFTER=$(sha256_range "$DISK" 4225 256)
 [ "$ACTIVE_BEFORE" = "$ACTIVE_AFTER" ] && echo "ACTIVE_SAME=yes" || echo "ACTIVE_SAME=no"
 [ "$DATA_BEFORE" = "$DATA_AFTER" ] && echo "DATA_SAME=yes" || echo "DATA_SAME=no"
 grep -c '^WRITE: progress @SLOT_BYTES@/@SLOT_BYTES@ (100%)' "$CASE/upgrade.out" | sed 's/^/FINAL_PROGRESS=/'
+echo "CID_NOISE=$(grep -Eci 'can.t open|cannot open' "$CASE/upgrade.out" || true)"
 echo "REBOOT_CALLS=$(grep -c '^REBOOT ' "$CALLS" || true)"
 echo "WRITER_CALLS=$(grep -c '^WRITER ' "$CALLS" || true)"
 rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p4
@@ -393,16 +438,19 @@ def write_partition(disk, offset, image):
         shutil.copyfileobj(source, target, 1 << 20)
 
 
-def make_disk(path, active, slots, work):
+def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_SIZE,
+              data_start=PART_STARTS[3], data_label="data"):
     slot_dir = work / ("disk-" + active)
     slot_dir.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as target:
-        target.truncate(DISK_SIZE)
+        target.truncate(disk_size)
         target.seek(440)
         target.write(bytes((0x34, 0x12, 0xCD, 0xAB)))
         target.seek(446)
         for index, start in enumerate(PART_STARTS):
-            size = BOOT_BYTES if index == 0 else SLOT_BYTES if index in (1, 2) else DATA_BYTES
+            size = BOOT_BYTES if index == 0 else SLOT_BYTES if index in (1, 2) else data_bytes
+            if index == 3:
+                start = data_start
             target.write(bytes((0x80 if index == 0 else 0x00, 0xFE, 0xFF, 0xFF, 0x83, 0xFE, 0xFF, 0xFF)))
             target.write(struct.pack("<II", start // 512, size // 512))
         target.seek(510)
@@ -417,12 +465,12 @@ def make_disk(path, active, slots, work):
         "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": "initial-dtb\n",
     })
     data = slot_dir / "data.ext4"
-    small_fs(data, DATA_BYTES, "data", DATA_UUID, {"marker": "DATA-SENTINEL\n"})
+    small_fs(data, data_bytes, data_label, DATA_UUID, {"marker": "DATA-SENTINEL\n"})
     inactive = "B" if active == "A" else "A"
     write_partition(path, PART_STARTS[0], boot)
     write_partition(path, PART_STARTS[1], slots["A"]["payload"])
     write_partition(path, PART_STARTS[2], slots["B"]["payload"])
-    write_partition(path, PART_STARTS[3], data)
+    write_partition(path, data_start, data)
 
     mapped = set()
     for first, last in slots[inactive]["ranges"]:
@@ -443,7 +491,9 @@ def make_disk(path, active, slots, work):
     return {"ranges": ranges_file, "gaps": gap_file, "dir": slot_dir}
 
 
-def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fail_selector, stamp=STAMP):
+def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fail_selector,
+               stamp=STAMP, data_mib=DATA_BYTES // MIB, extra_arg="", short_mode=False,
+               expect_refuse=False, refuse_pattern=""):
     inactive = "B" if active == "A" else "A"
     values = {
         "@CASE@": str(case),
@@ -474,6 +524,11 @@ def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fai
         "@STREAM_HELPER@": str(stream_helper),
         "@LIB@": str(COMMON / "albox-writer-lib.sh"),
         "@FAIL_SELECTOR@": "1" if fail_selector else "0",
+        "@EXTRA_ARG@": extra_arg,
+        "@SHORT_MODE@": "1" if short_mode else "0",
+        "@EXPECT_REFUSE@": "1" if expect_refuse else "0",
+        "@REFUSE_PATTERN@": refuse_pattern,
+        "@DATA_MIB@": str(data_mib),
     }
     (gap_data["dir"] / "aa.block").write_bytes(bytes((0xAA,)) * 4096)
     script = RUNNER
@@ -542,23 +597,45 @@ def main():
         check=True,
     )
 
+    upgrade_markers_a = ("RC=0", "UPGRADE-OK active=A selected=B", "REBOOT-REQUEST",
+                         "DEFAULT bsp-B", "MAPPED_MATCH=yes", "GAP_PRESERVED=yes",
+                         "FSCK_RC=0", "STAGED_SOURCE_MATCH=0", "P1_STAGED_MATCH=0",
+                         "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
+                         "FINAL_PROGRESS=1", "REBOOT_CALLS=1", "CID_NOISE=0")
+    upgrade_markers_b = tuple(marker.replace("A selected=B", "B selected=A")
+                              .replace("DEFAULT bsp-B", "DEFAULT bsp-A")
+                              for marker in upgrade_markers_a)
+    grown = {"data_bytes": GROWN_DATA_BYTES, "disk_size": GROWN_DISK_SIZE,
+             "data_mib": GROWN_DATA_BYTES // MIB}
+    refusal_markers = ("REFUSAL_MATCH=yes", "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
+                       "SELECTOR_SAME=yes", "CID_NOISE=0", "REBOOT_CALLS=0", "WRITER_CALLS=0")
     scenarios = (
-        ("upgrade-a-to-b", "A", False, 0, ("RC=0", "UPGRADE-OK active=A selected=B", "REBOOT-REQUEST",
-                                          "DEFAULT bsp-B", "MAPPED_MATCH=yes", "GAP_PRESERVED=yes",
-                                          "FSCK_RC=0", "STAGED_SOURCE_MATCH=0", "P1_STAGED_MATCH=0",
-                                          "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
-                                          "FINAL_PROGRESS=1", "REBOOT_CALLS=1")),
-        ("upgrade-b-to-a", "B", False, 0, ("RC=0", "UPGRADE-OK active=B selected=A", "REBOOT-REQUEST",
-                                          "DEFAULT bsp-A", "MAPPED_MATCH=yes", "GAP_PRESERVED=yes",
-                                          "FSCK_RC=0", "STAGED_SOURCE_MATCH=0", "P1_STAGED_MATCH=0",
-                                          "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
-                                          "FINAL_PROGRESS=1", "REBOOT_CALLS=1")),
+        ("upgrade-a-to-b", "A", False, 0, upgrade_markers_a, {}),
+        ("upgrade-b-to-a", "B", False, 0, upgrade_markers_b, {}),
         ("selector-fault", "A", True, 1, ("RC=1", "selector rename failed", "DEFAULT bsp-A",
                                          "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
-                                         "REBOOT_CALLS=0")),
+                                         "REBOOT_CALLS=0"), {}),
+        ("grown-data-test", "A", False, 0,
+         ("RC=0", "TEST active=A inactive=B", "TEST_MATCH=yes", "MBR_SAME=yes", "ACTIVE_SAME=yes",
+          "DATA_SAME=yes", "SELECTOR_SAME=yes", "CID_NOISE=0", "REBOOT_CALLS=0", "WRITER_CALLS=0"),
+         dict(grown, extra_arg="--test", short_mode=True)),
+        ("grown-upgrade-a-to-b", "A", False, 0, upgrade_markers_a + ("WRITER_CALLS=1",), grown),
+        ("grown-refuse-moved-start", "A", False, 1, refusal_markers,
+         dict(grown, data_start=PART_STARTS[3] + 512, short_mode=True, expect_refuse=True,
+              refuse_pattern="data start mismatch|LABEL mismatch|PARTUUID mismatch")),
+        ("grown-refuse-undersize", "A", False, 1, refusal_markers,
+         {"data_bytes": UNDERSIZE_DATA_BYTES, "disk_size": PART_STARTS[3] + UNDERSIZE_DATA_BYTES,
+          "data_mib": UNDERSIZE_DATA_BYTES // MIB, "short_mode": True, "expect_refuse": True,
+          "refuse_pattern": "size too small"}),
+        ("grown-refuse-wrong-label", "A", False, 1, refusal_markers,
+         dict(grown, data_label="not-data", short_mode=True, expect_refuse=True,
+              refuse_pattern="LABEL mismatch")),
     )
     failed = []
-    for name, active, fail_selector, expect_rc, markers in scenarios:
+    for name, active, fail_selector, expect_rc, markers, opts in scenarios:
+        if not args.fixture and opts.get("data_bytes", DATA_BYTES) != DATA_BYTES:
+            print("SKIP loop %s: grown/undersized data requires --fixture" % name)
+            continue
         case = SCRATCH / name
         case.mkdir(parents=True)
         case.chmod(0o777)
@@ -566,7 +643,13 @@ def main():
         disk = case / "disk.img"
         inactive = "B" if active == "A" else "A"
         url = "http://127.0.0.1:%d/%s" % (port, slots[inactive]["compressed"].name)
-        gap_data = make_disk(disk, active, slots, work)
+        gap_data = make_disk(
+            disk, active, slots, work,
+            data_bytes=opts.get("data_bytes", DATA_BYTES),
+            disk_size=opts.get("disk_size", DISK_SIZE),
+            data_start=opts.get("data_start", PART_STARTS[3]),
+            data_label=opts.get("data_label", "data"),
+        )
         setup = subprocess.run(
             ["/usr/sbin/losetup", "-fP", "--show", str(disk)],
             capture_output=True, text=True, check=True,
@@ -579,8 +662,15 @@ def main():
         else:
             raise RuntimeError("loop partitions were not scanned: " + loop)
         container_name = "t586-upgrade-%s-%d" % (name, os.getpid())
-        script = runner_for(case, loop, disk, url, slots[inactive], active, gap_data,
-                            stream_helper, fail_selector, stamp=stamp)
+        script = runner_for(
+            case, loop, disk, url, slots[inactive], active, gap_data,
+            stream_helper, fail_selector, stamp=stamp,
+            data_mib=opts.get("data_mib", DATA_BYTES // MIB),
+            extra_arg=opts.get("extra_arg", ""),
+            short_mode=opts.get("short_mode", False),
+            expect_refuse=opts.get("expect_refuse", False),
+            refuse_pattern=opts.get("refuse_pattern", ""),
+        )
         output = ""
         try:
             result = subprocess.run(
@@ -612,7 +702,7 @@ def main():
                 problems.append("missing marker %r" % marker)
         if not values.get("DETACHED", "").startswith(loop):
             problems.append("loop not detached")
-        if name != "selector-fault":
+        if not opts.get("short_mode") and name != "selector-fault":
             expected_mapped = sum(last - first + 1 for first, last in slots[inactive]["ranges"]) * 4096
             if values.get("MAPPED_BYTES") != str(expected_mapped):
                 problems.append("mapped bytes %s expected %d" % (values.get("MAPPED_BYTES"), expected_mapped))
@@ -623,12 +713,13 @@ def main():
                 name, values.get("WRITE_SECONDS"), values.get("MBPS"), values.get("MAPPED_BYTES")))
         else:
             if values.get("REBOOT_CALLS") != "0":
-                problems.append("selector fault rebooted")
+                problems.append("short/fault scenario rebooted")
         if problems:
             failed.append((name, problems))
             print("FAIL %s: %s" % (name, "; ".join(problems)))
         else:
-            print("PASS loop %s: 2 GiB slot, real partitions, protected bytes unchanged, loop detached" % name)
+            print("PASS loop %s: %d MiB data, real partitions, protected bytes unchanged, loop detached" % (
+                name, opts.get("data_bytes", DATA_BYTES) // MIB))
     server.shutdown()
     for name, problems in failed:
         print("FAIL %s: %s" % (name, "; ".join(problems)))

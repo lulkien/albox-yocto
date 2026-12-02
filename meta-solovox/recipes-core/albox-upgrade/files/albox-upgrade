@@ -17,6 +17,8 @@ WORK=${ALBOX_TMP:-/run/albox-upgrade}
 SLOT_SIZE_BYTES=2147483648
 BOOT_SIZE_BYTES=134217728
 DATA_SIZE_BYTES=268435456
+DATA_START_SECTOR=$((2048 + (BOOT_SIZE_BYTES + 2 * SLOT_SIZE_BYTES) / 512))
+DATA_MIN_SECTORS=$((DATA_SIZE_BYTES / 512))
 DISK_ID=abcd1234
 DISK_ID_OD=1234abcd
 BOOT_UUID=b0070000-0000-4000-8000-000000000001
@@ -85,12 +87,24 @@ partition_devices() {
 	done
 }
 
+is_mmc_disk() {
+	case "$1" in
+		mmcblk) return 1 ;;
+		mmcblk*[!0-9]*) return 1 ;;
+		mmcblk[0-9]*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
 cid_disk_count() {
 	cid=$1
 	count=0
 	for dir in "$SYSFS"/block/mmcblk*; do
 		[ -d "$dir" ] || continue
-		[ "$(partition_cid "${dir##*/}")" = "$cid" ] || continue
+		candidate=${dir##*/}
+		is_mmc_disk "$candidate" || continue
+		[ -r "$dir/device/cid" ] || continue
+		[ "$(partition_cid "$candidate")" = "$cid" ] || continue
 		count=$((count + 1))
 	done
 	printf '%s\n' "$count"
@@ -137,7 +151,9 @@ resolve_root_slot() {
 	for dir in "$SYSFS"/block/mmcblk*; do
 		[ -d "$dir" ] || continue
 		candidate=${dir##*/}
+		is_mmc_disk "$candidate" || continue
 		[ -e "$dir/$root_part" ] || continue
+		[ -r "$dir/device/cid" ] || die "root disk has no mmc CID: $candidate"
 		cid=$(partition_cid "$candidate")
 		[ -n "$cid" ] || die "root disk has no mmc CID: $candidate"
 		count=$(cid_disk_count "$cid")
@@ -154,20 +170,55 @@ disk_id_ok() {
 	[ "$bytes" = "$DISK_ID_OD" ] || die "disk ID mismatch: actual=${bytes:-none} expected=$DISK_ID"
 }
 
-check_part() {
+read_sysfs_uint() {
+	file=$1
+	[ -r "$file" ] || die "cannot read geometry file: $file"
+	value=$(cat "$file") || die "cannot read geometry file: $file"
+	case "$value" in
+		''|*[!0-9]*) die "invalid geometry in $file: actual=${value:-none}" ;;
+	esac
+	printf '%s\n' "$value"
+}
+
+check_part_identity() {
 	device=$1
 	partuuid=$2
 	label=$3
 	uuid=$4
-	size=$5
-	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
-	[ "$actual_size" = "$size" ] || die "size mismatch: device=$device actual=$actual_size expected=$size"
 	actual_partuuid=$(blkid -s PARTUUID -o value "$device" 2>/dev/null | tr 'A-Z' 'a-z') || actual_partuuid=
 	[ "$actual_partuuid" = "$partuuid" ] || die "PARTUUID mismatch: device=$device actual=${actual_partuuid:-none} expected=$partuuid"
 	actual_label=$(blkid -p -s LABEL -o value "$device" 2>/dev/null) || actual_label=
 	[ "$actual_label" = "$label" ] || die "LABEL mismatch: device=$device actual=${actual_label:-none} expected=$label"
 	actual_uuid=$(blkid -p -s UUID -o value "$device" 2>/dev/null | tr 'A-Z' 'a-z') || actual_uuid=
 	[ "$actual_uuid" = "$uuid" ] || die "UUID mismatch: device=$device actual=${actual_uuid:-none} expected=$uuid"
+}
+
+check_part() {
+	device=$1
+	size=$5
+	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
+	[ "$actual_size" = "$size" ] || die "size mismatch: device=$device actual=$actual_size expected=$size"
+	check_part_identity "$device" "$2" "$3" "$4"
+}
+
+check_data_part() {
+	device=$1
+	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
+	[ "$actual_size" -ge "$DATA_SIZE_BYTES" ] || die "size too small: device=$device actual=$actual_size minimum=$DATA_SIZE_BYTES"
+	check_part_identity "$device" abcd1234-04 data d0000000-0000-4000-8000-000000000004
+	part=${device##*/}
+	dir="$SYSFS/block/$DISK/$part"
+	p4_start=$(read_sysfs_uint "$dir/start")
+	p4_size=$(read_sysfs_uint "$dir/size")
+	p3_start=$(read_sysfs_uint "$SYSFS/block/$DISK/${DISK}p3/start")
+	p3_size=$(read_sysfs_uint "$SYSFS/block/$DISK/${DISK}p3/size")
+	disk_sectors=$(read_sysfs_uint "$SYSFS/block/$DISK/size")
+	[ "$p4_start" -eq "$DATA_START_SECTOR" ] || die "data start mismatch: device=$device actual=$p4_start expected=$DATA_START_SECTOR"
+	[ "$p4_size" -ge "$DATA_MIN_SECTORS" ] || die "data partition is smaller than the initial 256 MiB: device=$device actual=$p4_size sectors minimum=$DATA_MIN_SECTORS"
+	p3_end=$((p3_start + p3_size))
+	[ "$p3_end" -le "$p4_start" ] || die "data partition overlaps rootfs-B: p3_end=$p3_end p4_start=$p4_start"
+	p4_end=$((p4_start + p4_size))
+	[ "$p4_end" -le "$disk_sectors" ] || die "data partition exceeds disk: device=$device p4_end=$p4_end disk_sectors=$disk_sectors"
 }
 
 own_inactive_mount() {
@@ -225,7 +276,7 @@ preflight() {
 	check_part "$P1" abcd1234-01 boot "$BOOT_UUID" "$BOOT_SIZE_BYTES"
 	check_part "$ACTIVE" "$ACTIVE_PARTUUID" "$ACTIVE_LABEL" "$ACTIVE_UUID" "$SLOT_SIZE_BYTES"
 	check_part "$INACTIVE" "$INACTIVE_PARTUUID" "$INACTIVE_LABEL" "$INACTIVE_UUID" "$SLOT_SIZE_BYTES"
-	check_part "$DATA" abcd1234-04 data d0000000-0000-4000-8000-000000000004 "$DATA_SIZE_BYTES"
+	check_data_part "$DATA"
 	check_mounted "$INACTIVE" && die "inactive slot is mounted: $INACTIVE"
 	count=$(cid_disk_count "$CID")
 	[ "$count" = 1 ] || die "CID $CID matched $count mmc disks"

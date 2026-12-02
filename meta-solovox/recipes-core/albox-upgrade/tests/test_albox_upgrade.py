@@ -25,6 +25,17 @@ BOOT_UUID = "b0070000-0000-4000-8000-000000000001"
 A_UUID = "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"
 B_UUID = "b0000000-0000-4000-8000-000000000002"
 DATA_UUID = "d0000000-0000-4000-8000-000000000004"
+DATA_START_SECTOR = 8652800
+DATA_MIN_SECTORS = DATA_BYTES // 512
+DISK_SECTORS = DATA_START_SECTOR + DATA_MIN_SECTORS
+P3_START_SECTOR = DATA_START_SECTOR - (SLOT_BYTES // 512)
+PART_GEOMETRY = {
+    "mmcblk0p1": (2048, BOOT_BYTES // 512),
+    "mmcblk0p2": (2048 + BOOT_BYTES // 512, SLOT_BYTES // 512),
+    "mmcblk0p3": (P3_START_SECTOR, SLOT_BYTES // 512),
+    "mmcblk0p4": (DATA_START_SECTOR, DATA_MIN_SECTORS),
+}
+GROWN_DISK_SECTORS = 67108864
 STAMP = "20261201001348"
 BLOCK_DATA = b"UPGRADE-BLOCK" + bytes(4096 - len(b"UPGRADE-BLOCK"))
 BLOCK_SHA = hashlib.sha256(BLOCK_DATA).hexdigest()
@@ -96,7 +107,7 @@ case "$*" in
       mmcblk0p1) printf '%s\\n' abcd1234-01 ;;
       mmcblk0p2) printf '%s\\n' abcd1234-02 ;;
       mmcblk0p3) printf '%s\\n' abcd1234-03 ;;
-      mmcblk0p4) printf '%s\\n' abcd1234-04 ;;
+      mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' abcd1234-04 ;;
     esac
     ;;
   *LABEL*)
@@ -104,7 +115,7 @@ case "$*" in
       mmcblk0p1) printf '%s\\n' boot ;;
       mmcblk0p2) printf '%s\\n' rootfs-A ;;
       mmcblk0p3) printf '%s\\n' "${T586_P3_LABEL:-rootfs-B}" ;;
-      mmcblk0p4) printf '%s\\n' data ;;
+      mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "${T586_P4_LABEL:-data}" ;;
     esac
     ;;
   *UUID*)
@@ -112,7 +123,7 @@ case "$*" in
       mmcblk0p1) printf '%s\\n' "$T586_BOOT_UUID" ;;
       mmcblk0p2) printf '%s\\n' "$T586_A_UUID" ;;
       mmcblk0p3) printf '%s\\n' "${T586_P3_UUID:-$T586_B_UUID}" ;;
-      mmcblk0p4) printf '%s\\n' "$T586_DATA_UUID" ;;
+      mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "${T586_P4_UUID:-$T586_DATA_UUID}" ;;
     esac
     ;;
 esac
@@ -126,8 +137,11 @@ case "$target" in
   *mmcblk0p1) printf '%s\\n' "${T586_P1_SIZE:-134217728}" ;;
   *mmcblk0p2) printf '%s\\n' 2147483648 ;;
   *mmcblk0p3) printf '%s\\n' "${T586_P3_SIZE:-2147483648}" ;;
-  *mmcblk0p4) printf '%s\\n' 268435456 ;;
-  *) printf '%s\\n' 4698669056 ;;
+  *mmcblk0p4)
+    [ "${T586_MISSING_P4:-0}" = 1 ] && exit 1
+    printf '%s\\n' "${T586_P4_SIZE:-268435456}"
+    ;;
+  *) printf '%s\\n' "${T586_DISK_SIZE:-4698669056}" ;;
 esac
 """,
     "findmnt": """#!/bin/sh
@@ -277,6 +291,7 @@ class UpgradeTest(unittest.TestCase):
         for directory in (
             case / "bin", case / "sys/block/mmcblk0/device",
             case / "sys/block/mmcblk1/device",
+            case / "sys/block/mmcblk1boot0/device", case / "sys/block/mmcblk1boot1/device",
             case / "sys/block/mmcblk0/mmcblk0p1", case / "sys/block/mmcblk0/mmcblk0p2",
             case / "sys/block/mmcblk0/mmcblk0p3", case / "sys/block/mmcblk0/mmcblk0p4",
             case / "dev", case / "proc", case / "active/etc", case / "p1/extlinux",
@@ -288,6 +303,29 @@ class UpgradeTest(unittest.TestCase):
 
         write(case / "sys/block/mmcblk0/device/cid", CID + "\n")
         write(case / "sys/block/mmcblk1/device/cid", (CID if options.get("duplicate_cid") else OTHER_CID) + "\n")
+        geometry = {name: tuple(values) for name, values in PART_GEOMETRY.items()}
+        disk_sectors = options.get("disk_sectors", DISK_SECTORS)
+        if options.get("grown_data"):
+            disk_sectors = GROWN_DISK_SECTORS
+            geometry["mmcblk0p4"] = (DATA_START_SECTOR, GROWN_DISK_SECTORS - DATA_START_SECTOR)
+        for name, key in (("data_start", 0), ("data_sectors", 1)):
+            if name in options:
+                start, size = geometry["mmcblk0p4"]
+                values = [start, size]
+                values[key] = options[name]
+                geometry["mmcblk0p4"] = tuple(values)
+        if "p3_sectors" in options:
+            start, _ = geometry["mmcblk0p3"]
+            geometry["mmcblk0p3"] = (start, options["p3_sectors"])
+        if options.get("missing_data"):
+            shutil.rmtree(case / "sys/block/mmcblk0/mmcblk0p4")
+        write(case / "sys/block/mmcblk0/size", "%d\n" % disk_sectors)
+        for name, (start, size) in geometry.items():
+            directory = case / "sys/block/mmcblk0" / name
+            if not directory.is_dir():
+                continue
+            write(directory / "start", "%d\n" % start)
+            write(directory / "size", "%d\n" % size)
         for part in ("mmcblk0", "mmcblk0p1", "mmcblk0p2", "mmcblk0p3", "mmcblk0p4"):
             with open(case / "dev" / part, "wb") as target:
                 target.truncate(4096)
@@ -379,6 +417,13 @@ class UpgradeTest(unittest.TestCase):
             "T586_MOUNT_LINES": mount_lines,
             "T586_P1_SIZE": str(options.get("p1_size", BOOT_BYTES)),
             "T586_P3_SIZE": str(options.get("p3_size", SLOT_BYTES)),
+            "T586_P4_SIZE": str(options.get(
+                "data_size",
+                (GROWN_DISK_SECTORS - DATA_START_SECTOR) * 512 if options.get("grown_data") else DATA_BYTES,
+            )),
+            "T586_DISK_SIZE": str(disk_sectors * 512),
+            "T586_P4_LABEL": options.get("p4_label", "data"),
+            "T586_MISSING_P4": "1" if options.get("missing_data") else "0",
         })
         for key in ("p3_uuid", "p3_label"):
             if key in options:
@@ -621,6 +666,83 @@ class UpgradeTest(unittest.TestCase):
         self.assertTrue(mapped, lines)
         self.assertGreaterEqual(fixture["inactive_dev"].stat().st_size, (RANGES[-1][1] + 1) * 4096)
         print("PASS writer targets only the CID-bound inactive partition")
+
+    def assert_no_cid_noise(self, output):
+        self.assertNotIn("can't open", output)
+        self.assertNotIn("cannot open", output)
+
+    def test_cid_discovery_ignores_boot_devices_without_cid(self):
+        fixture = self.make_case("boot-cid")
+        result = self.run_upgrade(fixture, "--test")
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("TEST active=", output)
+        self.assert_no_cid_noise(output)
+        self.assertNotIn("writer ", "\n".join(self.trace(fixture)))
+        print("PASS CID discovery: mmcblk1boot0/1 without cid print no open errors")
+
+    def test_grown_data_partition_test_and_live_upgrade(self):
+        fixture = self.make_case("grown-data-test", grown_data=True)
+        result = self.run_upgrade(fixture, "--test")
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("TEST active=%s inactive=%s" % (fixture["active"], fixture["inactive"]), output)
+        self.assert_no_cid_noise(output)
+        self.assertNotIn("writer ", "\n".join(self.trace(fixture)))
+        print("PASS grown p4 --test: CID-bound layout accepted, no fetch or write")
+
+        status_fixture = self.make_case("grown-data-status", grown_data=True)
+        status_fixture["url"] = ""
+        status_result = self.run_upgrade(status_fixture, "--status")
+        status_output = self.output(status_result)
+        self.assertEqual(status_result.returncode, 0, status_output)
+        self.assertIn("state=selected-bsp-A", status_output)
+        self.assert_no_cid_noise(status_output)
+        print("PASS grown p4 --status: layout accepted, selector state readable")
+
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case("grown-data-upgrade-" + active, active=active, grown_data=True, own_mount=True)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
+                self.assertIn("REBOOT-REQUEST", output)
+                self.assertTrue(
+                    fixture["selector"].read_text().startswith("DEFAULT bsp-%s\n" % fixture["inactive"]),
+                    output,
+                )
+                self.assertEqual(self.state(fixture)["active"], before["active"])
+                self.assertEqual(self.state(fixture)["data"], before["data"])
+                self.assertIn("writer ", "\n".join(self.trace(fixture)))
+                self.assert_no_cid_noise(output)
+                print("PASS grown p4 live %s->%s: full data partition untouched, selector switched" % (active, fixture["inactive"]))
+
+    def test_grown_data_partition_refusals_leave_every_protected_byte(self):
+        overrun_sectors = GROWN_DISK_SECTORS - DATA_START_SECTOR + 8
+        scenarios = (
+            ("moved-start", {"data_start": DATA_START_SECTOR + 512}, "data start mismatch"),
+            ("undersize", {"data_sectors": DATA_MIN_SECTORS - 1, "data_size": DATA_BYTES - 512}, "size too small"),
+            ("overrun", {"data_sectors": overrun_sectors, "data_size": overrun_sectors * 512}, "data partition exceeds disk"),
+            ("p3-overlap", {"p3_sectors": DATA_START_SECTOR - P3_START_SECTOR + 1}, "data partition overlaps rootfs-B"),
+            ("wrong-label", {"p4_label": "not-data"}, "LABEL mismatch"),
+            ("missing-p4", {"missing_data": 1}, "cannot read size"),
+        )
+        for name, options, message in scenarios:
+            with self.subTest(name=name):
+                fixture = self.make_case("grown-refuse-" + name, grown_data=True, **options)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(message, output)
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertNotIn("writer ", "\n".join(self.trace(fixture)))
+                self.assertEqual(self.state(fixture), before)
+                self.assert_no_cid_noise(output)
+                print("PASS grown p4 refusal %s: %s, no write or selector change" % (name, message))
 
 
 if __name__ == "__main__":
