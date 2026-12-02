@@ -281,6 +281,82 @@ Use the `dd` fallback above only when `bmaptool` is unavailable. Confirm the
 card device with `lsblk` before every write; verify `lsblk -b` shows a 2 GiB p1
 starting at 1 MiB and p2 at 2049 MiB after the copy.
 
+## Human board verification protocol (pending)
+
+**Pending: not yet run by a human.** No agent flashes cards or touches target
+hardware; the Yocto builds and loop/QEMU proofs only prepare and verify the
+artifacts. Use a disposable card and save any data before starting. Identify the
+card with `lsblk` before every write; `<stamped>` names below are the timestamped
+files in `tmp/deploy/images/solovox-z8pro/` (the release proof records the exact
+duo and single stamps and their SHA-256 hashes).
+
+1. **First flash of duo A.** From a PC, unmount every partition of the card,
+   then write the full duo image with the matching bmap:
+
+   ```sh
+   lsblk
+   sudo bmaptool copy --bmap tmp/deploy/images/solovox-z8pro/<duo-stamped>.wic.bmap \
+     tmp/deploy/images/solovox-z8pro/<duo-stamped>.wic.gz /dev/sdX
+   ```
+
+   Use `gunzip -c ... | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync`
+   only if `bmaptool` is unavailable. Boot the card and record the serial console
+   showing `DEFAULT bsp-A`, `/etc/albox-rootfs-layout` = `duo`, and
+   `/etc/albox-build` equal to the duo stamp. Write a marker to the data
+   partition (p4) and record it for steps 2-5.
+
+2. **Healthy B upgrade.** On the running duo system, preview and then apply a
+   slot-specific stamped B payload:
+
+   ```sh
+   albox-upgrade --test http://10.21.50.2:8080/solovox-z8pro/<duo-rootfs-B-stamped>.rootfs.gz
+   albox-upgrade http://10.21.50.2:8080/solovox-z8pro/<duo-rootfs-B-stamped>.rootfs.gz
+   ```
+
+   Confirm `UPGRADE-OK active=A selected=B`, reboot, then record the console
+   showing `DEFAULT bsp-B`, `/etc/albox-build` equal to the B payload stamp and
+   the p4 marker still present. The A slot and p4 must be unchanged before the
+   selector flip.
+
+3. **Forced bad B and manual recovery.** On the disposable card, corrupt B (p3)
+   or arm a deliberately bad B payload, then let the selector choose B. Record
+   the failed boot. Remove the card, mount shared boot p1 in a PC card reader,
+   change `extlinux/extlinux.conf` from `DEFAULT bsp-B` back to `DEFAULT bsp-A`,
+   unmount, and boot the card again. Confirm A comes back with the p4 marker
+   intact and record that no automatic fallback was claimed.
+
+4. **Single flash-mode 2 GiB update.** Flash the full stamped single-layout WIC
+   to the card with its own `.wic.bmap` as in step 1, boot it, then arm and apply
+   a stamped single payload:
+
+   ```sh
+   albox-flash --status
+   albox-flash http://10.21.50.2:8080/solovox-z8pro/<single-rootfs-stamped>.rootfs.gz
+   reboot
+   ```
+
+   Select the `flash` extlinux label when prompted; after `WRITE-OK` and
+   `REBOOT-REQUEST`, record the new `/etc/albox-build`, a 2147483648-byte p1
+   (`lsblk -b`), and the preserved p2 data marker.
+
+5. **PC migrations both ways.** For single-to-duo and duo-to-single, back up the
+   data partition first (p2 for single, p4 for duo), copy the whole target
+   layout's stamped WIC with its matching `.wic.bmap`, then restore the data:
+
+   ```sh
+   sudo mount /dev/sdX<data-part> /mnt && sudo tar -C /mnt -cf <backup>.tar . && sudo umount /mnt
+   lsblk
+   sudo bmaptool copy --bmap tmp/deploy/images/solovox-z8pro/<target-stamped>.wic.bmap \
+     tmp/deploy/images/solovox-z8pro/<target-stamped>.wic.gz /dev/sdX
+   sudo mount /dev/sdX<data-part> /mnt && sudo tar -C /mnt -xf <backup>.tar && sudo umount /mnt
+   sudo lsblk -b /dev/sdX
+   ```
+
+   Repeat for the reverse direction; use the `dd` fallback only if `bmaptool`
+   is unavailable. Record `/etc/albox-rootfs-layout`, the build stamp, partition
+   geometry and restored marker after each migration. Leave the protocol marked
+   pending here until a human has run all five steps and attached serial logs.
+
 ## Machine and BSP details
 
 The Solovox machine config selects the Cortex-A53 tuning, Ophub's pinned 6.18.53 BSP

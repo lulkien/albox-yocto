@@ -73,7 +73,7 @@ build_boot_partition() {
 	data_mib=$9
 
 	check_wic "$wic" "$boot_mib" "$slot_mib" "$data_mib"
-	conf="$boot_root/extlinux/extlinux.conf"
+	conf="$boot_root/boot/extlinux/extlinux.conf"
 	[ -f "$conf" ] || fail "missing $conf"
 	default=$(awk '$1 == "DEFAULT" { print $2; exit }' "$conf")
 	[ "$default" = "bsp-A" ] || fail "extlinux default is ${default:-none}, expected bsp-A"
@@ -87,8 +87,9 @@ build_boot_partition() {
 	done < "$work/boot-refs"
 
 	rm -rf "$stage"
-	mkdir -p "$stage"
-	cp -a "$boot_root/." "$stage/"
+	mkdir -p "$stage/boot" "$stage/extlinux"
+	cp -a "$boot_root/boot/." "$stage/boot/"
+	cp -a "$conf" "$stage/extlinux/extlinux.conf"
 	image="$work/duo-boot.ext4"
 	rm -f "$image"
 	truncate -s $((boot_mib * 1048576)) "$image"

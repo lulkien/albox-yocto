@@ -129,9 +129,9 @@ def main():
             "${IMAGE_NAME_SUFFIX}", ".rootfs"),
     }
     assert len(set(names.values())) == len(names), names
-    assert names["duo-a"].endswith("duo-rootfs-A.rootfs")
-    assert names["duo-b"].endswith("duo-rootfs-B.rootfs")
-    assert '"rootfs.gz", "rootfs.bmap"' in layout_class
+    assert names["duo-a"].endswith("duo-rootfs-A")
+    assert names["duo-b"].endswith("duo-rootfs-B")
+    assert "' rootfs'" in machine and "rootfs.gz rootfs.bmap" in machine
     assert "IMAGE_LINK_NAME" not in machine
     print("distinct layout/slot basenames: %s" % ", ".join(sorted(names.values())))
 

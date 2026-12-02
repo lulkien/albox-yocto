@@ -106,14 +106,13 @@ def make_wic(path):
 
 def boot_tree(path):
     shutil.rmtree(path, ignore_errors=True)
-    (path / "extlinux").mkdir(parents=True)
-    (path / "dtbs/allwinner").mkdir(parents=True)
-    (path / "extlinux/extlinux.conf").write_text(SELECTOR.read_text())
+    (path / "boot/extlinux").mkdir(parents=True)
+    (path / "boot/extlinux/extlinux.conf").write_text(SELECTOR.read_text())
     for reference in re.findall(r"^\s*(?:LINUX|FDT|INITRD)\s+(/\S+)", SELECTOR.read_text(), re.M):
         target = path / reference.lstrip("/")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(("boot-asset:" + reference + "\n").encode())
-    (path / "boot-extra.txt").write_text("extra-boot-asset\n")
+    (path / "boot/boot-extra.txt").write_text("extra-boot-asset\n")
     return path
 
 
@@ -184,7 +183,7 @@ def check_boot_partition():
     for reference in re.findall(r"^\s*(?:LINUX|FDT|INITRD)\s+(/\S+)", SELECTOR.read_text(), re.M):
         name = reference.lstrip("/")
         assert ext4_cat(copy, name) == (boot / name).read_text(), name
-    assert ext4_cat(copy, "boot-extra.txt") == "extra-boot-asset\n"
+    assert ext4_cat(copy, "boot/boot-extra.txt") == "extra-boot-asset\n"
     print("PASS p1 boot bytes, A selector, four partition identities and SPL marker preserved")
 
 
@@ -192,7 +191,7 @@ def check_slot_payloads():
     source = SCRATCH / "rootfs-source"
     shutil.rmtree(source, ignore_errors=True)
     (source / "etc").mkdir(parents=True)
-    shutil.copytree(SCRATCH / "boot-source", source / "boot")
+    shutil.copytree(SCRATCH / "boot-source/boot", source / "boot", dirs_exist_ok=True)
     (source / "etc/fstab").write_text(
         "PARTUUID=abcd1234-02 / ext4 noatime,errors=remount-ro 0 1\n"
         "LABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n")
@@ -209,10 +208,10 @@ def check_slot_payloads():
     work = SCRATCH / "payload-work"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    a_base = "albox-image-graphics-solovox-z8pro-duo-rootfs-A.rootfs-20261202000000"
-    b_base = "albox-image-graphics-solovox-z8pro-duo-rootfs-B.rootfs-20261202000000"
-    a_link = "albox-image-graphics-solovox-z8pro-duo-rootfs-A.rootfs"
-    b_link = "albox-image-graphics-solovox-z8pro-duo-rootfs-B.rootfs"
+    a_base = "albox-image-graphics-solovox-z8pro-duo-rootfs-A-20261202000000"
+    b_base = "albox-image-graphics-solovox-z8pro-duo-rootfs-B-20261202000000"
+    a_link = "albox-image-graphics-solovox-z8pro-duo-rootfs-A"
+    b_link = "albox-image-graphics-solovox-z8pro-duo-rootfs-B"
     helper("payloads", a_image, deploy, work, a_base, b_base, a_link, b_link,
            A_UUID, B_UUID, "rootfs-A", "rootfs-B", SLOT_BYTES, bmaptool=True)
 
@@ -225,7 +224,7 @@ def check_slot_payloads():
     assert "LABEL=data /mnt/data" in ext4_cat(b_image, "etc/fstab")
     assert "PARTUUID=abcd1234-02 / ext4" in ext4_cat(a_image, "etc/fstab")
     assert ext4_cat(b_image, "etc/albox-slot-marker") == "slot-A\n"
-    for name in ("extlinux/extlinux.conf", "boot-extra.txt"):
+    for name in ("boot/extlinux/extlinux.conf", "boot/boot-extra.txt"):
         assert ext4_cat(a_image, name) == ext4_cat(b_image, name), name
 
     for slot, base in (("A", a_base), ("B", b_base)):

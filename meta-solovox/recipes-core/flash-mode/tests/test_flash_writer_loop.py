@@ -468,6 +468,11 @@ def main():
     args.rootfs = rootfs
 
     SCRATCH.mkdir(parents=True, exist_ok=True)
+    if not args.fixture and not payload_plain.is_file():
+        payload_plain = SCRATCH / ("deployed-" + rootfs.name[:-3])
+        with gzip.open(rootfs, "rb") as source, open(payload_plain, "wb") as target:
+            shutil.copyfileobj(source, target, 1 << 20)
+        print("DEPLOYED payload: decompressed %s -> %s" % (rootfs.name, payload_plain.name))
     stream_helper = SCRATCH / "albox-flash-stream"
     subprocess.run(
         ["gcc", "-O2", "-static", "-Wall", "-Wextra", "-Werror", str(STREAM_SRC), "-o", str(stream_helper)],

@@ -32,6 +32,7 @@ UPGRADE = FILES / "albox-upgrade"
 STREAM_SRC = COMMON / "albox-flash-stream.c"
 SCRATCH = ROOT / "tmp/upgrade-loop-proof"
 CONTAINER = "solovox-yocto-host:scarthgap"
+DOCKER = ROOT / "scripts/yocto-docker.sh"
 
 MIB = 1024 * 1024
 SLOT_BYTES = 2147483648
@@ -291,6 +292,51 @@ def prepare_case(case):
         directory.chmod(0o777)
 
 
+def bmap_ranges(path):
+    ranges = []
+    for node in ET.parse(path).getroot().find("BlockMap"):
+        text = node.text.strip()
+        first, last = (int(value) for value in text.split("-")) if "-" in text else (int(text), int(text))
+        ranges.append((first, last))
+    return ranges
+
+
+def ext4_cat(image, name):
+    result = subprocess.run(
+        [str(DOCKER), "debugfs", "-R", "cat /%s" % name, str(image)],
+        capture_output=True, check=True,
+    )
+    return result.stdout
+
+
+def deployed_payload(slot, directory, rootfs, bmap):
+    slot_dir = directory / ("slot-" + slot)
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    plain = pathlib.Path(str(rootfs).replace(".rootfs.gz", ".rootfs"))
+    if not plain.is_file():
+        plain = slot_dir / ("deployed-" + rootfs.name[:-3])
+        with gzip.open(rootfs, "rb") as source, open(plain, "wb") as target:
+            shutil.copyfileobj(source, target, 1 << 20)
+        print("DEPLOYED payload: decompressed %s -> %s" % (rootfs.name, plain.name))
+    ranges = bmap_ranges(bmap)
+    metadata = c2.metadata_blocks(plain)
+    uncovered = [block for block in sorted(metadata)
+                 if not any(first <= block <= last for first, last in ranges)]
+    print("METADATA_COVERAGE slot=%s blocks=%d uncovered=%d" % (slot, len(metadata), len(uncovered)))
+    if uncovered:
+        raise RuntimeError("ext4 metadata outside bmap ranges for %s: %s" % (slot, uncovered[:10]))
+    stage = slot_dir / "stage"
+    for source, target in (
+        ("boot/vmlinuz-6.18.53-ophub", "boot/vmlinuz-6.18.53-ophub"),
+        ("boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb",
+         "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb"),
+    ):
+        path = stage / target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(ext4_cat(plain, source))
+    return {"payload": plain, "compressed": rootfs, "bmap": bmap, "ranges": ranges, "stage": stage}
+
+
 def payload_name(slot):
     return "solovox-albox-image-graphics-duo-rootfs-%s-%s.rootfs" % (slot, STAMP)
 
@@ -318,11 +364,7 @@ def slot_payload(slot, directory):
     metadata = c2.metadata_blocks(payload)
     bmap = slot_dir / (name + ".bmap")
     subprocess.run(["bmaptool", "create", "-o", str(bmap), str(payload)], check=True)
-    ranges = []
-    for node in ET.parse(bmap).getroot().find("BlockMap"):
-        text = node.text.strip()
-        first, last = (int(value) for value in text.split("-")) if "-" in text else (int(text), int(text))
-        ranges.append((first, last))
+    ranges = bmap_ranges(bmap)
     uncovered = [block for block in sorted(metadata)
                  if not any(first <= block <= last for first, last in ranges)]
     print("METADATA_COVERAGE slot=%s blocks=%d uncovered=%d" % (slot, len(metadata), len(uncovered)))
@@ -401,7 +443,7 @@ def make_disk(path, active, slots, work):
     return {"ranges": ranges_file, "gaps": gap_file, "dir": slot_dir}
 
 
-def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fail_selector):
+def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fail_selector, stamp=STAMP):
     inactive = "B" if active == "A" else "A"
     values = {
         "@CASE@": str(case),
@@ -416,7 +458,7 @@ def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fai
         "@ACTIVE_MIB@": "129" if active == "A" else "2177",
         "@ACTIVE_SLOT@": active,
         "@INACTIVE_SLOT@": inactive,
-        "@STAMP@": STAMP,
+        "@STAMP@": stamp,
         "@CID@": CID,
         "@OTHER_CID@": "fedcba0987654321fedcba0987654321",
         "@BOOT_UUID@": BOOT_UUID,
@@ -446,9 +488,15 @@ def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fai
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", action="store_true", help="build synthetic 2 GiB duo payloads locally")
+    parser.add_argument("--wic")
+    for slot in ("A", "B"):
+        parser.add_argument("--rootfs-" + slot.lower())
+        parser.add_argument("--bmap-" + slot.lower())
     args = parser.parse_args()
-    if not args.fixture:
-        parser.error("--fixture is required; T587 owns deployed image proof")
+    if not args.fixture and not all(
+        (args.wic, args.rootfs_a, args.bmap_a, args.rootfs_b, args.bmap_b)
+    ):
+        parser.error("--wic and all --rootfs-{a,b}/--bmap-{a,b} are required without --fixture")
 
     shutil.rmtree(SCRATCH, ignore_errors=True)
     SCRATCH.mkdir(parents=True)
@@ -457,10 +505,33 @@ def main():
     work = SCRATCH / "work"
     work.mkdir()
     slots = {}
+    if args.fixture:
+        stamp = STAMP
+        for slot in ("A", "B"):
+            slots[slot] = slot_payload(slot, serve_root)
+    else:
+        wic = pathlib.Path(args.wic).resolve()
+        if not wic.is_file() or wic.stat().st_size != DISK_SIZE:
+            parser.error("missing or wrong-size WIC: %s" % wic)
+        stamps = set()
+        for slot in ("A", "B"):
+            rootfs = pathlib.Path(getattr(args, "rootfs_" + slot.lower())).resolve()
+            bmap = pathlib.Path(getattr(args, "bmap_" + slot.lower())).resolve()
+            for path in (rootfs, bmap):
+                if not path.is_file():
+                    parser.error("missing artifact: %s" % path)
+            match = re.search(r"-(\d{14})\.rootfs\.gz$", rootfs.name)
+            if not match:
+                parser.error("rootfs.gz name has no YYYYmmddHHMMSS stamp: %s" % rootfs.name)
+            stamps.add(match.group(1))
+            slots[slot] = deployed_payload(slot, work, rootfs, bmap)
+        if len(stamps) != 1:
+            parser.error("A and B payload stamps differ: %s" % sorted(stamps))
+        stamp = stamps.pop()
+        print("DEPLOYED duo payloads: slots A/B, stamp=%s, WIC=%d bytes" % (stamp, wic.stat().st_size))
     for slot in ("A", "B"):
-        slots[slot] = slot_payload(slot, serve_root)
-        (serve_root / (payload_name(slot) + ".gz")).write_bytes(slots[slot]["compressed"].read_bytes())
-        (serve_root / (payload_name(slot) + ".bmap")).write_bytes(slots[slot]["bmap"].read_bytes())
+        for source in (slots[slot]["compressed"], slots[slot]["bmap"]):
+            (serve_root / source.name).symlink_to(source)
 
     server = QuietServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(serve_root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -494,7 +565,7 @@ def main():
         prepare_case(case)
         disk = case / "disk.img"
         inactive = "B" if active == "A" else "A"
-        url = "http://127.0.0.1:%d/%s" % (port, payload_name(inactive) + ".gz")
+        url = "http://127.0.0.1:%d/%s" % (port, slots[inactive]["compressed"].name)
         gap_data = make_disk(disk, active, slots, work)
         setup = subprocess.run(
             ["/usr/sbin/losetup", "-fP", "--show", str(disk)],
@@ -509,7 +580,7 @@ def main():
             raise RuntimeError("loop partitions were not scanned: " + loop)
         container_name = "t586-upgrade-%s-%d" % (name, os.getpid())
         script = runner_for(case, loop, disk, url, slots[inactive], active, gap_data,
-                            stream_helper, fail_selector)
+                            stream_helper, fail_selector, stamp=stamp)
         output = ""
         try:
             result = subprocess.run(

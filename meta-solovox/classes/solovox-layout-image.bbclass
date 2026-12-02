@@ -1,6 +1,6 @@
 IMAGE_LINK_NAME = "${IMAGE_BASENAME}-${MACHINE}-${ALBOX_ROOTFS_LAYOUT}${IMAGE_NAME_SUFFIX}"
-ALBOX_ROOTFS_PAYLOAD_A_LINK_NAME = "${IMAGE_BASENAME}-${MACHINE}-duo-rootfs-A${IMAGE_NAME_SUFFIX}"
-ALBOX_ROOTFS_PAYLOAD_B_LINK_NAME = "${IMAGE_BASENAME}-${MACHINE}-duo-rootfs-B${IMAGE_NAME_SUFFIX}"
+ALBOX_ROOTFS_PAYLOAD_A_LINK_NAME = "${IMAGE_BASENAME}-${MACHINE}-duo-rootfs-A"
+ALBOX_ROOTFS_PAYLOAD_B_LINK_NAME = "${IMAGE_BASENAME}-${MACHINE}-duo-rootfs-B"
 
 ROOTFS_POSTPROCESS_COMMAND += " albox_record_rootfs_layout; albox_record_slot_size;"
 
@@ -35,11 +35,6 @@ do_image_complete[vardeps] += "ALBOX_ROOTFS_LAYOUT ALBOX_SLOT_SIZE_BYTES ALBOX_R
 
 python () {
     if d.getVar("ALBOX_ROOTFS_LAYOUT") == "duo":
-        fstypes = (d.getVar("IMAGE_FSTYPES") or "").split()
-        fstypes = [f for f in fstypes if f not in ("rootfs.gz", "rootfs.bmap")]
-        if "rootfs" not in fstypes:
-            fstypes.append("rootfs")
-        d.setVar("IMAGE_FSTYPES", " ".join(fstypes))
         d.appendVar("WIC_CREATE_EXTRA_ARGS", " --no-fstab-update")
         d.appendVar("IMAGE_POSTPROCESS_COMMAND", " albox_publish_duo_payloads;")
         d.appendVarFlag("do_image_wic", "depends", " e2fsprogs-native:do_populate_sysroot")
