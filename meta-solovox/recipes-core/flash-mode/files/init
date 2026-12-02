@@ -29,6 +29,7 @@ BMAP_ZERO=
 RANGES=
 DISK_IDS=
 DHCP_ATTEMPTS=${ALBOX_DHCP_ATTEMPTS:-3}
+SINGLE_P1_BYTES=2147483648
 
 echo "ALBOX flash init: C3 p1 writer"
 
@@ -235,9 +236,10 @@ else
 	[ -b "$P1" ] || h1 "p1 device node missing" "device=$P1 expected=block-device"
 fi
 
+size=$(blockdev --getsize64 "$P1" 2>/dev/null) || size=
+[ "$size" = "$SINGLE_P1_BYTES" ] || h1 "wrong p1 size" "actual=${size:-none} expected=$SINGLE_P1_BYTES"
 partuuid=$(blkid -s PARTUUID -o value "$P1" 2>/dev/null | tr 'A-Z' 'a-z') || partuuid=
 label=$(blkid -p -s LABEL -o value "$P1" 2>/dev/null) || label=
-size=$(blockdev --getsize64 "$P1" 2>/dev/null) || size=
 [ "$partuuid" = abcd1234-01 ] || h1 "wrong p1 PARTUUID" "actual=${partuuid:-none} expected=abcd1234-01"
 [ "$label" = rootfs ] || h1 "wrong p1 LABEL" "actual=${label:-none} expected=rootfs"
 [ "$size" = "$ALBOX_IMAGE_SIZE" ] || h1 "wrong p1 size" "actual=${size:-none} expected=$ALBOX_IMAGE_SIZE"

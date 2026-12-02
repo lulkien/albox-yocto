@@ -11,6 +11,8 @@ CONF=${ALBOX_EXTLINUX:-/boot/extlinux/extlinux.conf}
 BAK="${CONF}.bak"
 NEW="${CONF}.new"
 WORK=${ALBOX_TMP:-/tmp}
+LAYOUT_FILE=${ALBOX_LAYOUT_FILE:-/etc/albox-rootfs-layout}
+SINGLE_P1_BYTES=2147483648
 
 USAGE="usage: albox-flash <http-url> [--test] [--now] | --status | --cancel"
 
@@ -48,6 +50,16 @@ begin_mutation() {
 	fi
 }
 
+check_single_layout() {
+	layout=$(cat "$LAYOUT_FILE" 2>/dev/null) || layout=
+	[ "$layout" = single ] || die "layout stamp is not single: file=$LAYOUT_FILE actual=${layout:-none} expected=single"
+}
+
+check_p1_geometry() {
+	actual=$(blockdev --getsize64 "$P1" 2>/dev/null) || die "cannot read p1 size: $P1"
+	[ "$actual" = "$SINGLE_P1_BYTES" ] || die "p1 geometry is not 2 GiB: actual=${actual:-none} expected=$SINGLE_P1_BYTES"
+}
+
 resolve_root_disk() {
 	root_src=$(findmnt -no SOURCE / 2>/dev/null) || die "findmnt failed"
 	[ -n "$root_src" ] || die "no root device"
@@ -72,6 +84,8 @@ resolve_root_disk() {
 		[ "$partuuid" = abcd1234-01 ] || die "p1 PARTUUID mismatch on $DISK"
 		label=$(blkid -p -s LABEL -o value "$P1" 2>/dev/null) || label=
 		[ "$label" = rootfs ] || die "p1 LABEL mismatch on $DISK"
+		check_single_layout
+		check_p1_geometry
 		return 0
 	done
 	die "root disk has no bound mmc CID"
@@ -89,8 +103,8 @@ arm() {
 	url=$1
 	test_only=$2
 	url_ok "$url" || die "unsafe or unstamped URL: $url"
-	fetch_bmap "$url"
 	resolve_root_disk
+	fetch_bmap "$url"
 	config_is_unarmed "$CONF" || die "extlinux.conf is not in the clean unarmed state"
 	[ ! -e "$BAK" ] || die "unexpected backup: $BAK"
 	[ ! -e "$NEW" ] || die "unexpected staged file: $NEW"

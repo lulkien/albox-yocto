@@ -89,15 +89,18 @@ binds `0.0.0.0:8080`, so it answers on the LAN via `enp6s0` and also on
 Port 8080 must be free before starting the unit.
 
 Use the timestamped artifact names (for example
-`albox-image-graphics-solovox-z8pro.rootfs-YYYYmmddHHMMSS.rootfs.gz`), not the
-moving `.rootfs.wic` symlinks. Solovox builds publish `.rootfs.gz` and
-`.rootfs.bmap` beside the WIC; the bmap describes the uncompressed 1 GiB p1
+`albox-image-graphics-solovox-z8pro-single.rootfs-YYYYmmddHHMMSS.rootfs.gz` for
+the single layout), not the moving `.rootfs.wic` symlinks. Solovox builds
+publish `.rootfs.gz` and `.rootfs.bmap` beside the WIC; with
+`ALBOX_ROOTFS_LAYOUT = "single"` the bmap describes the uncompressed 2 GiB p1
 image. `DEPLOY_DIR_IMAGE` is sstate-managed and keeps only the latest build of
 each image, so an older URL can become 404 after a rebuild. Fetch and verify
 the bmap and image pair before arming an update.
 
 ## Flash a Solovox p1 update
 
+This section is for the single layout (`ALBOX_ROOTFS_LAYOUT = "single"`). The
+image installs `albox-flash` only; `albox-upgrade` belongs to the duo layout.
 On the board, arm a timestamped artifact from the image server, then reboot into
 the `flash` extlinux label:
 
@@ -110,9 +113,12 @@ albox-flash --cancel
 
 `--now` can follow the URL as well as precede it.
 
-Arming validates the URL stamp and the bmap checksum, and binds the update to
-the boot disk's mmC CID. It does not write the disk. On a read-only root it
-briefly remounts read-write for the extlinux edit and restores read-only.
+Arming validates the URL stamp and the bmap checksum, binds the update to the
+boot disk's mmC CID, and requires `/etc/albox-rootfs-layout` to contain `single`
+and p1 to be exactly 2147483648 bytes. It does not write the disk. On a
+read-only root it briefly remounts read-write for the extlinux edit and restores
+read-only. A missing or different layout stamp, or a 1 GiB p1, is refused before
+any fetch or extlinux edit.
 
 With `--now`, arming completes before the console asks `Reboot now and flash?
 [y/N]`. Only an interactive `y` syncs and reboots into flash mode. An empty
@@ -122,8 +128,9 @@ the board ARMED and prints the next steps: `reboot` to flash, or
 and `--cancel`, so dry runs and those modes keep their existing behavior.
 
 Flash mode identifies the disk by CID, never trusts the kernel mmc number, and
-checks p1's PARTUUID, label, size and mounts before doing anything. It streams
-the whole 1 GiB p1 through `wget | gunzip | albox-flash-stream | dd`, printing
+checks p1's fixed 2 GiB geometry, PARTUUID, label and mounts before doing
+anything. It streams the whole 2 GiB p1 through
+`wget | gunzip | albox-flash-stream | dd`, printing
 progress every ~10 s (`WRITE: progress <bytes>/<total> (<percent>%) elapsed=<elapsed>s`),
 then verifies every mapped range, every gap and the ext4 label/UUID before
 requesting a reboot. The MBR, SPL at 8 KiB and p2 are never opened. The console
@@ -142,21 +149,29 @@ reports one outcome:
   reflash the full WIC in a reader. p1 may be partially written; SPL and p2
   are untouched.
 
-Without a card, the proof script builds a disposable WIC-layout loop disk with
-an armed ext4 p1 and a sentinel p2, runs all five outcomes in a privileged
-container, and byte-compares p1, `[0, 1 MiB)` and p2:
+Without a card, the mock tests cover layout/geometry refusal and the focused
+writer outcomes; the proof script builds a disposable WIC-layout loop disk with
+an armed ext4 p1 and a sentinel p2, runs the outcomes in a privileged container,
+and byte-compares p1, `[0, 1 MiB)` and p2:
 
 ```sh
-ALBOX_REQUIRE_TARGET_BUSYBOX=1 python3 -m unittest discover \
-  -s meta-solovox/recipes-core/flash-mode/tests -p 'test_target_busybox.py' -v
-
 python3 -m unittest discover \
   -s meta-solovox/recipes-core/flash-mode/tests -p 'test_flash_mode.py' -v
+
+python3 meta-solovox/recipes-core/flash-mode/tests/test_flash_writer_loop.py --fixture
 
 python3 meta-solovox/recipes-core/flash-mode/tests/test_flash_writer_loop.py \
   --wic tmp/deploy/images/solovox-z8pro/<timestamped>.wic \
   --rootfs tmp/deploy/images/solovox-z8pro/<timestamped>.rootfs.gz \
   --bmap tmp/deploy/images/solovox-z8pro/<timestamped>.rootfs.bmap
+```
+
+The target BusyBox suite needs the built initramfs and is part of the final
+release proof:
+
+```sh
+ALBOX_REQUIRE_TARGET_BUSYBOX=1 python3 -m unittest discover \
+  -s meta-solovox/recipes-core/flash-mode/tests -p 'test_target_busybox.py' -v
 ```
 
 The final real-board check is manual: write a file to p2, arm and flash an
@@ -194,6 +209,25 @@ If `bmaptool` is unavailable, a slower fallback streams through `dd`:
 ```sh
 gunzip -c tmp/deploy/images/solovox-z8pro/<stamped>.wic.gz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
 ```
+
+### Move an old 1 GiB single-layout card to the 2 GiB single layout
+
+`albox-flash` never resizes the partition table. It refuses a card whose
+`/etc/albox-rootfs-layout` is not `single` or whose p1 is not 2147483648 bytes,
+before editing extlinux or rebooting. Flash mode repeats the geometry check
+before it mounts, fetches or writes p1. To migrate an existing 1 GiB card, copy
+the whole stamped single-layout WIC with the matching `.wic.bmap` from a PC as
+above, then restore the data you saved from p2:
+
+```sh
+sudo mount /dev/sdX2 /mnt && sudo tar -C /mnt -cf <backup>.tar . && sudo umount /mnt
+sudo bmaptool copy --bmap tmp/deploy/images/solovox-z8pro/<single-stamped>.wic.bmap tmp/deploy/images/solovox-z8pro/<single-stamped>.wic.gz /dev/sdX
+sudo mount /dev/sdX2 /mnt && sudo tar -C /mnt -xf <backup>.tar && sudo umount /mnt
+```
+
+Use the `dd` fallback above only when `bmaptool` is unavailable. Confirm the
+card device with `lsblk` before every write; verify `lsblk -b` shows a 2 GiB p1
+starting at 1 MiB and p2 at 2049 MiB after the copy.
 
 ## Machine and BSP details
 

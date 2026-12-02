@@ -8,11 +8,13 @@ The loop node is partitioned by the kernel and the CID seam maps it to mmcblk0p1
 
 import argparse
 import functools
+import gzip
 import hashlib
 import http.server
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -43,12 +45,21 @@ class QuietServer(http.server.ThreadingHTTPServer):
 
 CID = "1234567890abcdef1234567890abcdef"
 STALE_UUID = "11111111-2222-4333-8444-555555555555"
+ROOTFS_UUID = "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"
+FIXTURE_STAMP = "20261202000000"
 MIB = 1024 * 1024
 P1_START = MIB
-P1_SIZE = 1024 * MIB
-P2_START = P1_START + P1_SIZE
+P1_SIZE = 2048 * MIB
 P2_SIZE = 256 * MIB
+P2_START = P1_START + P1_SIZE
 DISK_SIZE = P2_START + P2_SIZE
+OLD_P1_SIZE = 1024 * MIB
+OLD_P2_START = P1_START + OLD_P1_SIZE
+OLD_DISK_SIZE = OLD_P2_START + P2_SIZE
+GEOMETRIES = {
+    "single": (P1_SIZE, P2_START, DISK_SIZE),
+    "old": (OLD_P1_SIZE, OLD_P2_START, OLD_DISK_SIZE),
+}
 
 RUNNER = """#!/bin/sh
 set -u
@@ -63,6 +74,7 @@ CONF=@CONF@
 BAK=@BAK@
 CASE=@CASE@
 OUT=@OUT@
+CALLS=@CALLS@
 MOUNTED=0
 cleanup() {
   [ "$MOUNTED" = 0 ] || umount "$CASE/mnt" >/dev/null 2>&1 || true
@@ -101,6 +113,7 @@ printf 'LABEL=rootfs / ext4 rw 0 0\\n' > "$CASE/proc/mounts"
 
 cat > "$CASE/bin/mount" <<'WRAP'
 #!/bin/sh
+printf 'MOUNT %s\\n' "$*" >> "@CALLS@"
 case "$*" in
   "-t proc "*|"-t sysfs "*|"-t devtmpfs "*|"-t tmpfs "*) exit 0 ;;
 esac
@@ -116,6 +129,11 @@ exec /usr/bin/mount $args
 WRAP
 chmod 0755 "$CASE/bin/mount"
 
+cat > "$CASE/bin/wget" <<'WRAP'
+#!/bin/sh
+printf 'WGET %s\\n' "$*" >> "@CALLS@"
+exec /usr/bin/wget "$@"
+WRAP
 cat > "$CASE/bin/udhcpc" <<'WRAP'
 #!/bin/sh
 exit 0
@@ -124,7 +142,7 @@ cat > "$CASE/bin/reboot" <<'WRAP'
 #!/bin/sh
 exit 0
 WRAP
-chmod 0755 "$CASE/bin/udhcpc" "$CASE/bin/reboot"
+chmod 0755 "$CASE/bin/wget" "$CASE/bin/udhcpc" "$CASE/bin/reboot"
 
 cat > "$CASE/bin/blkid" <<'WRAP'
 #!/bin/sh
@@ -169,6 +187,7 @@ chmod 0755 "$CASE/bin/blockdev"
 
 cat > "$CASE/bin/dd" <<'WRAP'
 #!/bin/sh
+printf 'DD %s\\n' "$*" >> "@CALLS@"
 args=
 for arg in "$@"; do
   case "$arg" in
@@ -188,8 +207,9 @@ sha256_device() {
   dd if="$1" bs=4M status=none 2>/dev/null | sha256sum | awk '{print $1}'
 }
 MBR_BEFORE=$(sha256_range "$DISK" 0 1)
-P2_BEFORE=$(sha256_range "$DISK" 1025 256)
+P2_BEFORE=$(sha256_range "$DISK" @P2_START_MIB@ 256)
 P1_BEFORE=$(sha256_device "${LOOP}p1")
+: > "$CALLS"
 
 PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_WRITER="@WRITER@" \\
 ALBOX_IMAGE_SIZE="@IMAGE_SIZE@" ALBOX_STREAM_HELPER="@STREAM_HELPER@" \\
@@ -202,9 +222,15 @@ echo "RC=$RC"
 cat "$OUT"
 
 MBR_AFTER=$(sha256_range "$DISK" 0 1)
-P2_AFTER=$(sha256_range "$DISK" 1025 256)
+P2_AFTER=$(sha256_range "$DISK" @P2_START_MIB@ 256)
 P1_AFTER=$(sha256_device "${LOOP}p1")
 P1_EXPECTED=$(gunzip -c "$ROOTFS" | sha256sum | awk '{print $1}')
+WGET_CALLS=$(grep -c '^WGET ' "$CALLS" || true)
+DD_CALLS=$(grep -c '^DD ' "$CALLS" || true)
+EXT4_MOUNTS=$(grep -c '^MOUNT -t ext4' "$CALLS" || true)
+echo "WGET_CALLS=$WGET_CALLS"
+echo "DD_CALLS=$DD_CALLS"
+echo "EXT4_MOUNTS=$EXT4_MOUNTS"
 echo "MBR_BEFORE=$MBR_BEFORE"
 echo "MBR_AFTER=$MBR_AFTER"
 echo "P2_BEFORE=$P2_BEFORE"
@@ -246,13 +272,33 @@ def corrupt_first_range(text):
     )
 
 
-def make_disk(path, wic):
+def write_geometry(path, p1_size, p2_start, disk_size):
     with open(path, "wb") as target:
-        target.truncate(DISK_SIZE)
+        target.truncate(disk_size)
+    with open(path, "r+b") as target:
+        target.seek(446)
+        target.write(bytes((0x80, 0xfe, 0xff, 0xff, 0x83, 0xfe, 0xff, 0xff)))
+        target.write(struct.pack("<II", P1_START // 512, p1_size // 512))
+        target.write(bytes((0x00, 0xfe, 0xff, 0xff, 0x83, 0xfe, 0xff, 0xff)))
+        target.write(struct.pack("<II", p2_start // 512, P2_SIZE // 512))
+        target.seek(510)
+        target.write(b"\x55\xaa")
+        target.seek(8192)
+        target.write(b"SPL-SENTINEL")
+
+
+def make_disk(path, p1_size, p2_start, disk_size, wic=None):
+    write_geometry(path, p1_size, p2_start, disk_size)
+    with open(path, "r+b") as target:
+        target.seek(p2_start + 4096)
+        target.write(b"SENTINEL-P2")
+    if wic is None:
+        return
     with open(wic, "rb") as source, open(path, "r+b") as target:
+        target.seek(0)
         target.write(source.read(P1_START))
-        source.seek(P2_START)
-        target.seek(P2_START)
+        source.seek(p2_start)
+        target.seek(p2_start)
         remaining = P2_SIZE
         while remaining:
             chunk = source.read(min(MIB, remaining))
@@ -260,11 +306,30 @@ def make_disk(path, wic):
                 raise RuntimeError("short WIC p2")
             remaining -= len(chunk)
             target.write(chunk)
-        target.seek(P2_START + 4096)
+        target.seek(p2_start + 4096)
         target.write(b"SENTINEL-P2")
 
 
-def runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream_helper):
+def make_fixture_artifacts():
+    fixture = SCRATCH / "fixture"
+    shutil.rmtree(fixture, ignore_errors=True)
+    fixture.mkdir(parents=True, exist_ok=True)
+    name = "albox-image-graphics-solovox-z8pro-single.rootfs-%s.rootfs" % FIXTURE_STAMP
+    payload = fixture / name
+    subprocess.run(["truncate", "-s", str(P1_SIZE), str(payload)], check=True)
+    subprocess.run(
+        ["/usr/sbin/mkfs.ext4", "-q", "-F", "-L", "rootfs", "-U", ROOTFS_UUID, str(payload)],
+        check=True,
+    )
+    rootfs = fixture / (name + ".gz")
+    with open(payload, "rb") as source, gzip.open(rootfs, "wb") as target:
+        shutil.copyfileobj(source, target, 1 << 20)
+    bmap = fixture / (name + ".bmap")
+    subprocess.run(["bmaptool", "create", "-o", str(bmap), str(payload)], check=True)
+    return rootfs, bmap
+
+
+def runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream_helper, p2_start):
     values = {
         "@DISK@": str(case / "disk.img"),
         "@SCENARIO@": args.scenario,
@@ -277,6 +342,8 @@ def runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream
         "@BAK@": str(bak),
         "@CASE@": str(case),
         "@OUT@": str(case / "init.out"),
+        "@CALLS@": str(case / "calls"),
+        "@P2_START_MIB@": str(p2_start // MIB),
         "@INIT@": str(INIT),
         "@LIB@": str(LIB),
         "@WRITER@": str(WRITER),
@@ -297,18 +364,26 @@ def runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--wic", required=True)
-    parser.add_argument("--rootfs", required=True)
-    parser.add_argument("--bmap", required=True)
+    parser.add_argument("--fixture", action="store_true", help="build all artifacts locally; no deployed image needed")
+    parser.add_argument("--wic")
+    parser.add_argument("--rootfs")
+    parser.add_argument("--bmap")
     args = parser.parse_args()
-    wic = pathlib.Path(args.wic).resolve()
-    rootfs = pathlib.Path(args.rootfs).resolve()
-    bmap_path = pathlib.Path(args.bmap).resolve()
-    for path in (wic, rootfs, bmap_path):
+    wic = None
+    if args.fixture:
+        rootfs, bmap_path = make_fixture_artifacts()
+    else:
+        if not (args.wic and args.rootfs and args.bmap):
+            parser.error("--wic, --rootfs and --bmap are required without --fixture")
+        wic = pathlib.Path(args.wic).resolve()
+        rootfs = pathlib.Path(args.rootfs).resolve()
+        bmap_path = pathlib.Path(args.bmap).resolve()
+        if not wic.is_file():
+            parser.error("missing artifact: %s" % wic)
+    for path in (rootfs, bmap_path):
         if not path.is_file():
             parser.error("missing artifact: %s" % path)
-    stamp = re.search(r"-(\d{14})\.rootfs\.gz$", rootfs.name)
-    if not stamp:
+    if not re.search(r"-(\d{14})\.rootfs\.gz$", rootfs.name):
         parser.error("rootfs.gz name has no YYYYmmddHHMMSS stamp")
     args.rootfs = rootfs
 
@@ -332,15 +407,17 @@ def main():
     corrupt_checksum = corrupt_bmap.split("<BmapFileChecksum> ")[1].split(" ")[0]
 
     scenarios = (
-        ("success", real_bmap, real_checksum, "rootfs", 0, ("WRITE-OK", "REBOOT-REQUEST"), ("H1:", "R:", "H3:")),
-        ("h1-guard", real_bmap, real_checksum, "data", 90, ("H1: wrong p1 LABEL",), ("REBOOT-REQUEST", "R:", "H3:")),
-        ("checksum-mismatch", real_bmap, "1" * 64, "rootfs", 0, ("R: bmap-checksum-mismatch", "REBOOT-REQUEST"), ("WRITE-OK", "H3:")),
-        ("truncated", real_bmap, real_checksum, "rootfs", 92, ("H3:", "flash the full wic"), ("REBOOT-REQUEST", "R:", "WRITE-OK")),
-        ("corrupt-range", corrupt_bmap, corrupt_checksum, "rootfs", 92, ("H3: step=range", "flash the full wic"), ("REBOOT-REQUEST", "R:", "WRITE-OK")),
+        ("success", "single", real_bmap, real_checksum, "rootfs", 0, ("WRITE-OK", "REBOOT-REQUEST"), ("H1:", "R:", "H3:")),
+        ("old-geometry", "old", real_bmap, real_checksum, "rootfs", 90, ("H1: wrong p1 size",), ("WRITE-OK", "R:", "H3:", "REBOOT-REQUEST")),
+        ("h1-guard", "single", real_bmap, real_checksum, "data", 90, ("H1: wrong p1 LABEL",), ("REBOOT-REQUEST", "R:", "H3:")),
+        ("checksum-mismatch", "single", real_bmap, "1" * 64, "rootfs", 0, ("R: bmap-checksum-mismatch", "REBOOT-REQUEST"), ("WRITE-OK", "H3:")),
+        ("truncated", "single", real_bmap, real_checksum, "rootfs", 92, ("H3:", "flash the full wic"), ("REBOOT-REQUEST", "R:", "WRITE-OK")),
+        ("corrupt-range", "single", corrupt_bmap, corrupt_checksum, "rootfs", 92, ("H3: step=range", "flash the full wic"), ("REBOOT-REQUEST", "R:", "WRITE-OK")),
     )
 
     failed = []
-    for name, bmap_text, checksum, label, expect_rc, markers, absent in scenarios:
+    for name, geometry, bmap_text, checksum, label, expect_rc, markers, absent in scenarios:
+        p1_size, p2_start, disk_size = GEOMETRIES[geometry]
         case = SCRATCH / name
         shutil.rmtree(case, ignore_errors=True)
         case.mkdir(parents=True)
@@ -354,7 +431,7 @@ def main():
             (served / rootfs.name).unlink()
             (served / rootfs.name).write_bytes((served / "truncated.gz").read_bytes())
         url = "http://127.0.0.1:%d/%s/%s" % (port, name, rootfs.name)
-        make_disk(case / "disk.img", wic)
+        make_disk(case / "disk.img", p1_size, p2_start, disk_size, wic)
         args.scenario = name
         conf = case / "extlinux.conf"
         bak = case / "extlinux.conf.bak"
@@ -372,7 +449,7 @@ def main():
             time.sleep(0.1)
         else:
             raise RuntimeError("loop partitions were not scanned: " + loop)
-        script = runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream_helper)
+        script = runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream_helper, p2_start)
         output = ""
         try:
             result = subprocess.run(
@@ -409,8 +486,10 @@ def main():
             problems.append("loop not detached")
         if name == "success" and values.get("P1_MATCH") != "yes":
             problems.append("p1 differs from decompressed rootfs")
-        if name == "h1-guard" and values.get("P1_UNCHANGED") != "yes":
+        if name in ("old-geometry", "h1-guard") and values.get("P1_UNCHANGED") != "yes":
             problems.append("H1 changed p1")
+        if name == "old-geometry" and any(values.get(key) != "0" for key in ("WGET_CALLS", "DD_CALLS", "EXT4_MOUNTS")):
+            problems.append("old geometry did not refuse before mount/fetch/write")
         if name == "checksum-mismatch" and values.get("CONFIG_RESTORED") != "yes":
             problems.append("R did not restore extlinux.conf from .bak")
         if name in ("truncated", "corrupt-range") and values.get("P1_UNCHANGED") == "yes":
@@ -425,6 +504,7 @@ def main():
         for name, problems in failed:
             print("FAIL %s: %s" % (name, "; ".join(problems)))
         return 1
+    print("preserve-p2/SPL: [0,1 MiB) and p2 byte-identical in %d scenarios; loops detached" % len(scenarios))
     print("PASS all real-loop outcomes: scanned p1, ro,noload preflight, byte comparisons, detach")
     return 0
 

@@ -23,9 +23,10 @@ URL = "http://10.21.50.2:8080/solovox-z8pro/albox-image-graphics-solovox-z8pro.r
 CID = "1234567890abcdef1234567890abcdef"
 OTHER_CID = "fedcba0987654321fedcba0987654321"
 PARTUUID = "abcd1234-01"
-IMAGE_SIZE = 1073741824
+IMAGE_SIZE = 2147483648
+OLD_IMAGE_SIZE = 1073741824
 IMAGE_BLOCKS = IMAGE_SIZE // 4096
-FIXTURE_SHA256 = "81f37deb06c974421c6bd91d361472865b05cb0c74fd53235f65c7d6f3ee31de"
+FIXTURE_SHA256 = "0148f2c3145c4d6cbd95e08ef01ba579d4b86a5cdd125d1aa08873d76b46f41a"
 FLASH_APPEND = "  APPEND console=ttyS0,115200 console=tty0 panic=30 clk_ignore_unused\n"
 PROMPT = "Reboot now and flash? [y/N]"
 ARMED_HINT = (
@@ -218,7 +219,7 @@ printf 'blockdev %s\\n' "$*" >> "$ALBOX_TRACE"
 case "$1" in
   --flushbufs) [ "${T562_FAIL_FLUSH:-0}" = 0 ] || exit 1; exit 0 ;;
 esac
-printf '%s\\n' "${T561_SIZE:-1073741824}"
+printf '%s\\n' "${T561_SIZE:-2147483648}"
 """,
     "udhcpc": """#!/bin/sh
 printf 'udhcpc %s\\n' "$*" >> "$ALBOX_TRACE"
@@ -420,6 +421,7 @@ def make_case(name, **options):
         case / "p1/boot/extlinux",
         case / "bmap",
         case / "work",
+        case / "etc",
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -430,6 +432,9 @@ def make_case(name, **options):
     for disk in ("mmcblk0", "mmcblk1"):
         for suffix in ("p1", "p2"):
             write(case / "dev" / (disk + suffix), b"device-sentinel")
+    layout = options.get("layout", "single")
+    if layout is not None:
+        write(case / "etc/albox-rootfs-layout", layout + "\n")
 
     valid = bmap_text()
     write(case / "bmap/valid.bmap", valid)
@@ -480,6 +485,7 @@ def make_case(name, **options):
             "ALBOX_PROC": str(case / "proc"),
             "ALBOX_DEV": str(case / "dev"),
             "ALBOX_EXTLINUX": str(case / "boot/extlinux/extlinux.conf"),
+            "ALBOX_LAYOUT_FILE": str(case / "etc/albox-rootfs-layout"),
             "ALBOX_P1_MNT": str(case / "p1"),
             "ALBOX_TMP": str(case / "work"),
             "ALBOX_TEST": "1",
@@ -812,6 +818,44 @@ class FlashModeTest(unittest.TestCase):
         self.assertNotIn("reboot ", "\n".join(trace(plain)), trace(plain))
         print("PASS --now argument forms, usage, dry-run/mode rejection and plain arm unchanged")
 
+    def test_arm_refuses_wrong_layout_and_old_geometry(self):
+        scenarios = (
+            ("wrong-layout", {"layout": "duo"}, "layout stamp is not single"),
+            ("missing-layout", {"layout": None}, "layout stamp is not single"),
+            ("old-geometry", {"size": OLD_IMAGE_SIZE}, "p1 geometry is not 2 GiB"),
+        )
+        for name, options, message in scenarios:
+            with self.subTest(name=name):
+                case = make_case("arm-guard-" + name, **options)
+                before = snapshot(case)
+                for args in ((URL,), (URL, "--test")):
+                    result = run(case, ALBOX_FLASH, *args)
+                    self.assertNotEqual(result.returncode, 0, self.output(result))
+                    self.assertIn(message, self.output(result), self.output(result))
+                    self.assertEqual(case["conf"].read_bytes(), UNARMED.encode())
+                    self.assertFalse(case["bak"].exists())
+                    self.assert_no_writes(trace(case))
+                    self.assertNotIn("wget ", "\n".join(trace(case)), trace(case))
+                    self.assertEqual(snapshot(case), before)
+        print("reject-old-geometry-before-arm: wrong/missing layout and old 1 GiB p1 refused before extlinux edit, remount, sync or reboot")
+
+    def test_init_refuses_old_geometry_before_mount_fetch_or_write(self):
+        case, checksum = self.writer_case("init-old-geometry", size=OLD_IMAGE_SIZE)
+        before = snapshot(case)
+        result = run(case, INIT)
+        output = self.output(result)
+        self.assertEqual(result.returncode, 90, output)
+        self.assertIn("H1: wrong p1 size", output, output)
+        self.assertIn("actual=%d expected=%d" % (OLD_IMAGE_SIZE, IMAGE_SIZE), self.detail(result, "H1"), output)
+        for marker in ("WRITE:", "R:", "H3:", "REBOOT-REQUEST"):
+            self.assertNotIn(marker, output, output)
+        lines = trace(case)
+        self.assertNotIn("wget ", "\n".join(lines), lines)
+        self.assertNotIn("mount -t ext4 -o ro,noload", "\n".join(lines), lines)
+        self.assert_no_writes(lines)
+        self.assertEqual(snapshot(case), before)
+        print("PASS RAM preflight refuses a 1 GiB p1 with H1 before mount, fetch or write")
+
     def test_p1_partuuid_uses_partition_table_probe(self):
         case = make_case("real-blkid-arm")
         before = snapshot(case)
@@ -955,7 +999,7 @@ class FlashModeTest(unittest.TestCase):
         self.assertLess(trace_index(lines, "cp "), 0, lines)
         self.assertLess(trace_index(lines, "mv "), 0, lines)
         self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), sha256_file(case["image"]))
-        print("PASS writer streams exact 1 GiB, verifies ranges/gaps/label/UUID and reboots")
+        print("PASS writer streams exact 2 GiB, verifies ranges/gaps/label/UUID and reboots")
 
     def test_short_pipe_reads_with_partial_records_succeed_with_wc_counter(self):
         case, checksum = self.writer_case("writer-short-reads", dd="busybox", gunzip="throttle")
@@ -973,7 +1017,7 @@ class FlashModeTest(unittest.TestCase):
         self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), sha256_file(case["image"]))
         self.assertNotIn("head ", "\n".join(trace(case)))
         self.assertNotIn("conv=fsync", "\n".join(trace(case)))
-        print("PASS partial records from BusyBox dd succeed when wc -c counts exact 1 GiB")
+        print("PASS partial records from BusyBox dd succeed when wc -c counts exact 2 GiB")
 
     def test_gap_read_error_fails_closed_with_offset_diagnostics(self):
         case, checksum = self.writer_case("writer-gap-read-error", dd="gap-read-error")
@@ -1263,7 +1307,7 @@ exit 0
             ("range", {"body": writer_bmap(WRITER_RANGES, bad_range)}, "range",
              "first=0 last=0 expected=%s actual=" % ("b" * 64)),
             ("gap", {"blocks": gap_blocks}, "gap", "first=1 count=8191 nonzero="),
-            ("trailing-gap", {"blocks": trailing_blocks}, "gap", "first=200001 count=62143 nonzero="),
+            ("trailing-gap", {"blocks": trailing_blocks}, "gap", "first=200001 count=324287 nonzero="),
         )
         for name, writer_options, step, detail_fragment in scenarios:
             with self.subTest(name=name):
@@ -1318,6 +1362,7 @@ exit 0
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         return result.stdout.decode(errors="replace")
 
+    @unittest.skipUnless(INITRAMFS.is_file(), "built initramfs is a T581 child 5 release artifact")
     def test_built_initramfs_has_real_boot_root_and_dependencies(self):
         data, entries = self.initramfs_archive()
         for path in (
