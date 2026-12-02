@@ -247,10 +247,20 @@ def main():
     assert "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90" not in fstab
     wks = WKS.read_text()
     assert "--label rootfs" in wks and "--fsuuid 9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90" in wks
-    mp_root_line = re.sub(r"^[^ ]* / ext4 .*", "LABEL=rootfs / ext4 ro,noatime,errors=remount-ro 0 0", fstab.splitlines()[0])
-    assert mp_root_line == "LABEL=rootfs / ext4 ro,noatime,errors=remount-ro 0 0"
-    assert "LABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2" in fstab
-    print("PASS fstab labels (rootfs/data source entries; MP root remount rule preserves data entry)")
+    recipe = RECIPE.read_text()
+    sed_match = re.search(r"sed -i '([^']+)' \$\{IMAGE_ROOTFS\}", recipe)
+    assert sed_match, "MP fstab rewrite is missing"
+    sed_expr = sed_match.group(1)
+    assert r"\1" in sed_expr and "LABEL=rootfs" not in sed_expr
+    mp_fstab = subprocess.run(["sed", "-e", sed_expr], input=fstab, text=True,
+                              capture_output=True, check=True).stdout
+    assert mp_fstab.splitlines()[0] == "LABEL=rootfs / ext4 ro,noatime,errors=remount-ro 0 0"
+    assert "LABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2" in mp_fstab
+    duo_root = "PARTUUID=abcd1234-02 / ext4 noatime,errors=remount-ro 0 1\n"
+    mp_duo = subprocess.run(["sed", "-e", sed_expr], input=duo_root, text=True,
+                            capture_output=True, check=True).stdout
+    assert mp_duo == "PARTUUID=abcd1234-02 / ext4 ro,noatime,errors=remount-ro 0 0\n"
+    print("PASS fstab labels (rootfs/data entries; MP preserves field 1 and sets ro for single and duo)")
 
     p, _, data, state, _ = run("changed-generation", lower="g2", applied="g1")
     assert "INIT_REACHED" in p.stdout

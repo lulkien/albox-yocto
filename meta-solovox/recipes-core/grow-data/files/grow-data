@@ -62,7 +62,63 @@ if [ ! -r "/sys/class/block/$part/start" ] || [ ! -r "/sys/class/block/$part/siz
 fi
 
 start=$(cat "/sys/class/block/$part/start")
+layout=$(cat /etc/albox-rootfs-layout 2>/dev/null || true)
+slot_bytes=$(cat /etc/albox-slot-size-bytes 2>/dev/null || true)
+case "$slot_bytes" in
+	''|*[!0-9]*) fail "invalid or missing rootfs slot size stamp" ;;
+esac
+slot_sectors=$((slot_bytes / 512))
+boot_sectors=$((128 * 2048))
+case "$layout" in
+	single)
+		expected_partno=2
+		expected_start=$((2048 + slot_sectors))
+		previous=""
+		;;
+	duo)
+		expected_partno=4
+		expected_start=$((2048 + boot_sectors + 2 * slot_sectors))
+		previous="1 2 3"
+		;;
+	*) fail "unknown rootfs layout stamp: ${layout:-none}" ;;
+esac
+if [ "$partno" -ne "$expected_partno" ]; then
+	fail "$layout layout data must be p$expected_partno, found p$partno"
+fi
+if [ "$start" -ne "$expected_start" ]; then
+	fail "$layout layout data must start at sector $expected_start, found $start"
+fi
+for previous_partno in $previous; do
+	previous_part="$disk"p"$previous_partno"
+	previous_dir="/sys/class/block/$disk/$previous_part"
+	if [ ! -r "$previous_dir/start" ] || [ ! -r "$previous_dir/size" ]; then
+		fail "cannot read geometry of $previous_part before growing data"
+	fi
+	previous_start=$(cat "$previous_dir/start")
+	previous_size=$(cat "$previous_dir/size")
+	case "$previous_partno" in
+		1) expected_previous_start=2048 ;;
+		2)
+			if [ "$layout" = duo ]; then
+				expected_previous_start=$((2048 + boot_sectors))
+			else
+				expected_previous_start=$((2048 + slot_sectors))
+			fi
+			;;
+		3) expected_previous_start=$((2048 + boot_sectors + slot_sectors)) ;;
+	esac
+	if [ "$previous_start" -ne "$expected_previous_start" ]; then
+		fail "$previous_part starts at $previous_start, expected $expected_previous_start"
+	fi
+	if [ "$previous_size" -le 0 ]; then
+		fail "$previous_part has no size before growing data"
+	fi
+done
+
 psize=$(cat "/sys/class/block/$part/size")
+if [ "$psize" -lt $((256 * 2048)) ]; then
+	fail "data partition is smaller than the initial 256 MiB: $psize sectors"
+fi
 dsize=$(cat "/sys/class/block/$disk/size")
 last=$((dsize - 1))
 

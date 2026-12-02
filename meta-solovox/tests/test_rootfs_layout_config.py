@@ -15,6 +15,12 @@ P1_CLASS = ROOT / "meta-solovox/classes/solovox-p1-image.bbclass"
 INITRAMFS = ROOT / "meta-solovox/recipes-core/images/albox-flash-initramfs.bb"
 LIB = ROOT / "meta-solovox/recipes-core/flash-mode/files/albox-flash-lib.sh"
 STREAM = ROOT / "meta-solovox/recipes-core/flash-mode/files/albox-flash-stream.c"
+HELPER = ROOT / "meta-solovox/recipes-core/images/files/albox-duo-finalize.sh"
+DUO_SELECTOR = ROOT / "meta-solovox/recipes-core/images/files/extlinux-duo.conf"
+IMAGE_APPEND = ROOT / "meta-solovox/recipes-core/images/albox-image-%.bbappend"
+UPGRADE_RECIPE = ROOT / "meta-solovox/recipes-core/albox-upgrade/albox-upgrade_1.0.bb"
+GROW_DATA = ROOT / "meta-solovox/recipes-core/grow-data/files/grow-data"
+MP_RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
 
 
 def variable(name, text):
@@ -34,9 +40,11 @@ def check_wicvars(layout_inc, wic_class):
     default = re.search(r'^WICVARS\s*\?=\s*"([^"]*)"', wic_class, re.M)
     assert default, "missing WICVARS ?= in Poky wic class"
     assert "RECIPE_SYSROOT_NATIVE" in default.group(1).split(), default.group(0)
-    for name in ("ALBOX_ROOTFS_LAYOUT", "ALBOX_SLOT_SIZE_MIB", "ALBOX_SLOT_SIZE_BYTES"):
+    for name in ("ALBOX_ROOTFS_LAYOUT", "ALBOX_SLOT_SIZE_MIB", "ALBOX_SLOT_SIZE_BYTES",
+                 "ALBOX_DUO_BOOT_SIZE_MIB", "ALBOX_DUO_DATA_SIZE_MIB", "ALBOX_BOOT_FSUUID",
+                 "ALBOX_ROOTFS_A_FSUUID", "ALBOX_ROOTFS_B_FSUUID", "ALBOX_DATA_FSUUID"):
         assert name in append.group(1).split(), name
-    print("WICVARS default+append: RECIPE_SYSROOT_NATIVE + 3 ALBOX names")
+    print("WICVARS default+append: RECIPE_SYSROOT_NATIVE + 9 ALBOX names")
 
 
 def main():
@@ -49,7 +57,7 @@ def main():
 
     default_layout = variable("ALBOX_ROOTFS_LAYOUT", layout_inc)
     slot_mib = variable("ALBOX_SLOT_SIZE_MIB", layout_inc)
-    assert default_layout == "single", default_layout
+    assert default_layout == "duo", default_layout
     assert slot_mib == "2048", slot_mib
     assert '"single", "duo"' in layout_inc and "bb.fatal" in layout_inc
     assert "invalid ALBOX_ROOTFS_LAYOUT" in layout_inc
@@ -59,17 +67,33 @@ def main():
     check_wicvars(layout_inc, WIC_CLASS.read_text())
     assert "wic.bmap" in variable("IMAGE_FSTYPES", machine)
 
+    values = {name: variable(name, layout_inc) for name in (
+        "ALBOX_SLOT_SIZE_MIB", "ALBOX_DUO_BOOT_SIZE_MIB", "ALBOX_DUO_DATA_SIZE_MIB",
+        "ALBOX_BOOT_FSUUID", "ALBOX_ROOTFS_A_FSUUID", "ALBOX_ROOTFS_B_FSUUID", "ALBOX_DATA_FSUUID",
+    )}
     templates = {"single": SINGLE_WKS, "duo": DUO_WKS}
+    rendered = {}
     for name, path in templates.items():
-        rendered = path.read_text().replace("${ALBOX_SLOT_SIZE_MIB}", slot_mib)
-        assert "--fixed-size %sM" % slot_mib in rendered, path
-        assert "--align 8" in rendered, path
+        rendered[name] = path.read_text()
+        for key, value in values.items():
+            rendered[name] = rendered[name].replace("${%s}" % key, value)
+        assert "--fixed-size %sM" % slot_mib in rendered[name], path
+        assert "--align 8" in rendered[name], path
+        assert "--source empty" not in rendered[name], path
         assert "abcd1234" in machine
         print("%s=%s" % (name, slot_mib))
 
-    assert "rootfs-A" in DUO_WKS.read_text() and "rootfs-B" in DUO_WKS.read_text()
-    assert DUO_WKS.read_text().count("--fixed-size ${ALBOX_SLOT_SIZE_MIB}M") == 2
-    print("invalid-layout rejected")
+    duo_wks = DUO_WKS.read_text()
+    assert "rootfs-A" in duo_wks and "rootfs-B" in duo_wks
+    assert duo_wks.count("--fixed-size ${ALBOX_SLOT_SIZE_MIB}M") == 2
+    assert "--label boot --active" in duo_wks and duo_wks.count("--active") == 1
+    fsuuids = [values[key] for key in ("ALBOX_BOOT_FSUUID", "ALBOX_ROOTFS_A_FSUUID",
+                                        "ALBOX_ROOTFS_B_FSUUID", "ALBOX_DATA_FSUUID")]
+    assert len(set(fsuuids)) == 4 and all("--fsuuid %s" % value in rendered["duo"] for value in fsuuids)
+    assert "--size ${ALBOX_DUO_BOOT_SIZE_MIB}M" in duo_wks
+    assert "--size ${ALBOX_DUO_DATA_SIZE_MIB}M" in duo_wks
+    assert "--no-fstab-update" in layout_class and "rootfs" in layout_class
+    print("invalid-layout rejected; boot/A/B/data identities unique")
 
     slot_bytes = int(slot_mib) * 1024 * 1024
     assert slot_bytes == 2147483648, slot_bytes
@@ -106,6 +130,26 @@ def main():
     assert '"rootfs.gz", "rootfs.bmap"' in layout_class
     assert "IMAGE_LINK_NAME" not in machine
     print("distinct layout/slot basenames: %s" % ", ".join(sorted(names.values())))
+
+    append = IMAGE_APPEND.read_text()
+    assert "albox-duo-finalize.sh" in append and "extlinux-duo.conf" in append
+    assert "'albox-flash util-linux-findmnt' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'single'" in append
+    assert "'albox-upgrade' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo'" in append
+    assert "albox_install_duo_selector" in append and "albox_set_duo_fstab" in append
+    selector = DUO_SELECTOR.read_text()
+    assert selector.startswith("DEFAULT bsp-A")
+    assert "root=PARTUUID=abcd1234-02" in selector and "root=PARTUUID=abcd1234-03" in selector
+    helper = HELPER.read_text()
+    for mode in ("check-wic", "p1", "payloads"):
+        assert mode in helper, mode
+    assert "mkfs.ext4" in helper and "dumpe2fs" in helper and "bmaptool create" in helper
+    stub = UPGRADE_RECIPE.read_text()
+    assert 'FILES:${PN} = "${sbindir}/albox-upgrade"' in stub
+    grow = GROW_DATA.read_text()
+    assert "/etc/albox-rootfs-layout" in grow and "/etc/albox-slot-size-bytes" in grow
+    assert "expected_partno=4" in grow and "expected_partno=2" in grow
+    assert "sed -i '1s|^\\([^ ]* / ext4 \\).*|" in MP_RECIPE.read_text()
+    print("duo selector, fail-closed stub, grow-data preflight and MP field-1 rule present")
     return 0
 
 

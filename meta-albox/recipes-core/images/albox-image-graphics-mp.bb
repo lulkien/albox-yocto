@@ -41,7 +41,7 @@ albox_mp_read_only_rootfs() {
 	# The class template is mode 1: this wrapper runs before BusyBox init.
 	install -d ${IMAGE_ROOTFS}${sysconfdir}/default
 	if [ -f ${IMAGE_ROOTFS}${sysconfdir}/fstab ]; then
-		sed -i '1s|^[^ ]* / ext4 .*|LABEL=rootfs / ext4 ro,noatime,errors=remount-ro 0 0|' ${IMAGE_ROOTFS}${sysconfdir}/fstab
+		sed -i '1s|^\([^ ]* / ext4 \).*|\1ro,noatime,errors=remount-ro 0 0|' ${IMAGE_ROOTFS}${sysconfdir}/fstab
 	fi
 	if [ -f ${IMAGE_ROOTFS}${sysconfdir}/default/rcS ]; then
 		sed -i 's/^ROOTFS_READ_ONLY=.*/ROOTFS_READ_ONLY=yes/' ${IMAGE_ROOTFS}${sysconfdir}/default/rcS

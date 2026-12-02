@@ -90,7 +90,8 @@ def check_config():
     append = IMAGE_APPEND.read_text()
     recipe = FLASH_RECIPE.read_text()
     wks = SINGLE_WKS.read_text()
-    assert "albox-flash" in append and "albox-upgrade" not in append, append
+    assert "'albox-flash util-linux-findmnt' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'single'" in append, append
+    assert "'albox-upgrade' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo'" in append, append
     assert "ALBOX_ROOTFS_LAYOUT" in append and "solovox-z8pro" in append, append
     assert "util-linux-blockdev" in recipe, recipe
     assert "--align 8" in wks and "--fixed-size ${ALBOX_SLOT_SIZE_MIB}M" in wks, wks
@@ -99,7 +100,7 @@ def check_config():
     for path in (FLASH, INIT):
         assert "2147483648" in path.read_text(), path
     assert "layout stamp is not single" in FLASH.read_text()
-    print("single=2048 albox-flash present albox-upgrade absent util-linux-blockdev present")
+    print("single=2048 albox-flash selected, albox-upgrade only for duo, util-linux-blockdev present")
 
 
 def main():

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fail-closed placeholder. T586 supplies the online inactive-slot updater.
+echo "albox-upgrade: unavailable in this build; no disk or boot selector changed" >&2
+exit 1
