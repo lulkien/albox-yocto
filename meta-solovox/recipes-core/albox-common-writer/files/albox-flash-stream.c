@@ -509,6 +509,7 @@ static int mapped_stream(const char *bytes_path, const char *ranges_path,
 	uint64_t mapped_blocks = 0;
 	uint64_t total_bytes = 0;
 	uint64_t output_bytes = 0;
+	uint64_t next_sync = 32ULL * 1024 * 1024;
 	int fd = -1;
 	int rc = 1;
 	int saved;
@@ -595,6 +596,13 @@ static int mapped_stream(const char *bytes_path, const char *ranges_path,
 				}
 				sha256_update(&ranges[index].ctx, buf + off, take);
 				output_bytes += (uint64_t)take;
+				if (output_bytes >= next_sync) {
+					if (fdatasync(fd) != 0) {
+						perror("albox-flash-stream: fdatasync");
+						goto done;
+					}
+					next_sync += 32ULL * 1024 * 1024;
+				}
 			}
 			off += take;
 		}

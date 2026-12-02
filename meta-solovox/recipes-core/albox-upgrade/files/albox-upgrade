@@ -436,6 +436,7 @@ STAMP=$(url_stamp "$URL")
 
 preflight
 [ "$PAYLOAD_SLOT" = "$INACTIVE_SLOT" ] || die "payload slot $PAYLOAD_SLOT does not match inactive slot $INACTIVE_SLOT"
+mkdir -p "$WORK" || die "cannot create work directory: $WORK"
 fetch_bmap "$URL"
 preflight
 

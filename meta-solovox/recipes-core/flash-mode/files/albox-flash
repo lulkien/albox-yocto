@@ -104,6 +104,7 @@ arm() {
 	test_only=$2
 	url_ok "$url" || die "unsafe or unstamped URL: $url"
 	resolve_root_disk
+	mkdir -p "$WORK" || die "cannot create work directory: $WORK"
 	fetch_bmap "$url"
 	config_is_unarmed "$CONF" || die "extlinux.conf is not in the clean unarmed state"
 	[ ! -e "$BAK" ] || die "unexpected backup: $BAK"

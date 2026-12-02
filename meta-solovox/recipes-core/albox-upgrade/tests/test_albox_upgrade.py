@@ -285,6 +285,26 @@ exec /usr/bin/python3 @WRITER_PY@ "$2" "$3" "$1" "$4" "${T586_WRITER_MODE:-ok}"
 
 
 class UpgradeTest(unittest.TestCase):
+    def test_missing_work_directory(self):
+        fixture = self.make_case("missing-work-dir")
+        work = fixture["path"] / "missing" / "nested"
+        fixture["env"]["ALBOX_TMP"] = str(work)
+        result = self.run_upgrade(fixture, "--test")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("TEST active=", result.stdout)
+        self.assertTrue(work.is_dir())
+        self.assertTrue(any(line.startswith("wget ") for line in self.trace(fixture)))
+
+        blocked = fixture["path"] / "regular-file"
+        blocked.write_text("sentinel")
+        fixture["env"]["ALBOX_TMP"] = str(blocked / "nested")
+        (fixture["path"] / "trace").write_text("")
+        result = self.run_upgrade(fixture, "--test")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot create work directory", self.output(result))
+        self.assertFalse(any(line.startswith("wget ") for line in self.trace(fixture)))
+        print("PASS missing work dir: bmap fetch succeeds")
+
     def make_case(self, name, active="A", url=None, **options):
         case = SCRATCH / name
         shutil.rmtree(case, ignore_errors=True)

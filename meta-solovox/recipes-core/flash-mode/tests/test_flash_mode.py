@@ -637,6 +637,47 @@ def snapshot(case):
 
 
 class FlashModeTest(unittest.TestCase):
+    def test_missing_work_directory(self):
+        case = make_case("missing-work-arm")
+        work = case["path"] / "missing" / "nested"
+        case["env"]["ALBOX_TMP"] = str(work)
+        result = run(case, ALBOX_FLASH, URL, "--test")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("TEST url=", result.stdout)
+        self.assertTrue(work.is_dir())
+        self.assertTrue(any(line.startswith("wget ") for line in trace(case)))
+
+        blocked = case["path"] / "regular-file"
+        blocked.write_text("sentinel")
+        case["env"]["ALBOX_TMP"] = str(blocked / "nested")
+        case["trace"].write_text("")
+        before = case["conf"].read_bytes()
+        result = run(case, ALBOX_FLASH, URL, "--test")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot create work directory", self.output(result))
+        self.assertFalse(any(line.startswith("wget ") for line in trace(case)))
+        self.assertEqual(case["conf"].read_bytes(), before)
+
+        init_case, _ = self.writer_case("missing-work-init", writer_options={"gap": True})
+        init_work = init_case["path"] / "missing" / "nested"
+        init_case["env"]["ALBOX_TMP"] = str(init_work)
+        result = run(init_case, INIT)
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("WRITE-OK", result.stdout)
+        self.assertTrue(init_work.is_dir())
+
+        failed_case, _ = self.writer_case("blocked-work-init", writer_options={"gap": True})
+        blocked_init = failed_case["path"] / "regular-file"
+        blocked_init.write_text("sentinel")
+        failed_case["env"]["ALBOX_TMP"] = str(blocked_init / "nested")
+        result = run(failed_case, INIT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("H1:", self.output(result))
+        self.assertIn("scratch work directory failed", self.output(result))
+        self.assertFalse(any(line.startswith("wget ") for line in trace(failed_case)))
+        self.assertFalse(any("albox-flash-stream" in line for line in trace(failed_case)))
+        print("PASS flash missing work dir")
+
     def output(self, result):
         return result.stdout + result.stderr
 

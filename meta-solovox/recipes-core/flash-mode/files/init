@@ -210,6 +210,7 @@ awk '$2 == "/dev" { found = 1 } END { exit !found }' "$MOUNTS" || {
 }
 mkdir -p "$P1_MNT" || h1 "scratch mount point failed" "rc=$?"
 mount -t tmpfs tmpfs "$P1_MNT" || h1 "scratch tmpfs failed" "rc=$?"
+mkdir -p "$WORK" || h1 "scratch work directory failed" "rc=$? path=$WORK"
 
 cmdline=$(cat "$CMDLINE" 2>/dev/null) || h1 "cmdline read failed" "rc=$? file=$CMDLINE"
 set -f
