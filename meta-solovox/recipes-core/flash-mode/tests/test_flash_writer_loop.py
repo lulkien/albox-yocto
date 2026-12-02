@@ -49,6 +49,7 @@ ROOTFS_UUID = "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"
 FIXTURE_STAMP = "20261202000000"
 MIB = 1024 * 1024
 P1_START = MIB
+SPL_START = 8192
 P1_SIZE = 2048 * MIB
 P2_SIZE = 256 * MIB
 P2_START = P1_START + P1_SIZE
@@ -283,7 +284,7 @@ def write_geometry(path, p1_size, p2_start, disk_size):
         target.write(struct.pack("<II", p2_start // 512, P2_SIZE // 512))
         target.seek(510)
         target.write(b"\x55\xaa")
-        target.seek(8192)
+        target.seek(SPL_START)
         target.write(b"SPL-SENTINEL")
 
 
@@ -295,8 +296,9 @@ def make_disk(path, p1_size, p2_start, disk_size, wic=None):
     if wic is None:
         return
     with open(wic, "rb") as source, open(path, "r+b") as target:
-        target.seek(0)
-        target.write(source.read(P1_START))
+        source.seek(SPL_START)
+        target.seek(SPL_START)
+        target.write(source.read(P1_START - SPL_START))
         source.seek(p2_start)
         target.seek(p2_start)
         remaining = P2_SIZE
