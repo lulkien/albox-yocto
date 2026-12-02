@@ -326,6 +326,27 @@ case "$*" in
     printf '/dev/mmcblk0p1 %s ext4 rw 0 0\\n' "$ALBOX_P1_MNT" >> "$ALBOX_MOUNTS"
     ;;
   *"ro,noload"*)
+    src=
+    dst=
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -t|-o) shift 2 ;;
+        -*) shift ;;
+        *)
+          if [ -z "$src" ]; then src=$1; else dst=$1; fi
+          shift
+          ;;
+      esac
+    done
+    while read -r mounted_source mounted_point mounted_type mounted_options rest; do
+      [ "$mounted_source" = "$src" ] || continue
+      case ",${mounted_options}," in
+        *,rw,*)
+          printf 'mount: mounting %s on %s failed: Resource busy\\n' "$src" "$dst" >&2
+          exit 32
+          ;;
+      esac
+    done < "$ALBOX_MOUNTS"
     printf '%s %s ext4 ro,noload 0 0\\n' "$ALBOX_DEV/mmcblk0p$T586_INACTIVE_PART" "$ALBOX_INACTIVE_MNT" >> "$ALBOX_MOUNTS"
     [ -z "${T586_LATE_MOUNT:-}" ] || printf '%s /mnt/late ext4 ro 0 0\\n' "$T586_LATE_MOUNT" >> "$ALBOX_MOUNTS"
     [ -z "${T586_MOUNT_LINES:-}" ] || printf '%s\\n' "$T586_MOUNT_LINES" >> "$ALBOX_MOUNTS"
@@ -535,6 +556,38 @@ exec %s -L %s %s mv "$@"
         self.assert_no_cid_noise(output)
         self.assertNotIn("target-writer ", "\n".join(self.trace(fixture)))
         print("TARGET-UPGRADE CID discovery: mmcblk1boot0/1 without cid print no open errors")
+
+    def test_target_busybox_status_and_test_when_p1_mounted_rw_elsewhere(self):
+        fixture = self.make_case("target-p1-rw-status")
+        boot_mnt = fixture["case"] / "boot"
+        write(boot_mnt / "extlinux/extlinux.conf", SELECTOR.format(active="A"))
+        p1 = "%s/mmcblk0p1" % fixture["env"]["ALBOX_DEV"]
+        line = "%s %s ext4 rw,relatime 0 0\n" % (p1, boot_mnt)
+        with open(fixture["env"]["ALBOX_MOUNTS"], "a") as mounts:
+            mounts.write(line)
+
+        url = fixture["url"]
+        fixture["url"] = ""
+        result = self.run_upgrade(fixture, "--status")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("state=selected-bsp-A", output)
+        self.assertNotIn("Resource busy", output)
+        self.assertNotIn("p1 mount failed", output)
+        trace = "\n".join(self.trace(fixture))
+        self.assertNotIn("mount -t ext4 -o ro,noload %s" % p1, trace)
+        self.assertNotIn("umount %s" % boot_mnt, trace)
+        self.assertIn(line, (fixture["case"] / "proc/mounts").read_text())
+        print("TARGET-UPGRADE p1 rw mounted elsewhere: --status reuses %s under qemu" % boot_mnt)
+
+        fixture["url"] = url
+        test_result = self.run_upgrade(fixture, "--test")
+        test_output = test_result.stdout + test_result.stderr
+        self.assertEqual(test_result.returncode, 0, test_output)
+        self.assertIn("TEST active=A inactive=B", test_output)
+        self.assertNotIn("Resource busy", test_output)
+        self.assertIn(line, (fixture["case"] / "proc/mounts").read_text())
+        print("TARGET-UPGRADE p1 rw mounted elsewhere: --test does not mount p1 under qemu")
 
     def test_target_busybox_grown_data_test_and_upgrade(self):
         fixture = self.make_case("target-grown-test", grown_data=True)

@@ -100,10 +100,11 @@ cleanup() {
   umount "$CASE/active" >/dev/null 2>&1 || true
   umount "$CASE/inactive" >/dev/null 2>&1 || true
   umount "$CASE/p1" >/dev/null 2>&1 || true
+  umount "$CASE/boot" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
-mkdir -p "$CASE/bin" "$CASE/work" "$CASE/active" "$CASE/inactive" "$CASE/p1" "$CASE/verify" \\
+mkdir -p "$CASE/bin" "$CASE/work" "$CASE/active" "$CASE/inactive" "$CASE/p1" "$CASE/boot" "$CASE/verify" \\
   "$CASE/sys/block/mmcblk0/device" "$CASE/sys/block/mmcblk0/mmcblk0p1" \\
   "$CASE/sys/block/mmcblk0/mmcblk0p2" "$CASE/sys/block/mmcblk0/mmcblk0p3" \\
   "$CASE/sys/block/mmcblk0/mmcblk0p4" "$CASE/sys/block/mmcblk1/device" \\
@@ -231,9 +232,12 @@ ACTIVE_REF=$(printf '%s\\n' "$ACTIVE_REFS" | head -1)
 case "$ACTIVE_REF" in /boot/*) ACTIVE_TREE=/boot ;; */boot/*) ACTIVE_TREE=${ACTIVE_REF%%/boot/*}/boot ;; *) exit 1 ;; esac
 ACTIVE_BOOT_BEFORE=$(find "$CASE/p1$ACTIVE_TREE" -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
 ACTIVE_ENTRY_BEFORE=$(awk -v label="bsp-@ACTIVE_SLOT@" '$1 == "LABEL" { inside = ($2 == label) } inside { print }' "$CASE/p1/extlinux/extlinux.conf" | sha256sum | awk '{print $1}')
-P1_TREE_BEFORE=$(find "$CASE/p1" -print | sort | sha256sum | awk '{print $1}')
-P1_FILES_BEFORE=$(find "$CASE/p1" -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
+P1_TREE_BEFORE=$(cd "$CASE/p1" && find . -print | sort | sha256sum | awk '{print $1}')
+P1_FILES_BEFORE=$(cd "$CASE/p1" && find . -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
 umount "$CASE/p1" || exit 1
+if [ "@EXTRA_ARG@" = "--status" ]; then
+  mount -t ext4 -o rw "${LOOP}p1" "$CASE/boot" || exit 1
+fi
 
 sha256_range() {
   dd if="$DISK" bs=1M skip="$1" count="$2" status=none 2>/dev/null | sha256sum | awk '{print $1}'
@@ -243,13 +247,15 @@ ACTIVE_BEFORE=$(sha256_range "$DISK" @ACTIVE_MIB@ 2048)
 DATA_BEFORE=$(sha256_range "$DISK" @DATA_START_MIB@ @DATA_MIB@)
 
 START=$(date +%s.%N)
+UPGRADE_URL="$URL"
+[ "@EXTRA_ARG@" = "--status" ] && UPGRADE_URL=
 PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_STREAM_HELPER="$CASE/bin/albox-flash-stream" \\
   ALBOX_SYSFS="$CASE/sys" ALBOX_PROC=/proc ALBOX_DEV=/dev ALBOX_MOUNTS=/proc/mounts \\
   ALBOX_ACTIVE_ETC="$CASE/active/etc" ALBOX_LAYOUT_FILE="$CASE/active/etc/albox-rootfs-layout" \\
   ALBOX_INACTIVE_MNT="$CASE/inactive" ALBOX_P1_MNT="$CASE/p1" ALBOX_TMP="$WORK" \\
   ALBOX_IMAGE_SIZE="@SLOT_BYTES@" ALBOX_SLOT_SIZE_FILE="$CASE/no-slot-size" \\
   T586_LOOP_FAIL_SELECTOR="@FAIL_SELECTOR@" \\
-  /bin/sh "$UPGRADE" "$URL" @EXTRA_ARG@ > "$CASE/upgrade.out" 2>&1
+  /bin/sh "$UPGRADE" $UPGRADE_URL @EXTRA_ARG@ > "$CASE/upgrade.out" 2>&1
 RC=$?
 END=$(date +%s.%N)
 cat "$CASE/upgrade.out"
@@ -263,6 +269,9 @@ umount "$CASE/active" || exit 1
 if [ "@SHORT_MODE@" = 1 ]; then
   if [ "@EXPECT_REFUSE@" = 1 ]; then
     grep -Eq "$REFUSE_PATTERN" "$CASE/upgrade.out" && echo "REFUSAL_MATCH=yes" || echo "REFUSAL_MATCH=no"
+  elif [ "@EXTRA_ARG@" = "--status" ]; then
+    grep -q '^state=selected-bsp-@ACTIVE_SLOT@$' "$CASE/upgrade.out" && echo "STATUS_MATCH=yes" || echo "STATUS_MATCH=no"
+    grep -Eq "^[^ ]+ $CASE/boot ext4 rw" /proc/mounts && echo "BOOT_STILL_MOUNTED=yes" || echo "BOOT_STILL_MOUNTED=no"
   else
     grep -q '^TEST active=' "$CASE/upgrade.out" && echo "TEST_MATCH=yes" || echo "TEST_MATCH=no"
   fi
@@ -272,16 +281,23 @@ if [ "@SHORT_MODE@" = 1 ]; then
   [ "$MBR_BEFORE" = "$MBR_AFTER" ] && echo "MBR_SAME=yes" || echo "MBR_SAME=no"
   [ "$ACTIVE_BEFORE" = "$ACTIVE_AFTER" ] && echo "ACTIVE_SAME=yes" || echo "ACTIVE_SAME=no"
   [ "$DATA_BEFORE" = "$DATA_AFTER" ] && echo "DATA_SAME=yes" || echo "DATA_SAME=no"
-  mount -t ext4 -o ro "${LOOP}p1" "$CASE/p1" || exit 1
-  P1_TREE_AFTER=$(find "$CASE/p1" -print | sort | sha256sum | awk '{print $1}')
-  P1_FILES_AFTER=$(find "$CASE/p1" -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
+  if [ "@EXTRA_ARG@" = "--status" ]; then
+    P1_AFTER_MNT="$CASE/boot"
+  else
+    mount -t ext4 -o ro "${LOOP}p1" "$CASE/p1" || exit 1
+    P1_AFTER_MNT="$CASE/p1"
+  fi
+  P1_TREE_AFTER=$(cd "$P1_AFTER_MNT" && find . -print | sort | sha256sum | awk '{print $1}')
+  P1_FILES_AFTER=$(cd "$P1_AFTER_MNT" && find . -type f -exec sha256sum {} \\; | sort | sha256sum | awk '{print $1}')
   [ "$P1_TREE_BEFORE" = "$P1_TREE_AFTER" ] && [ "$P1_FILES_BEFORE" = "$P1_FILES_AFTER" ] && echo "P1_TREE_SAME=yes" || echo "P1_TREE_SAME=no"
-  head -1 "$CASE/p1/extlinux/extlinux.conf"
-  grep -q '^DEFAULT bsp-@ACTIVE_SLOT@$' "$CASE/p1/extlinux/extlinux.conf" && echo "SELECTOR_SAME=yes" || echo "SELECTOR_SAME=no"
-  umount "$CASE/p1" || exit 1
+  head -1 "$P1_AFTER_MNT/extlinux/extlinux.conf"
+  grep -q '^DEFAULT bsp-@ACTIVE_SLOT@$' "$P1_AFTER_MNT/extlinux/extlinux.conf" && echo "SELECTOR_SAME=yes" || echo "SELECTOR_SAME=no"
+  if [ "$P1_AFTER_MNT" = "$CASE/p1" ]; then umount "$CASE/p1" || exit 1; fi
   echo "CID_NOISE=$(grep -Eci 'can.t open|cannot open' "$CASE/upgrade.out" || true)"
   echo "REBOOT_CALLS=$(grep -c '^REBOOT ' "$CALLS" || true)"
   echo "WRITER_CALLS=$(grep -c '^WRITER ' "$CALLS" || true)"
+  echo "MOUNT_RO_CALLS=$(grep -c '^MOUNT -t ext4 -o ro,noload ' "$CALLS" || true)"
+
   rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p4
   chmod -R a+rwX "$CASE" 2>/dev/null || true
   exit 0
@@ -657,6 +673,11 @@ def main():
         ("selector-fault", "A", True, 1, ("RC=1", "selector rename failed", "DEFAULT bsp-A",
                                          "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
                                          "REBOOT_CALLS=0"), {}),
+        ("status-p1-rw-mounted", "A", False, 0,
+         ("RC=0", "STATUS_MATCH=yes", "BOOT_STILL_MOUNTED=yes", "MBR_SAME=yes",
+          "ACTIVE_SAME=yes", "DATA_SAME=yes", "P1_TREE_SAME=yes", "SELECTOR_SAME=yes",
+          "CID_NOISE=0", "REBOOT_CALLS=0", "WRITER_CALLS=0", "MOUNT_RO_CALLS=0"),
+         {"extra_arg": "--status", "short_mode": True}),
         ("grown-data-test", "A", False, 0,
          ("RC=0", "TEST active=A inactive=B", "TEST_MATCH=yes", "MBR_SAME=yes", "ACTIVE_SAME=yes",
           "DATA_SAME=yes", "SELECTOR_SAME=yes", "CID_NOISE=0", "REBOOT_CALLS=0", "WRITER_CALLS=0"),

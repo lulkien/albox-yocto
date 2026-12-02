@@ -203,6 +203,27 @@ case "$*" in
   *"-o rw"*) [ "${T586_FAIL_P1_RW:-0}" = 0 ] || exit 1 ;;
   *"ro,noload"*)
     [ "${T586_FAIL_RO:-0}" = 0 ] || exit 1
+    src=
+    dst=
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -t|-o) shift 2 ;;
+        -*) shift ;;
+        *)
+          if [ -z "$src" ]; then src=$1; else dst=$1; fi
+          shift
+          ;;
+      esac
+    done
+    while read -r mounted_source mounted_point mounted_type mounted_options rest; do
+      [ "$mounted_source" = "$src" ] || continue
+      case ",${mounted_options}," in
+        *,rw,*)
+          printf 'mount: mounting %s on %s failed: Resource busy\\n' "$src" "$dst" >&2
+          exit 32
+          ;;
+      esac
+    done < "$ALBOX_MOUNTS"
     if [ "${T586_OWN_MOUNT:-0}" = 1 ]; then
       printf '%s %s ext4 ro,noload 0 0\\n' \
         "$ALBOX_DEV/mmcblk0p${T586_INACTIVE_PART:-3}" "$ALBOX_INACTIVE_MNT" >> "$ALBOX_MOUNTS"
@@ -359,6 +380,37 @@ class UpgradeTest(unittest.TestCase):
         self.assertIn("cannot create work directory", self.output(result))
         self.assertFalse(any(line.startswith("wget ") for line in self.trace(fixture)))
         print("PASS missing work dir: bmap fetch succeeds")
+
+    def test_status_and_test_when_p1_mounted_rw_elsewhere(self):
+        fixture = self.make_case("p1-rw-mount-status")
+        boot_mnt = fixture["path"] / "boot"
+        write(boot_mnt / "extlinux/extlinux.conf", SELECTOR)
+        p1 = "%s/mmcblk0p1" % fixture["env"]["ALBOX_DEV"]
+        line = "%s %s ext4 rw,relatime 0 0\n" % (p1, boot_mnt)
+        with open(fixture["env"]["ALBOX_MOUNTS"], "a") as mounts:
+            mounts.write(line)
+
+        fixture["url"] = ""
+        result = self.run_upgrade(fixture, "--status")
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("state=selected-bsp-A", output)
+        self.assertNotIn("Resource busy", output)
+        self.assertNotIn("p1 mount failed", output)
+        trace = "\n".join(self.trace(fixture))
+        self.assertNotIn("-o ro,noload %s %s" % (p1, fixture["env"]["ALBOX_P1_MNT"]), trace)
+        self.assertNotIn("umount %s" % boot_mnt, trace)
+        self.assertIn(line, (fixture["path"] / "proc/mounts").read_text())
+        print("PASS p1 rw mounted elsewhere: --status reuses %s and leaves it mounted" % boot_mnt)
+
+        fixture["url"] = URL_B
+        test_result = self.run_upgrade(fixture, "--test")
+        test_output = self.output(test_result)
+        self.assertEqual(test_result.returncode, 0, test_output)
+        self.assertIn("TEST active=A inactive=B", test_output)
+        self.assertNotIn("Resource busy", test_output)
+        self.assertIn(line, (fixture["path"] / "proc/mounts").read_text())
+        print("PASS p1 rw mounted elsewhere: --test does not mount p1 and leaves it mounted")
 
     def make_case(self, name, active="A", url=None, **options):
         case = SCRATCH / name

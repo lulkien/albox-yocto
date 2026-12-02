@@ -273,6 +273,32 @@ check_mounted() {
 	return 1
 }
 
+find_p1_mount() {
+	p1_path=$(canonical_path "$P1") || return 1
+	while read -r source mountpoint fstype options rest; do
+		[ -n "${source:-}" ] || continue
+		[ "${mountpoint:-}" = / ] && continue
+		[ "${fstype:-}" = ext4 ] || continue
+		case "$source" in
+			/dev/*|"$DEV"/*)
+				resolved=$(canonical_path "$source") || continue
+				[ "$resolved" = "$p1_path" ] || continue
+				;;
+			PARTUUID=*|LABEL=*|UUID=*)
+				alias=$(printf '%s\n' "$source" | tr 'A-Z' 'a-z')
+				case "$alias" in
+					partuuid=abcd1234-01|label=boot|uuid=$(printf '%s\n' "$BOOT_UUID" | tr 'A-Z' 'a-z')) ;;
+					*) continue ;;
+				esac
+				;;
+			*) continue ;;
+		esac
+		printf '%s\n' "$mountpoint"
+		return 0
+	done < "$MOUNTS"
+	return 1
+}
+
 preflight() {
 	[ -r "$LAYOUT_FILE" ] || die "layout stamp is missing: $LAYOUT_FILE"
 	layout=$(cat "$LAYOUT_FILE") || die "cannot read layout stamp"
@@ -532,9 +558,13 @@ done
 if [ "$MODE" = status ]; then
 	[ "$TEST_ONLY" = 0 ] && [ -z "$URL" ] || die "$USAGE"
 	preflight
-	mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
-	mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || die "p1 mount failed"
-	P1_MOUNTED=1
+	if existing_p1=$(find_p1_mount); then
+		P1_MNT=$existing_p1
+	else
+		mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
+		mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || die "p1 mount failed"
+		P1_MOUNTED=1
+	fi
 	status
 	exit 0
 fi
