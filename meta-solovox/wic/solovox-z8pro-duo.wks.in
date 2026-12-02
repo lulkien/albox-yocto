@@ -1,0 +1,6 @@
+part u-boot --source rawcopy --sourceparams="file=u-boot-sunxi-with-spl.bin" --no-table --align 8
+part /boot --source empty --fstype=ext4 --label boot --active --align 1024 --size 128M --use-label --fspassno 2
+part / --source rootfs --fstype=ext4 --label rootfs-A --align 1024 --fixed-size ${ALBOX_SLOT_SIZE_MIB}M
+part /rootfs-B --source empty --fstype=ext4 --label rootfs-B --align 1024 --fixed-size ${ALBOX_SLOT_SIZE_MIB}M
+part /mnt/data --fstype=ext4 --label data --align 1024 --size 256M --use-label --fsoptions "noauto,nodev,nosuid" --fspassno 2
+bootloader --ptable msdos

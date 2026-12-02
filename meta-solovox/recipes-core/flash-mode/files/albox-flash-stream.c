@@ -13,7 +13,6 @@
 #include <unistd.h>
 
 #define STREAM_BUF_SIZE 65536U
-#define DEFAULT_IMAGE_SIZE 1073741824ULL
 #define DEFAULT_INTERVAL_SEC 10.0
 
 static int write_all(int fd, const unsigned char *buf, size_t len)
@@ -36,16 +35,14 @@ static int write_all(int fd, const unsigned char *buf, size_t len)
 	return 0;
 }
 
-static int parse_u64_env(const char *name, uint64_t defval, uint64_t *out)
+static int parse_u64_env(const char *name, uint64_t *out)
 {
 	const char *val = getenv(name);
 	char *end = NULL;
 	unsigned long long parsed;
 
-	if (!val || !*val) {
-		*out = defval;
-		return 0;
-	}
+	if (!val || !*val)
+		return -1;
 	if (val[0] < '0' || val[0] > '9')
 		return -1;
 	errno = 0;
@@ -156,7 +153,7 @@ int main(int argc, char **argv)
 {
 	static unsigned char buf[STREAM_BUF_SIZE];
 	struct timespec start_ts, now_ts, next_report;
-	uint64_t expected_size = DEFAULT_IMAGE_SIZE;
+	uint64_t expected_size = 0;
 	uint64_t total_bytes = 0;
 	double interval_sec = DEFAULT_INTERVAL_SEC;
 	const char *bytes_path;
@@ -167,7 +164,7 @@ int main(int argc, char **argv)
 	}
 	bytes_path = argv[1];
 
-	if (parse_u64_env("ALBOX_IMAGE_SIZE", DEFAULT_IMAGE_SIZE, &expected_size) != 0) {
+	if (parse_u64_env("ALBOX_IMAGE_SIZE", &expected_size) != 0) {
 		fprintf(stderr, "albox-flash-stream: invalid ALBOX_IMAGE_SIZE\n");
 		return 2;
 	}

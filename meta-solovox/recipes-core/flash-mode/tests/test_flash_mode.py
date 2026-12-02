@@ -24,6 +24,7 @@ CID = "1234567890abcdef1234567890abcdef"
 OTHER_CID = "fedcba0987654321fedcba0987654321"
 PARTUUID = "abcd1234-01"
 IMAGE_SIZE = 1073741824
+IMAGE_BLOCKS = IMAGE_SIZE // 4096
 FIXTURE_SHA256 = "81f37deb06c974421c6bd91d361472865b05cb0c74fd53235f65c7d6f3ee31de"
 FLASH_APPEND = "  APPEND console=ttyS0,115200 console=tty0 panic=30 clk_ignore_unused\n"
 PROMPT = "Reboot now and flash? [y/N]"
@@ -84,14 +85,14 @@ def writer_bmap(ranges, checksums, mapped=None):
     body = (
         '<?xml version="1.0" ?>\n'
         '<bmap version="2.0">\n'
-        "  <ImageSize> %d </ImageSize>\n" % IMAGE_SIZE
+        + "  <ImageSize> %d </ImageSize>\n" % IMAGE_SIZE
         + "  <BlockSize> 4096 </BlockSize>\n"
-        "  <BlocksCount> 262144 </BlocksCount>\n"
-        "  <MappedBlocksCount> %d </MappedBlocksCount>\n" % count
+        + "  <BlocksCount> %d </BlocksCount>\n" % IMAGE_BLOCKS
+        + "  <MappedBlocksCount> %d </MappedBlocksCount>\n" % count
         + "  <ChecksumType> sha256 </ChecksumType>\n"
-        "  <BmapFileChecksum> %s </BmapFileChecksum>\n" % zeros
+        + "  <BmapFileChecksum> %s </BmapFileChecksum>\n" % zeros
         + "  <BlockMap>\n" + lines + "  </BlockMap>\n"
-        "</bmap>\n"
+        + "</bmap>\n"
     )
     digest = hashlib.sha256(body.encode()).hexdigest()
     return body.replace(zeros, digest)
@@ -482,6 +483,8 @@ def make_case(name, **options):
             "ALBOX_P1_MNT": str(case / "p1"),
             "ALBOX_TMP": str(case / "work"),
             "ALBOX_TEST": "1",
+            "ALBOX_IMAGE_SIZE": str(options.get("image_size", IMAGE_SIZE)),
+            "ALBOX_SLOT_SIZE_FILE": str(case / "no-slot-size-config"),
             "T561_BMAP": str(case / "bmap/valid.bmap"),
             "T561_BMAP_OTHER": str(case / "bmap/other.bmap"),
             "T561_BMAP_BADSIZE": str(case / "bmap/badsize.bmap"),
@@ -1231,7 +1234,7 @@ exit 0
         bodies = (
             ("bad-count", writer_bmap(WRITER_RANGES, sums, mapped=4)),
             ("overlap", writer_bmap(((0, 8), (8, 8), (200000, 200000)), sums)),
-            ("out-of-bounds", writer_bmap(((0, 0), (262144, 262144), (200000, 200000)), sums)),
+            ("out-of-bounds", writer_bmap(((0, 0), (IMAGE_BLOCKS, IMAGE_BLOCKS), (200000, 200000)), sums)),
         )
         for name, body in bodies:
             with self.subTest(name=name):
@@ -1255,7 +1258,7 @@ exit 0
         bad_range = list(sums)
         bad_range[0] = "b" * 64
         gap_blocks = WRITER_BLOCKS + ((8, b"GAP-BLOCK"),)
-        trailing_blocks = WRITER_BLOCKS + ((262143, b"TRAILING-BLOCK"),)
+        trailing_blocks = WRITER_BLOCKS + ((IMAGE_BLOCKS - 1, b"TRAILING-BLOCK"),)
         scenarios = (
             ("range", {"body": writer_bmap(WRITER_RANGES, bad_range)}, "range",
              "first=0 last=0 expected=%s actual=" % ("b" * 64)),

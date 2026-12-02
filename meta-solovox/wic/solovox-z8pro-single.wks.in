@@ -1,0 +1,9 @@
+# U-Boot SPL is written at the Allwinner-required 8 KiB offset. The rootfs
+# partition starts at MiB 1 and carries the ext4 root filesystem.
+# p1 is FIXED at ${ALBOX_SLOT_SIZE_MIB} MiB (--fixed-size) so a keep-data
+# upgrade rewrites the u-boot region + p1 only. p2 carries user data and grows
+# to the card end at first boot (grow-data initscript).
+part u-boot --source rawcopy --sourceparams="file=u-boot-sunxi-with-spl.bin" --no-table --align 8
+part / --source rootfs --fstype=ext4 --label rootfs --active --align 1024 --fixed-size ${ALBOX_SLOT_SIZE_MIB}M --fsuuid 9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90
+part /mnt/data --fstype=ext4 --label data --align 1024 --size 256M --use-label --fsoptions "noauto,nodev,nosuid" --fspassno 2
+bootloader --ptable msdos

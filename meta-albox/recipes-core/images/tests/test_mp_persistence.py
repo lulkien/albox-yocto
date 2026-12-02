@@ -11,7 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[4]
 TEMPLATE = ROOT / "meta-albox/recipes-core/images/files/overlayfs-etc-preinit.sh.in"
 RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
 FSTAB = ROOT / "meta-solovox/recipes-core/base-files/files/fstab"
-WKS = ROOT / "meta-solovox/wic/solovox-z8pro.wks"
+WKS = ROOT / "meta-solovox/wic/solovox-z8pro-single.wks.in"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T556")
 
 

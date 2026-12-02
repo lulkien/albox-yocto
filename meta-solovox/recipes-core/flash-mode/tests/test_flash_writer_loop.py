@@ -45,9 +45,10 @@ CID = "1234567890abcdef1234567890abcdef"
 STALE_UUID = "11111111-2222-4333-8444-555555555555"
 MIB = 1024 * 1024
 P1_START = MIB
-P2_START = 1025 * MIB
+P1_SIZE = 1024 * MIB
+P2_START = P1_START + P1_SIZE
 P2_SIZE = 256 * MIB
-DISK_SIZE = P1_START + 1024 * MIB + P2_SIZE
+DISK_SIZE = P2_START + P2_SIZE
 
 RUNNER = """#!/bin/sh
 set -u
@@ -191,7 +192,7 @@ P2_BEFORE=$(sha256_range "$DISK" 1025 256)
 P1_BEFORE=$(sha256_device "${LOOP}p1")
 
 PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_WRITER="@WRITER@" \\
-ALBOX_STREAM_HELPER="@STREAM_HELPER@" \\
+ALBOX_IMAGE_SIZE="@IMAGE_SIZE@" ALBOX_STREAM_HELPER="@STREAM_HELPER@" \\
 ALBOX_SYSFS="$CASE/sys" ALBOX_PROC="$CASE/proc" ALBOX_DEV=/dev \\
 ALBOX_MOUNTS="$CASE/proc/mounts" ALBOX_CMDLINE="$CASE/proc/cmdline" \\
 ALBOX_P1_MNT="$CASE/mnt" ALBOX_TMP="$CASE/work" ALBOX_TEST=1 \\
@@ -280,6 +281,7 @@ def runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream
         "@LIB@": str(LIB),
         "@WRITER@": str(WRITER),
         "@STREAM_HELPER@": str(stream_helper),
+        "@IMAGE_SIZE@": str(P1_SIZE),
         "@CID@": CID,
         "@PARTUUID@": "abcd1234-01",
         "@UUID@": STALE_UUID,

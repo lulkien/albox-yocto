@@ -1,6 +1,7 @@
-# Extract the fixed 1 GiB root partition from the final Solovox WIC image.
-# The disk ID class patches the WIC first; this class never writes the WIC.
+# Extract the fixed-size root partition from the final Solovox single-layout
+# WIC image. The disk ID class patches the WIC first; this class never writes the WIC.
 IMAGE_TYPEDEP:rootfs = "wic"
+ALBOX_P1_SECTORS = "${@int(d.getVar('ALBOX_SLOT_SIZE_BYTES')) // 512}"
 
 IMAGE_CMD:rootfs () {
 	wic="${IMGDEPLOYDIR}/${IMAGE_NAME}.wic"
@@ -16,11 +17,11 @@ EOF
 	[ "$status" = "128" ] || bbfatal "p1 is not active (MBR status $status)"
 	[ "$ptype" = "131" ] || bbfatal "p1 type is not 0x83 (MBR type $ptype)"
 	[ "$start" -eq 2048 ] || bbfatal "Unexpected p1 start LBA: $start"
-	[ "$sectors" -eq 2097152 ] || bbfatal "Unexpected p1 sector count: $sectors"
+	[ "$sectors" -eq ${ALBOX_P1_SECTORS} ] || bbfatal "Unexpected p1 sector count: $sectors"
 	[ "$wic_size" -ge "$p1_end" ] || bbfatal "WIC is too small to contain p1: $wic_size < $p1_end"
 
 	rm -f "$out"
-	dd if="$wic" of="$out" bs=1M skip=1 count=1024 conv=sparse status=none
+	dd if="$wic" of="$out" bs=1M skip=1 count=${ALBOX_SLOT_SIZE_MIB} conv=sparse status=none
 	out_size=$(stat -c %s "$out")
-	[ "$out_size" -eq 1073741824 ] || bbfatal "Short p1 image extraction: $out_size"
+	[ "$out_size" -eq ${ALBOX_SLOT_SIZE_BYTES} ] || bbfatal "Short p1 image extraction: $out_size"
 }
