@@ -33,6 +33,8 @@ A_UUID = "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"
 B_UUID = "b0000000-0000-4000-8000-000000000002"
 DATA_UUID = "d0000000-0000-4000-8000-000000000004"
 STAMP = "20261201020000"
+PREV_STAMP = "20261101000000"
+STALE_STAMP = "20261001000000"
 BOOT_BYTES = 536870912
 SLOT_BYTES = 2147483648
 DATA_BYTES = 268435456
@@ -48,8 +50,9 @@ PART_GEOMETRY = {
 }
 GROWN_DISK_SECTORS = 67108864
 COMMANDS = (
-    "awk", "cat", "cmp", "cp", "dd", "grep", "gunzip", "mkdir", "mv",
-    "od", "readlink", "rm", "sed", "sha256sum", "sync", "tr", "wget",
+    "awk", "cat", "cmp", "cp", "dd", "df", "du", "find", "grep", "gunzip",
+    "mkdir", "mv", "od", "readlink", "rm", "sed", "sha256sum", "stat",
+    "sync", "tr", "wget",
 )
 
 SELECTOR = """DEFAULT bsp-{active}
@@ -65,6 +68,22 @@ LABEL bsp-B
   FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
   APPEND root=PARTUUID=abcd1234-03 rw rootfstype=ext4 rootwait console=ttyS0,115200
 """
+
+
+def selector_text(active, staged=False):
+    text = SELECTOR.format(active=active)
+    if not staged:
+        return text
+    prefix = "/slots/%s/%s/boot" % (active, PREV_STAMP)
+    lines = []
+    in_active = False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("LABEL "):
+            in_active = line.strip() == "LABEL bsp-%s" % active
+        elif in_active and re.match(r"  (?:LINUX|FDT|INITRD) /boot/", line):
+            line = line.replace(" /boot/", " " + prefix + "/")
+        lines.append(line)
+    return "".join(lines)
 
 
 def write(path, content):
@@ -244,12 +263,21 @@ class TargetUpgradeTest(unittest.TestCase):
             (case / "inactive/etc/fstab", "PARTUUID=abcd1234-0%s / ext4 ro 0 1\n" % inactive_part),
             (case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive),
             (case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive),
-            (case / "p1/extlinux/extlinux.conf", SELECTOR.format(active=active)),
+            (case / "p1/extlinux/extlinux.conf", selector_text(active, options.get("staged_active", False))),
             (case / "p1/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active),
             (case / "p1/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % active),
             (case / "proc/mounts", "LABEL=rootfs / ext4 rw 0 0\n"),
         ):
             write(path, content)
+
+        if options.get("staged_active"):
+            active_boot = case / ("p1/slots/%s/%s/boot" % (active, PREV_STAMP))
+            write(active_boot / "vmlinuz-6.18.53-ophub", "kernel-active-staged\n")
+            write(active_boot / "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-active-staged\n")
+        if options.get("stale_inactive"):
+            stale_boot = case / ("p1/slots/%s/%s/boot" % (inactive, STALE_STAMP))
+            write(stale_boot / "vmlinuz-6.18.53-ophub", "kernel-stale\n")
+            write(stale_boot / "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-stale\n")
 
         geometry = {name: tuple(values) for name, values in PART_GEOMETRY.items()}
         disk_sectors = options.get("disk_sectors", DISK_SECTORS)
@@ -643,6 +671,58 @@ exec %s -L %s %s mv "$@"
                 self.assertEqual(self.state(fixture), before)
                 self.assert_no_cid_noise(output)
                 print("TARGET-UPGRADE grown p4 refusal %s: %s, no write or selector change" % (name, message))
+
+    def test_target_busybox_prunes_legacy_boot_and_stale_slot_candidates(self):
+        fixture = self.make_case(
+            "target-prune-legacy", staged_active=True, stale_inactive=True,
+        )
+        case = fixture["case"]
+        legacy_boot = case / "p1/boot"
+        stale_boot = case / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STALE_STAMP))
+        active_boot = case / ("p1/slots/%s/%s/boot" % (fixture["active"], PREV_STAMP))
+        new_boot = case / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))
+        active_files = {
+            "vmlinuz-6.18.53-ophub": (active_boot / "vmlinuz-6.18.53-ophub").read_bytes(),
+            "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": (
+                active_boot / "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb"
+            ).read_bytes(),
+        }
+        before = self.state(fixture)
+        result = self.run_upgrade(fixture)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertNotIn("cannot inspect boot links", output)
+        self.assertIn("UPGRADE-OK active=%s selected=%s" % (fixture["active"], fixture["inactive"]), output)
+        self.assertIn("REBOOT-REQUEST", output)
+        self.assertTrue(
+            fixture["selector"].read_text().startswith("DEFAULT bsp-%s\n" % fixture["inactive"]),
+            output,
+        )
+        self.assertFalse(legacy_boot.exists(), output)
+        self.assertFalse(stale_boot.exists(), output)
+        for name, content in active_files.items():
+            self.assertEqual((active_boot / name).read_bytes(), content)
+            self.assertEqual((new_boot / name).read_bytes(), (case / "inactive/boot" / name).read_bytes())
+        self.assertEqual(self.state(fixture)["active"], before["active"])
+        self.assertEqual(self.state(fixture)["data"], before["data"])
+        print("TARGET-UPGRADE prune: target BusyBox reclaims legacy p1/boot and stale slot, stages new boot")
+
+    def test_target_busybox_rejects_hard_linked_boot_reclaim_candidate(self):
+        fixture = self.make_case("target-prune-hardlink", staged_active=True)
+        case = fixture["case"]
+        legacy_boot = case / "p1/boot"
+        os.link(legacy_boot / "vmlinuz-6.18.53-ophub", legacy_boot / "old-link")
+        before = self.state(fixture)
+        result = self.run_upgrade(fixture)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("hard-linked boot reclaim file: %s" % legacy_boot, output)
+        self.assertNotIn("cannot inspect boot links", output)
+        self.assertNotIn("UPGRADE-OK", output)
+        self.assertNotIn("REBOOT-REQUEST", output)
+        self.assertEqual(self.state(fixture), before)
+        self.assertFalse((case / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))).exists())
+        print("TARGET-UPGRADE prune: target BusyBox still refuses hard-linked reclaim candidate")
 
 
 if __name__ == "__main__":

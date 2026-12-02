@@ -395,8 +395,13 @@ check_candidate() {
 	[ ! -L "$1" ] && [ -d "$1" ] || die "unsafe boot reclaim candidate: $1"
 	unsafe=$(find "$1" ! -type d ! -type f -print 2>/dev/null) || die "cannot inspect boot reclaim: $1"
 	[ -z "$unsafe" ] || die "unsafe boot reclaim file: $1"
-	unsafe=$(find "$1" -type f -links +1 -print 2>/dev/null) || die "cannot inspect boot links: $1"
-	[ -z "$unsafe" ] || die "hard-linked boot reclaim file: $1"
+	links=$(find "$1" -type f -exec stat -c '%h' {} + 2>/dev/null) || die "cannot inspect boot links: $1"
+	for link_count in $links; do
+		case "$link_count" in
+			''|*[!0-9]*) die "cannot inspect boot links: $1" ;;
+		esac
+		[ "$link_count" -le 1 ] || die "hard-linked boot reclaim file: $1"
+	done
 	for ref in $ACTIVE_REFS; do
 		case "$P1_MNT$ref" in "$1"|"$1"/*) die "active boot reference overlaps reclaim: $ref" ;; esac
 	done
