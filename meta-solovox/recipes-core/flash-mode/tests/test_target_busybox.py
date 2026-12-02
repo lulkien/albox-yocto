@@ -27,6 +27,7 @@ import test_flash_mode as c2  # noqa: E402
 FILES = ROOT / "meta-solovox/recipes-core/flash-mode/files"
 LIB = FILES / "albox-flash-lib.sh"
 WRITER = FILES / "albox-flash-writer.sh"
+STREAM_SRC = FILES / "albox-flash-stream.c"
 INIT = FILES / "init"
 INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T575-target-test")
@@ -41,8 +42,8 @@ FULL_NAME = "target-%s.rootfs.gz" % STAMP
 BMAP_NAME = FULL_NAME.replace(".rootfs.gz", ".rootfs.bmap")
 COMMANDS = (
     "awk", "blockdev", "blkid", "cat", "cmp", "cp", "dd", "grep", "gunzip",
-    "head", "mkdir", "mkfifo", "mount", "mv", "readlink", "reboot", "rm",
-    "sed", "sha256sum", "sleep", "sync", "tee", "tr", "udhcpc", "umount",
+    "head", "mkdir", "mount", "mv", "readlink", "reboot", "rm",
+    "sed", "sha256sum", "sleep", "sync", "tr", "udhcpc", "umount",
     "wc", "wget",
 )
 OPTION_TABLE = {
@@ -57,7 +58,6 @@ OPTION_TABLE = {
     "gunzip": ("-c",),
     "head": ("-n",),
     "mkdir": ("-p",),
-    "mkfifo": (),
     "mount": ("-t", "-o"),
     "mv": (),
     "readlink": ("-f",),
@@ -67,7 +67,6 @@ OPTION_TABLE = {
     "sha256sum": (),
     "sleep": (),
     "sync": (),
-    "tee": (),
     "tr": ("-d",),
     "udhcpc": ("-i", "-n", "-q", "-t"),
     "umount": (),
@@ -158,9 +157,12 @@ class TargetBusyBoxTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+        cls.aarch64_gcc = shutil.which("aarch64-linux-gnu-gcc")
         missing = []
         if not cls.qemu:
             missing.append("qemu-aarch64")
+        if not cls.aarch64_gcc:
+            missing.append("aarch64-linux-gnu-gcc")
         if not INITRAMFS.is_file():
             missing.append("built initramfs %s" % INITRAMFS)
         if missing:
@@ -198,9 +200,22 @@ class TargetBusyBoxTest(unittest.TestCase):
                 return path.resolve(), None
             raise AssertionError("packaged command missing from cpio: %s" % command)
 
+        cls.stream_bin = SCRATCH / "albox-flash-stream"
+        subprocess.run(
+            [cls.aarch64_gcc, "-O2", "-static", "-Wall", "-Wextra", "-Werror",
+             str(STREAM_SRC), "-o", str(cls.stream_bin)],
+            check=True,
+        )
         cls.command_map = {command: resolve(command) for command in COMMANDS}
         cls.wrappers = SCRATCH / "bin"
         cls.wrappers.mkdir()
+        stream_wrapper = cls.wrappers / "albox-flash-stream"
+        stream_wrapper.write_text(
+            "#!/bin/sh\n"
+            '[ "${T575_FAIL_STREAM:-0}" = 1 ] && exit 1\n'
+            "exec %s -L %s %s \"$@\"\n" % (cls.qemu, cls.root, cls.stream_bin)
+        )
+        stream_wrapper.chmod(0o755)
         for command, (executable, applet) in cls.command_map.items():
             body = ["#!/bin/sh"]
             if command == "dd":
@@ -306,7 +321,7 @@ class TargetBusyBoxTest(unittest.TestCase):
             cls.server.shutdown()
         shutil.rmtree(SCRATCH, ignore_errors=True)
 
-    def make_case(self, name, stream="full", throttle=False, partial_dd=False, fail_dd=False, fail_wc=False, fail_sync=False, fail_flush=False):
+    def make_case(self, name, stream="full", throttle=False, partial_dd=False, fail_dd=False, fail_stream=False, fail_sync=False, fail_flush=False, progress_interval=None):
         case = SCRATCH / name
         shutil.rmtree(case, ignore_errors=True)
         case.mkdir()
@@ -321,14 +336,17 @@ class TargetBusyBoxTest(unittest.TestCase):
             "PATH": "%s:/usr/bin:/bin" % self.wrappers,
             "ALBOX_LIB": str(LIB),
             "ALBOX_WRITER": str(WRITER),
+            "ALBOX_STREAM_HELPER": str(self.wrappers / "albox-flash-stream"),
             "T575_THROTTLE": "1" if throttle else "0",
             "T575_PARTIAL_DD": "1" if partial_dd else "0",
             "T575_FAIL_DD": "1" if fail_dd else "0",
-            "T575_FAIL_WC": "1" if fail_wc else "0",
+            "T575_FAIL_STREAM": "1" if fail_stream else "0",
             "T575_THROTTLE_LOG": str(work / "throttled-bytes"),
             "T575_FAIL_WRITER_SYNC": "1" if fail_sync else "0",
             "T575_FAIL_FLUSH": "1" if fail_flush else "0",
         })
+        if progress_interval is not None:
+            env["ALBOX_PROGRESS_INTERVAL"] = str(progress_interval)
         driver = case / "driver.sh"
         driver_script(driver, self.urls[stream], p1, work)
         return {
@@ -365,7 +383,6 @@ class TargetBusyBoxTest(unittest.TestCase):
         tiny.write_bytes(tiny_bytes)
         dd_out = SCRATCH / "dd-probe-out"
         dd_skip_out = SCRATCH / "dd-skip-out"
-        tee_out = SCRATCH / "tee-probe"
         mkdir_dir = SCRATCH / "probe-dir/sub"
         cp_out = SCRATCH / "probe-cp"
         mv_out = SCRATCH / "probe-mv"
@@ -373,8 +390,6 @@ class TargetBusyBoxTest(unittest.TestCase):
             ("dd", "if= of= bs=4096 count=1", ["dd", "if=%s" % tiny, "of=%s" % dd_out, "bs=4096", "count=1"], None),
             ("dd", "if= of= bs=4096 skip=1", ["dd", "if=%s" % tiny, "of=%s" % dd_skip_out, "bs=4096", "skip=1"], None),
             ("wc", "-c", ["wc", "-c", str(tiny)], (str(len(tiny_bytes)),)),
-            ("tee", "(no option)", ["tee", str(tee_out)], ("xxx",)),
-            ("mkfifo", "(no option)", ["mkfifo", str(SCRATCH / "probe.fifo")], None),
             ("sha256sum", "(no option)", ["sha256sum", str(tiny)], (hashlib.sha256(tiny_bytes).hexdigest(),)),
             ("gunzip", "-c", ["gunzip", "-c", str(SCRATCH / "probe-tiny.gz")], ("x" * 16,)),
             ("wget", "-q -O- -T", ["wget", "-q", "-T", "5", "-O-", self.urls["tiny"]], ("probe-bytes",)),
@@ -430,7 +445,6 @@ class TargetBusyBoxTest(unittest.TestCase):
         self.assertEqual(unsupported, [], "unsupported target options: %s" % unsupported)
         self.assertEqual(dd_out.read_bytes(), tiny_bytes[:BLOCK_SIZE], "small target dd count=1 output mismatch")
         self.assertEqual(dd_skip_out.read_bytes(), tiny_bytes[BLOCK_SIZE:], "small target dd skip=1 output mismatch")
-        self.assertEqual(tee_out.read_bytes(), b"xxx\n", "target tee output mismatch")
         head_c = subprocess.run(
             [self.qemu, "-L", str(self.root), str(self.root / "bin/busybox.nosuid"),
              "head", "-c", "2", str(tiny)], cwd=self.root, capture_output=True, text=True, timeout=30)
@@ -516,7 +530,7 @@ class TargetBusyBoxTest(unittest.TestCase):
                          hashlib.sha256(b"BOOT-BLOCK" + bytes(BLOCK_SIZE - len(b"BOOT-BLOCK"))).hexdigest())
         print("PASS target truncated H3 stream-size and overlong H3 with p1 size bounded")
 
-    def test_target_wc_counter_and_dd_failure_fail_closed(self):
+    def test_target_stream_counter_and_dd_failure_fail_closed(self):
         partial = self.make_case("target-partial-dd", partial_dd=True)
         result, output = self.run_target(partial)
         report = parse_report(output)
@@ -526,12 +540,12 @@ class TargetBusyBoxTest(unittest.TestCase):
         self.assertIn("copied=%d" % IMAGE_SIZE, report.get("PIPELINE_DETAIL", ""), output)
         self.assert_p1_exact(partial)
 
-        failed_wc = self.make_case("target-wc-fail", fail_wc=True)
-        _, output = self.run_target(failed_wc)
+        failed_stream = self.make_case("target-stream-fail", fail_stream=True)
+        _, output = self.run_target(failed_stream)
         report = parse_report(output)
         self.assertEqual(report.get("WRITE_RC"), "1", output)
-        self.assertEqual(report.get("STEP"), "wc", output)
-        self.assertIn("wc=1", report.get("DETAIL", ""), output)
+        self.assertEqual(report.get("STEP"), "stream", output)
+        self.assertIn("stream=1", report.get("DETAIL", ""), output)
 
         failed = self.make_case("target-dd-fail", fail_dd=True)
         _, output = self.run_target(failed)
@@ -539,7 +553,74 @@ class TargetBusyBoxTest(unittest.TestCase):
         self.assertEqual(report.get("WRITE_RC"), "1", output)
         self.assertEqual(report.get("STEP"), "dd", output)
         self.assertIn("copied=unknown", report.get("DETAIL", ""), output)
-        print("PASS target wc stream counter succeeds on partial dd records and dd/wc failures fail closed")
+        print("PASS target stream counter succeeds on partial dd records and dd/stream failures fail closed")
+
+    def test_target_progress_cadence(self):
+        fixture = self.make_case("target-progress", partial_dd=True, progress_interval="0.15")
+        result, output = self.run_target(fixture)
+        report = parse_report(output)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(report.get("WRITE_RC"), "0", output)
+        self.assert_p1_exact(fixture)
+        matches = re.findall(
+            r"^WRITE: progress (\d+)/(\d+) \((\d+)%\) elapsed=(\d+\.\d+)s$",
+            output,
+            re.MULTILINE,
+        )
+        self.assertGreaterEqual(len(matches), 3, "expected >=3 progress lines, got:\n%s" % output)
+        prev_bytes = -1
+        prev_elapsed = -1.0
+        for b_str, t_str, pct_str, elapsed_str in matches:
+            b, t, pct, elapsed = int(b_str), int(t_str), int(pct_str), float(elapsed_str)
+            self.assertEqual(t, IMAGE_SIZE, output)
+            self.assertGreater(b, prev_bytes, output)
+            self.assertGreaterEqual(elapsed, prev_elapsed, output)
+            self.assertGreaterEqual(pct, 0)
+            self.assertLessEqual(pct, 100)
+            prev_bytes = b
+            prev_elapsed = elapsed
+        final_b, final_t, final_pct, final_elapsed = matches[-1]
+        self.assertEqual(int(final_b), IMAGE_SIZE, output)
+        self.assertEqual(int(final_pct), 100, output)
+        print("PASS target progress %d lines final=%s elapsed=%ss" % (len(matches), final_b, final_elapsed))
+
+    def test_target_pipeline_speedup_over_tee(self):
+        import time
+
+        bench = SCRATCH / "bench16m"
+        shutil.rmtree(bench, ignore_errors=True)
+        bench.mkdir()
+        self.addCleanup(shutil.rmtree, bench, True)
+        raw = bench / "16m.bin"
+        raw.write_bytes(os.urandom(4096) * 4096)
+        gz = bench / "16m.bin.gz"
+        with gzip.open(gz, "wb", compresslevel=1) as out:
+            out.write(raw.read_bytes())
+        fifo = bench / "stream.fifo"
+        os.mkfifo(fifo)
+        bb = self.root / "bin/busybox.nosuid"
+        q = "%s -L %s %s" % (self.qemu, self.root, bb)
+        h = "%s -L %s %s" % (self.qemu, self.root, self.stream_bin)
+        size_16m = 16 * 1024 * 1024
+
+        def timed(cmd):
+            t0 = time.monotonic()
+            res = subprocess.run(cmd, shell=True, cwd=self.root, capture_output=True, text=True, timeout=180)
+            dt = time.monotonic() - t0
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return dt
+
+        t_gunzip = timed("%s gunzip -c < %s > /dev/null" % (q, gz))
+        t_tee = timed("(%s wc -c < %s > %s/wc.out) & pid=$!; %s tee %s < %s > /dev/null; wait $pid" % (q, fifo, bench, q, fifo, raw))
+        t_stream = timed("ALBOX_IMAGE_SIZE=%d %s %s/stream.bytes < %s > /dev/null" % (size_16m, h, bench, raw))
+        t_dd = timed("%s dd of=/dev/null bs=4096 < %s 2>/dev/null" % (q, raw))
+        t_old = timed("(%s wc -c < %s > %s/wc.out) & pid=$!; %s gunzip -c < %s | %s tee %s | %s dd of=/dev/null bs=4096 2>/dev/null; wait $pid" % (q, fifo, bench, q, gz, q, fifo, q))
+        t_new = timed("%s gunzip -c < %s | ALBOX_IMAGE_SIZE=%d %s %s/stream.bytes | %s dd of=/dev/null bs=4096 2>/dev/null" % (q, gz, size_16m, h, bench, q))
+        ratio = t_old / t_new
+        print("BENCH 16MiB gunzip=%.3fs tee+wc=%.3fs stream=%.3fs dd=%.3fs old=%.3fs new=%.3fs" % (
+            t_gunzip, t_tee, t_stream, t_dd, t_old, t_new))
+        self.assertGreaterEqual(ratio, 10.0, "expected >=10x speedup, got %.2fx" % ratio)
+        print("PASS pipeline speedup >=10x: old=%.3fs new=%.3fs ratio=%.1fx" % (t_old, t_new, ratio))
 
     def test_target_sync_and_flush_failures_fail_closed(self):
         sync = self.make_case("target-sync-fail", fail_sync=True)

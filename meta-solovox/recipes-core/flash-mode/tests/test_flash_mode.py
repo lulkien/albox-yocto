@@ -14,6 +14,7 @@ ALBOX_FLASH = FILES / "albox-flash"
 INIT = FILES / "init"
 LIB = FILES / "albox-flash-lib.sh"
 WRITER = FILES / "albox-flash-writer.sh"
+STREAM_SRC = FILES / "albox-flash-stream.c"
 EXTLINUX = ROOT / "meta-solovox/recipes-kernel/linux/files/extlinux.conf"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T561")
 INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
@@ -388,6 +389,17 @@ def write(path, content):
     path.write_bytes(content.encode() if isinstance(content, str) else content)
 
 
+def ensure_stream_helper():
+    binary = SCRATCH / "albox-flash-stream"
+    if not binary.is_file() or STREAM_SRC.stat().st_mtime > binary.stat().st_mtime:
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", str(STREAM_SRC), "-o", str(binary)],
+            check=True,
+        )
+    return binary
+
+
 def make_case(name, **options):
     case = SCRATCH / name
     shutil.rmtree(case, ignore_errors=True)
@@ -462,6 +474,7 @@ def make_case(name, **options):
             "ALBOX_TRACE": str(case / "trace"),
             "ALBOX_LIB": str(LIB),
             "ALBOX_WRITER": str(WRITER),
+            "ALBOX_STREAM_HELPER": str(ensure_stream_helper()),
             "ALBOX_SYSFS": str(case / "sys"),
             "ALBOX_PROC": str(case / "proc"),
             "ALBOX_DEV": str(case / "dev"),
@@ -989,6 +1002,18 @@ class FlashModeTest(unittest.TestCase):
         self.assertIn("dd of=" + str(case["path"] / "dev/mmcblk0p1"), "\n".join(trace(case)))
         self.assertNotIn("dd of=" + str(case["path"] / "dev/mmcblk1p1"), "\n".join(trace(case)))
         print("PASS init selects the CID-bound disk among duplicate PARTUUID/LABEL disks")
+
+    def test_init_skips_mmcblk_boot_partitions_without_cid(self):
+        case, checksum = self.writer_case("init-cid-boot")
+        (case["path"] / "sys/block/mmcblk0boot0").mkdir(parents=True, exist_ok=True)
+        (case["path"] / "sys/block/mmcblk0boot1").mkdir(parents=True, exist_ok=True)
+        result = run(case, INIT)
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("WRITE-OK", result.stdout, output)
+        self.assertNotIn("can't open", output, output)
+        self.assertIn("dd of=" + str(case["path"] / "dev/mmcblk0p1"), "\n".join(trace(case)))
+        print("PASS init skips mmcblk0boot0/1 without device/cid silently and selects armed CID")
 
     def test_init_dhcp_retries_before_fetch(self):
         case, checksum = self.writer_case("init-dhcp")

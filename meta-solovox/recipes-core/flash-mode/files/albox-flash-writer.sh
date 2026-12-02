@@ -7,6 +7,7 @@ LIB=${ALBOX_LIB:-/usr/sbin/albox-flash-lib.sh}
 WRITER_BLOCK_SIZE=4096
 WRITER_BLOCKS=$((ALBOX_IMAGE_SIZE / WRITER_BLOCK_SIZE))
 WRITER_UUID=9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90
+STREAM_HELPER=${ALBOX_STREAM_HELPER:-/usr/sbin/albox-flash-stream}
 
 writer_step() {
 	printf '%s\n' "$1" > "$2/write.step"
@@ -58,8 +59,7 @@ pipeline_detail() {
 	work=$1
 	wget_rc=$(cat "$work/wget.status" 2>/dev/null) || wget_rc=unknown
 	gunzip_rc=$(cat "$work/gunzip.status" 2>/dev/null) || gunzip_rc=unknown
-	tee_rc=$(cat "$work/tee.status" 2>/dev/null) || tee_rc=unknown
-	wc_rc=$(cat "$work/wc.status" 2>/dev/null) || wc_rc=unknown
+	stream_rc=$(cat "$work/stream.status" 2>/dev/null) || stream_rc=unknown
 	dd_rc=$(cat "$work/dd.status" 2>/dev/null) || dd_rc=unknown
 	sync_rc=$(cat "$work/sync.status" 2>/dev/null) || sync_rc=unknown
 	stream_bytes=$(cat "$work/stream.bytes" 2>/dev/null) || stream_bytes=unknown
@@ -72,31 +72,20 @@ pipeline_detail() {
 	else
 		copied=unknown
 	fi
-	printf 'wget=%s gunzip=%s tee=%s wc=%s dd=%s sync=%s copied=%s stream_bytes=%s' \
-		"$wget_rc" "$gunzip_rc" "$tee_rc" "$wc_rc" "$dd_rc" "$sync_rc" "$copied" "$stream_bytes"
+	printf 'wget=%s gunzip=%s stream=%s dd=%s sync=%s copied=%s stream_bytes=%s' \
+		"$wget_rc" "$gunzip_rc" "$stream_rc" "$dd_rc" "$sync_rc" "$copied" "$stream_bytes"
 }
 
 write_p1() {
 	url=$1
 	p1=$2
 	work=$3
-	for stage in wget gunzip tee wc dd sync; do
+	for stage in wget gunzip stream dd sync; do
 		printf 'pending\n' > "$work/$stage.status"
 	done
 	: > "$work/stream.bytes"
 	: > "$work/dd.log"
 	: > "$work/write.detail"
-	rm -f "$work/stream.fifo"
-	if ! mkfifo "$work/stream.fifo"; then
-		rc=$?
-		writer_step mkfifo "$work" "rc=$rc $(pipeline_detail "$work")"
-		return 1
-	fi
-	(
-		wc -c < "$work/stream.fifo" > "$work/stream.bytes"
-		printf '%s\n' "$?" > "$work/wc.status"
-	) &
-	wc_pid=$!
 	(
 		wget -q -O- "$url"
 		printf '%s\n' "$?" > "$work/wget.status"
@@ -104,15 +93,13 @@ write_p1() {
 		gunzip -c
 		printf '%s\n' "$?" > "$work/gunzip.status"
 	) | (
-		tee "$work/stream.fifo"
-		printf '%s\n' "$?" > "$work/tee.status"
+		ALBOX_IMAGE_SIZE="$ALBOX_IMAGE_SIZE" "$STREAM_HELPER" "$work/stream.bytes"
+		printf '%s\n' "$?" > "$work/stream.status"
 	) | (
 		dd of="$p1" bs=4096 2>"$work/dd.log"
 		printf '%s\n' "$?" > "$work/dd.status"
 	)
-	wait "$wc_pid" 2>/dev/null || true
-	rm -f "$work/stream.fifo"
-	for stage in dd wc tee gunzip wget; do
+	for stage in dd stream gunzip wget; do
 		rc=$(cat "$work/$stage.status" 2>/dev/null) || rc=unknown
 		if [ "$rc" != 0 ]; then
 			writer_step "$stage" "$work" "$(pipeline_detail "$work")"

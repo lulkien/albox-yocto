@@ -27,6 +27,7 @@ FILES = ROOT / "meta-solovox/recipes-core/flash-mode/files"
 INIT = FILES / "init"
 LIB = FILES / "albox-flash-lib.sh"
 WRITER = FILES / "albox-flash-writer.sh"
+STREAM_SRC = FILES / "albox-flash-stream.c"
 SCRATCH = ROOT / "tmp/flash-loop-proof"
 CONTAINER = "solovox-yocto-host:scarthgap"
 
@@ -190,6 +191,7 @@ P2_BEFORE=$(sha256_range "$DISK" 1025 256)
 P1_BEFORE=$(sha256_device "${LOOP}p1")
 
 PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_WRITER="@WRITER@" \\
+ALBOX_STREAM_HELPER="@STREAM_HELPER@" \\
 ALBOX_SYSFS="$CASE/sys" ALBOX_PROC="$CASE/proc" ALBOX_DEV=/dev \\
 ALBOX_MOUNTS="$CASE/proc/mounts" ALBOX_CMDLINE="$CASE/proc/cmdline" \\
 ALBOX_P1_MNT="$CASE/mnt" ALBOX_TMP="$CASE/work" ALBOX_TEST=1 \\
@@ -261,7 +263,7 @@ def make_disk(path, wic):
         target.write(b"SENTINEL-P2")
 
 
-def runner_for(case, args, loop, served, url, checksum, label, conf, bak):
+def runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream_helper):
     values = {
         "@DISK@": str(case / "disk.img"),
         "@SCENARIO@": args.scenario,
@@ -277,6 +279,7 @@ def runner_for(case, args, loop, served, url, checksum, label, conf, bak):
         "@INIT@": str(INIT),
         "@LIB@": str(LIB),
         "@WRITER@": str(WRITER),
+        "@STREAM_HELPER@": str(stream_helper),
         "@CID@": CID,
         "@PARTUUID@": "abcd1234-01",
         "@UUID@": STALE_UUID,
@@ -308,6 +311,11 @@ def main():
     args.rootfs = rootfs
 
     SCRATCH.mkdir(parents=True, exist_ok=True)
+    stream_helper = SCRATCH / "albox-flash-stream"
+    subprocess.run(
+        ["gcc", "-O2", "-static", "-Wall", "-Wextra", "-Werror", str(STREAM_SRC), "-o", str(stream_helper)],
+        check=True,
+    )
     serve_root = SCRATCH / "serve"
     shutil.rmtree(serve_root, ignore_errors=True)
     serve_root.mkdir()
@@ -362,7 +370,7 @@ def main():
             time.sleep(0.1)
         else:
             raise RuntimeError("loop partitions were not scanned: " + loop)
-        script = runner_for(case, args, loop, served, url, checksum, label, conf, bak)
+        script = runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream_helper)
         output = ""
         try:
             result = subprocess.run(

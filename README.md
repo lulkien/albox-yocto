@@ -123,9 +123,11 @@ and `--cancel`, so dry runs and those modes keep their existing behavior.
 
 Flash mode identifies the disk by CID, never trusts the kernel mmc number, and
 checks p1's PARTUUID, label, size and mounts before doing anything. It streams
-the whole 1 GiB p1 through `wget | gunzip | dd`, then verifies every mapped
-range, every gap and the ext4 label/UUID before requesting a reboot. The MBR,
-SPL at 8 KiB and p2 are never opened. The console reports one outcome:
+the whole 1 GiB p1 through `wget | gunzip | albox-flash-stream | dd`, printing
+progress every ~10 s (`WRITE: progress <bytes>/<total> (<percent>%) elapsed=<elapsed>s`),
+then verifies every mapped range, every gap and the ext4 label/UUID before
+requesting a reboot. The MBR, SPL at 8 KiB and p2 are never opened. The console
+reports one outcome:
 
 - `WRITE-OK` then `REBOOT-REQUEST`: p1 matches the image. On the next boot
   `/etc/albox-build` must match the timestamp in the armed URL.

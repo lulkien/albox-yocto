@@ -42,10 +42,10 @@ cleanup() {
 	[ -z "$NEW" ] || [ ! -e "$NEW" ] || rm -f "$NEW"
 	[ -z "$BMAP" ] || [ ! -e "$BMAP" ] || rm -f "$BMAP" "$BMAP_ZERO"
 	[ -z "$RANGES" ] || [ ! -e "$RANGES" ] || rm -f "$RANGES"
-	for stage in wget gunzip dd sync; do
+	for stage in wget gunzip stream dd sync; do
 		[ ! -e "$WORK/${stage}.status" ] || rm -f "$WORK/${stage}.status"
 	done
-	for file in write.step write.detail dd.log gap.log gap.rc; do
+	for file in write.step write.detail stream.bytes dd.log gap.log gap.rc; do
 		[ ! -e "$WORK/$file" ] || rm -f "$WORK/$file"
 	done
 }
@@ -212,6 +212,7 @@ while [ "$wait_count" -lt 10 ]; do
 	cid_count=0
 	for dir in "$SYSFS"/block/mmcblk*; do
 		[ -d "$dir" ] || continue
+		[ -r "$dir/device/cid" ] || continue
 		disk=${dir##*/}
 		cid=$(tr -d '[:space:]' < "$dir/device/cid" 2>/dev/null) || cid=
 		[ -n "$cid" ] || continue
