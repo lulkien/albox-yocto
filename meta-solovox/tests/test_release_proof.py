@@ -24,7 +24,7 @@ PROOF_MOUNTS = []
 MIB = 1024 * 1024
 SLOT_BYTES = 2147483648
 SINGLE_WIC_BYTES = 2305 * MIB
-DUO_WIC_BYTES = 4481 * MIB
+DUO_WIC_BYTES = 4865 * MIB
 DISK_ID = "abcd1234"
 UUIDS = {
     "boot": "b0070000-0000-4000-8000-000000000001",
@@ -166,7 +166,12 @@ def bmap_info(path):
     return values, ranges
 
 
-def verify_bmap(artifacts, layout, scratch):
+def mapped_bytes(bmap):
+    values, _ = bmap_info(bmap)
+    return int(values["BlockSize"]) * int(values["MappedBlocksCount"])
+
+
+def verify_bmap(artifacts, layout, scratch, baseline=None):
     for source in (artifacts["wic"], artifacts["wic.gz"]):
         probe = scratch / ("%s-%s-probe.img" % (layout, source.name))
         probe.unlink(missing_ok=True)
@@ -180,6 +185,14 @@ def verify_bmap(artifacts, layout, scratch):
         raise RuntimeError("wic.bmap ImageSize mismatch: %s" % values)
     print("PASS bmap %s: gz/uncompressed cmp OK, ImageSize=%s, ranges=%d, XML=%d bytes" % (
         layout, values["ImageSize"], len(ranges), artifacts["wic.bmap"].stat().st_size))
+    if baseline is not None:
+        old_bytes = mapped_bytes(baseline)
+        new_bytes = mapped_bytes(artifacts["wic.bmap"])
+        delta = new_bytes - old_bytes
+        print("WIC bmap mapped bytes: baseline=%d new=%d delta=%d" % (old_bytes, new_bytes, delta))
+        if delta >= 128 * MIB:
+            raise RuntimeError("duo bmap mapped bytes grew by %d (baseline=%d new=%d)" % (
+                delta, old_bytes, new_bytes))
 
 
 def verify_geometry(artifacts, layout, scratch):
@@ -188,8 +201,8 @@ def verify_geometry(artifacts, layout, scratch):
         expected = [(128, 131, 2048, 4194304), (0, 131, 4196352, 524288)]
         want_size = SINGLE_WIC_BYTES
     else:
-        expected = [(128, 131, 2048, 262144), (0, 131, 264192, 4194304),
-                    (0, 131, 4458496, 4194304), (0, 131, 8652800, 524288)]
+        expected = [(128, 131, 2048, 1048576), (0, 131, 1050624, 4194304),
+                    (0, 131, 5244928, 4194304), (0, 131, 9439232, 524288)]
         want_size = DUO_WIC_BYTES
     if disk_id != DISK_ID or entries[:len(expected)] != expected or size != want_size:
         raise RuntimeError("%s MBR mismatch: disk=%s entries=%r size=%d" % (
@@ -466,7 +479,11 @@ def main():
     parser.add_argument("--duo-dir", required=True)
     parser.add_argument("--single-dir", required=True)
     parser.add_argument("--scratch", default=str(ROOT / "tmp/release-proof"))
+    parser.add_argument("--baseline-bmap", help="128 MiB-p1 duo wic.bmap for the sparse-size comparison")
     args = parser.parse_args()
+    baseline = pathlib.Path(args.baseline_bmap).resolve() if args.baseline_bmap else None
+    if baseline is not None and not baseline.is_file():
+        raise RuntimeError("missing baseline bmap: %s" % baseline)
     duo_dir = pathlib.Path(args.duo_dir).resolve()
     single_dir = pathlib.Path(args.single_dir).resolve()
     scratch = pathlib.Path(args.scratch).resolve()
@@ -481,7 +498,7 @@ def main():
         print("ARTIFACT %s: stamp=%s wic=%d wic.gz=%d wic.bmap=%d" % (
             layout, artifacts["stamp"], artifacts["wic"].stat().st_size,
             artifacts["wic.gz"].stat().st_size, artifacts["wic.bmap"].stat().st_size))
-        verify_bmap(artifacts, layout, scratch)
+        verify_bmap(artifacts, layout, scratch, baseline if layout == "duo" else None)
         entries = verify_geometry(artifacts, layout, scratch)
         verify_manifests(artifacts, layout, scratch)
         layouts[layout]["entries"] = entries

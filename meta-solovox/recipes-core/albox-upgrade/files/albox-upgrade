@@ -15,7 +15,7 @@ P1_MNT=${ALBOX_P1_MNT:-/run/albox-upgrade/boot}
 WORK=${ALBOX_TMP:-/run/albox-upgrade}
 
 SLOT_SIZE_BYTES=2147483648
-BOOT_SIZE_BYTES=134217728
+BOOT_SIZE_BYTES=536870912
 DATA_SIZE_BYTES=268435456
 DATA_START_SECTOR=$((2048 + (BOOT_SIZE_BYTES + 2 * SLOT_SIZE_BYTES) / 512))
 DATA_MIN_SECTORS=$((DATA_SIZE_BYTES / 512))
@@ -203,6 +203,14 @@ check_part() {
 	check_part_identity "$device" "$2" "$3" "$4"
 }
 
+check_boot_part() {
+	device=$1
+	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
+	[ "$actual_size" = "$BOOT_SIZE_BYTES" ] ||
+		die "boot partition size mismatch: device=$device actual=$actual_size expected=$BOOT_SIZE_BYTES (512 MiB p1 required; a 128 MiB card needs a full bmaptool reflash)"
+	check_part_identity "$device" abcd1234-01 boot "$BOOT_UUID"
+}
+
 check_data_part() {
 	device=$1
 	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
@@ -275,7 +283,7 @@ preflight() {
 	ACTIVE=$DEV/${DISK}p${ACTIVE_PART}
 	INACTIVE=$DEV/${DISK}p${INACTIVE_PART}
 	DATA=$DEV/${DISK}p4
-	check_part "$P1" abcd1234-01 boot "$BOOT_UUID" "$BOOT_SIZE_BYTES"
+	check_boot_part "$P1"
 	check_part "$ACTIVE" "$ACTIVE_PARTUUID" "$ACTIVE_LABEL" "$ACTIVE_UUID" "$SLOT_SIZE_BYTES"
 	check_part "$INACTIVE" "$INACTIVE_PARTUUID" "$INACTIVE_LABEL" "$INACTIVE_UUID" "$SLOT_SIZE_BYTES"
 	check_data_part "$DATA"

@@ -33,10 +33,10 @@ A_UUID = "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"
 B_UUID = "b0000000-0000-4000-8000-000000000002"
 DATA_UUID = "d0000000-0000-4000-8000-000000000004"
 STAMP = "20261201020000"
-BOOT_BYTES = 134217728
+BOOT_BYTES = 536870912
 SLOT_BYTES = 2147483648
 DATA_BYTES = 268435456
-DATA_START_SECTOR = 8652800
+DATA_START_SECTOR = 2048 + (BOOT_BYTES + 2 * SLOT_BYTES) // 512
 DATA_MIN_SECTORS = DATA_BYTES // 512
 DISK_SECTORS = DATA_START_SECTOR + DATA_MIN_SECTORS
 P3_START_SECTOR = DATA_START_SECTOR - (SLOT_BYTES // 512)
@@ -387,7 +387,7 @@ exec %s -L %s %s mv "$@"
             "T586_A_UUID": A_UUID,
             "T586_B_UUID": B_UUID,
             "T586_DATA_UUID": DATA_UUID,
-            "T586_BOOT_SIZE": str(BOOT_BYTES),
+            "T586_BOOT_SIZE": str(options.get("boot_size", BOOT_BYTES)),
             "T586_SLOT_SIZE": str(SLOT_BYTES),
             "T586_DATA_SIZE": str(options.get(
                 "data_size",
@@ -460,6 +460,7 @@ exec %s -L %s %s mv "$@"
         scenarios = (
             ("wrong-layout", {"url": self.urls["single"]}, "non-duo URL"),
             ("wrong-slot", {"url": self.urls["A"]}, "does not match inactive slot"),
+            ("legacy-p1-128", {"boot_size": 128 * 1024 * 1024}, "full bmaptool reflash"),
         )
         for name, options, message in scenarios:
             with self.subTest(name=name):

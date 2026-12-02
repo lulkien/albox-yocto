@@ -68,7 +68,7 @@ case "$slot_bytes" in
 	''|*[!0-9]*) fail "invalid or missing rootfs slot size stamp" ;;
 esac
 slot_sectors=$((slot_bytes / 512))
-boot_sectors=$((128 * 2048))
+boot_sectors=$((512 * 2048))
 case "$layout" in
 	single)
 		expected_partno=2

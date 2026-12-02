@@ -36,13 +36,18 @@ DOCKER = ROOT / "scripts/yocto-docker.sh"
 
 MIB = 1024 * 1024
 SLOT_BYTES = 2147483648
-BOOT_BYTES = 128 * MIB
+BOOT_BYTES = 512 * MIB
 DATA_BYTES = 256 * MIB
-PART_STARTS = (MIB, 129 * MIB, 2177 * MIB, 4225 * MIB)
-DISK_SIZE = 4481 * MIB
+PART_STARTS = (MIB, 513 * MIB, 2561 * MIB, 4609 * MIB)
+DISK_SIZE = 4865 * MIB
 GROWN_DATA_BYTES = 512 * MIB
 GROWN_DISK_SIZE = PART_STARTS[3] + GROWN_DATA_BYTES
 UNDERSIZE_DATA_BYTES = 128 * MIB
+LEGACY_BOOT_BYTES = 128 * MIB
+LEGACY_PART_STARTS = (MIB, 129 * MIB, 2177 * MIB, 4225 * MIB)
+LEGACY_DISK_SIZE = 4481 * MIB
+PRE_T608_REV = "e8ebf39"
+UNRECLAIMABLE_FILLER_BYTES = 410 * MIB
 SPL_START = 8192
 CID = "1234567890abcdef1234567890abcdef"
 STAMP = "20261202030000"
@@ -235,7 +240,7 @@ sha256_range() {
 }
 MBR_BEFORE=$(sha256_range "$DISK" 0 1)
 ACTIVE_BEFORE=$(sha256_range "$DISK" @ACTIVE_MIB@ 2048)
-DATA_BEFORE=$(sha256_range "$DISK" 4225 @DATA_MIB@)
+DATA_BEFORE=$(sha256_range "$DISK" @DATA_START_MIB@ @DATA_MIB@)
 
 START=$(date +%s.%N)
 PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_STREAM_HELPER="$CASE/bin/albox-flash-stream" \\
@@ -263,7 +268,7 @@ if [ "@SHORT_MODE@" = 1 ]; then
   fi
   MBR_AFTER=$(sha256_range "$DISK" 0 1)
   ACTIVE_AFTER=$(sha256_range "$DISK" @ACTIVE_MIB@ 2048)
-  DATA_AFTER=$(sha256_range "$DISK" 4225 @DATA_MIB@)
+  DATA_AFTER=$(sha256_range "$DISK" @DATA_START_MIB@ @DATA_MIB@)
   [ "$MBR_BEFORE" = "$MBR_AFTER" ] && echo "MBR_SAME=yes" || echo "MBR_SAME=no"
   [ "$ACTIVE_BEFORE" = "$ACTIVE_AFTER" ] && echo "ACTIVE_SAME=yes" || echo "ACTIVE_SAME=no"
   [ "$DATA_BEFORE" = "$DATA_AFTER" ] && echo "DATA_SAME=yes" || echo "DATA_SAME=no"
@@ -323,7 +328,7 @@ umount "$CASE/inactive" || exit 1
 
 MBR_AFTER=$(sha256_range "$DISK" 0 1)
 ACTIVE_AFTER=$(sha256_range "$DISK" @ACTIVE_MIB@ 2048)
-DATA_AFTER=$(sha256_range "$DISK" 4225 256)
+DATA_AFTER=$(sha256_range "$DISK" @DATA_START_MIB@ @DATA_MIB@)
 [ "$MBR_BEFORE" = "$MBR_AFTER" ] && echo "MBR_SAME=yes" || echo "MBR_SAME=no"
 [ "$ACTIVE_BEFORE" = "$ACTIVE_AFTER" ] && echo "ACTIVE_SAME=yes" || echo "ACTIVE_SAME=no"
 [ "$DATA_BEFORE" = "$DATA_AFTER" ] && echo "DATA_SAME=yes" || echo "DATA_SAME=no"
@@ -457,8 +462,10 @@ def write_partition(disk, offset, image):
 
 
 def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_SIZE,
-              data_start=PART_STARTS[3], data_label="data", preloaded=False,
-              unreclaimable=False):
+              data_start=None, data_label="data", preloaded=False,
+              unreclaimable=False, boot_bytes=BOOT_BYTES, part_starts=PART_STARTS):
+    if data_start is None:
+        data_start = part_starts[3]
     slot_dir = work / ("disk-" + active)
     slot_dir.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as target:
@@ -466,8 +473,8 @@ def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_S
         target.seek(440)
         target.write(bytes((0x34, 0x12, 0xCD, 0xAB)))
         target.seek(446)
-        for index, start in enumerate(PART_STARTS):
-            size = BOOT_BYTES if index == 0 else SLOT_BYTES if index in (1, 2) else data_bytes
+        for index, start in enumerate(part_starts):
+            size = boot_bytes if index == 0 else SLOT_BYTES if index in (1, 2) else data_bytes
             if index == 3:
                 start = data_start
             target.write(bytes((0x80 if index == 0 else 0x00, 0xFE, 0xFF, 0xFF, 0x83, 0xFE, 0xFF, 0xFF)))
@@ -489,14 +496,14 @@ def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_S
         boot_files["slots/%s/old/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb" % inactive] = b"old-dtb\n" + b"D" * (3 * MIB)
         boot_files["slots/%s/old/.boot.591/leak" % inactive] = b"L" * (4 * MIB)
     if unreclaimable:
-        boot_files["unrelated/filler"] = b"F" * (55 * MIB)
-    small_fs(boot, BOOT_BYTES, "boot", BOOT_UUID, boot_files)
+        boot_files["unrelated/filler"] = b"F" * UNRECLAIMABLE_FILLER_BYTES
+    small_fs(boot, boot_bytes, "boot", BOOT_UUID, boot_files)
     data = slot_dir / "data.ext4"
     small_fs(data, data_bytes, data_label, DATA_UUID, {"marker": "DATA-SENTINEL\n"})
     inactive = "B" if active == "A" else "A"
-    write_partition(path, PART_STARTS[0], boot)
-    write_partition(path, PART_STARTS[1], slots["A"]["payload"])
-    write_partition(path, PART_STARTS[2], slots["B"]["payload"])
+    write_partition(path, part_starts[0], boot)
+    write_partition(path, part_starts[1], slots["A"]["payload"])
+    write_partition(path, part_starts[2], slots["B"]["payload"])
     write_partition(path, data_start, data)
 
     mapped = set()
@@ -508,7 +515,7 @@ def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_S
             if block not in mapped:
                 out.write("%d\n" % block)
     aa_block = bytes((0xAA,)) * 4096
-    inactive_start = PART_STARTS[2] if inactive == "B" else PART_STARTS[1]
+    inactive_start = part_starts[2] if inactive == "B" else part_starts[1]
     with open(path, "r+b") as target:
         for line in gap_file.read_text().splitlines():
             target.seek(inactive_start + int(line) * 4096)
@@ -519,8 +526,9 @@ def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_S
 
 
 def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fail_selector,
-               stamp=STAMP, data_mib=DATA_BYTES // MIB, extra_arg="", short_mode=False,
-               expect_refuse=False, refuse_pattern="", upgrade=UPGRADE):
+                stamp=STAMP, data_mib=DATA_BYTES // MIB, extra_arg="", short_mode=False,
+                expect_refuse=False, refuse_pattern="", upgrade=UPGRADE,
+                part_starts=PART_STARTS):
     inactive = "B" if active == "A" else "A"
     values = {
         "@CASE@": str(case),
@@ -532,7 +540,8 @@ def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fai
         "@UPGRADE@": str(upgrade),
         "@ACTIVE_PART@": "2" if active == "A" else "3",
         "@INACTIVE_PART@": "3" if active == "A" else "2",
-        "@ACTIVE_MIB@": "129" if active == "A" else "2177",
+        "@ACTIVE_MIB@": str(part_starts[1] // MIB if active == "A" else part_starts[2] // MIB),
+        "@DATA_START_MIB@": str(part_starts[3] // MIB),
         "@ACTIVE_SLOT@": active,
         "@INACTIVE_SLOT@": inactive,
         "@STAMP@": stamp,
@@ -561,7 +570,7 @@ def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fai
     script = RUNNER
     for key, value in values.items():
         script = script.replace(key, value)
-    path = case / "run.sh"
+    path = case / ("run-legacy.sh" if part_starts != PART_STARTS else "run.sh")
     path.write_text(script)
     path.chmod(0o755)
     return path
@@ -709,26 +718,50 @@ def main():
         output = ""
         try:
             if name == "space-prune":
-                old_updater = SCRATCH / "old-albox-upgrade"
-                old_updater.write_bytes(subprocess.run(
-                    ["git", "show", "main:meta-solovox/recipes-core/albox-upgrade/files/albox-upgrade"],
-                    check=True, capture_output=True).stdout)
-                runner_for(case, loop, disk, url, slots[inactive], active, gap_data,
-                           stream_helper, False, stamp=stamp, upgrade=old_updater)
-                red = subprocess.run(
-                    ["docker", "run", "--rm", "--privileged", "--user", "0", "--network", "host",
-                     "--device", loop] +
-                    [arg for part in (1, 2, 3, 4) for arg in ("--device", loop + "p%s" % part)] +
-                    ["-v", "%s:%s" % (ROOT, ROOT), "-w", str(ROOT), CONTAINER,
-                     "/bin/sh", str(script)], capture_output=True, text=True, timeout=900)
-                red_output = red.stdout + red.stderr
-                print("RED old updater: " + " | ".join(line for line in red_output.splitlines()
-                      if "No space left" in line or "cannot copy inactive" in line or line.startswith("RC=")
-                      or line.startswith("UPGRADE-OK")))
-                if "No space left on device" not in red_output or "RC=1" not in red_output or "UPGRADE-OK" in red_output:
-                    failed.append((name + "-red", ["old updater did not reproduce ENOSPC"]))
-                runner_for(case, loop, disk, url, slots[inactive], active, gap_data,
-                           stream_helper, False, stamp=stamp)
+                legacy_disk = case / "legacy-disk.img"
+                legacy_gap = make_disk(
+                    legacy_disk, active, slots, work, disk_size=LEGACY_DISK_SIZE,
+                    boot_bytes=LEGACY_BOOT_BYTES, part_starts=LEGACY_PART_STARTS,
+                    preloaded=True,
+                )
+                legacy_setup = subprocess.run(
+                    ["/usr/sbin/losetup", "-fP", "--show", str(legacy_disk)],
+                    capture_output=True, text=True, check=True,
+                )
+                legacy_loop = legacy_setup.stdout.strip()
+                try:
+                    for _ in range(100):
+                        if all(pathlib.Path(legacy_loop + "p%s" % part).exists() for part in (1, 2, 3, 4)):
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise RuntimeError("legacy loop partitions were not scanned: " + legacy_loop)
+                    old_updater = SCRATCH / "pre-t608-albox-upgrade"
+                    old_updater.write_bytes(subprocess.run(
+                        ["git", "show", "%s:meta-solovox/recipes-core/albox-upgrade/files/albox-upgrade" % PRE_T608_REV],
+                        check=True, capture_output=True).stdout)
+                    legacy_script = runner_for(
+                        case, legacy_loop, legacy_disk, url, slots[inactive], active, legacy_gap,
+                        stream_helper, False, stamp=stamp, upgrade=old_updater,
+                        part_starts=LEGACY_PART_STARTS,
+                    )
+                    red = subprocess.run(
+                        ["docker", "run", "--rm", "--privileged", "--user", "0", "--network", "host",
+                         "--device", legacy_loop] +
+                        [arg for part in (1, 2, 3, 4) for arg in ("--device", legacy_loop + "p%s" % part)] +
+                        ["-v", "%s:%s" % (ROOT, ROOT), "-w", str(ROOT), CONTAINER,
+                         "/bin/sh", str(legacy_script)], capture_output=True, text=True, timeout=900)
+                    red_output = red.stdout + red.stderr
+                    print("RED pre-T608 updater on 128 MiB p1: " + " | ".join(
+                        line for line in red_output.splitlines()
+                        if "No space left" in line or "cannot copy inactive" in line
+                        or line.startswith("RC=") or line.startswith("UPGRADE-OK")))
+                    if ("No space left on device" not in red_output or "RC=1" not in red_output
+                            or "UPGRADE-OK" in red_output):
+                        failed.append((name + "-red", ["pre-T608 updater did not reproduce ENOSPC"]))
+                finally:
+                    subprocess.run(["/usr/sbin/losetup", "-d", legacy_loop], capture_output=True, text=True)
+                    legacy_disk.unlink(missing_ok=True)
             result = subprocess.run(
                 ["docker", "run", "--rm", "--name", container_name, "--privileged", "--user", "0",
                  "--network", "host", "--device", loop] +
@@ -759,7 +792,7 @@ def main():
                     "ACTIVE_BOOT_SAME=yes", "ACTIVE_ENTRY_SAME=yes", "LEAKED_TEMPS=0")):
                     failed.append(("space-cycle-b-to-a", ["same-disk reverse upgrade failed"]))
                 else:
-                    print("PASS loop space-cycle-b-to-a: same 128 MiB p1, active boot unchanged")
+                    print("PASS loop space-cycle-b-to-a: same 512 MiB p1, active boot unchanged")
         except subprocess.TimeoutExpired as error:
             subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
             output = (error.stdout or b"").decode(errors="replace") + (error.stderr or b"").decode(errors="replace")

@@ -249,6 +249,20 @@ albox-upgrade http://10.21.50.2:8080/solovox-z8pro/<stamped>-duo-rootfs-B-<14-di
 albox-upgrade --test <same-url>
 ```
 
+The duo WIC uses 512-byte sectors and this fixed layout; the WIC ends at
+sector 9963520 (4865 MiB) and p4 grows to fill the card at first boot:
+
+| Partition | Start sector | Size (MiB) | Content |
+| --- | --- | --- | --- |
+| p1 | 2048 | 512 | shared ext4 boot, active (`boot`) |
+| p2 | 1050624 | 2048 | rootfs-A |
+| p3 | 5244928 | 2048 | rootfs-B |
+| p4 | 9439232 | 256 initially | persistent data |
+
+An old 128 MiB-p1 duo card cannot be upgraded in place: `albox-upgrade`
+refuses it before any write and asks for a full-card `bmaptool` reflash with
+the stamped duo WIC described below.
+
 The tool finds the mounted root disk and its mmc CID, derives the active slot
 from the root PARTUUID (`abcd1234-02` = A, `abcd1234-03` = B), and uses the other
 slot as the target. It refuses single-layout or wrong-slot URLs, a duplicate or
@@ -270,10 +284,11 @@ atomically renamed and read back last, followed by `sync` and a single
 at the next upgrade. Before staging, the updater checks p1 capacity and prunes
 only boot files no longer used by the active selector. The inactive selector
 entry may point to an old, removed tree during staging; DEFAULT continues to
-name the active slot until the final selector rename. A 128 MiB p1 has about
-103.9 MiB usable ext4 space: two observed 46 MiB boot trees leave roughly
-12 MiB before the updater's 1 MiB reserve. Larger future kernels can cause an
-early space refusal.
+name the active slot until the final selector rename. A 512 MiB p1 has about
+461 MiB usable ext4 space for a non-root user; several 46 MiB boot trees fit,
+and the updater prunes stale trees before staging a new one. The exact-size
+preflight still refuses any p1 that is not 512 MiB, so a 128 MiB card needs the
+full reflash described above before it can keep taking online upgrades.
 
 Any failure before the selector rename leaves the active root, the current
 selector and p4 byte-identical; the inactive slot may be partially written and

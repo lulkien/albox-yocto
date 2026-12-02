@@ -17,7 +17,7 @@ LIB = COMMON / "albox-writer-lib.sh"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T586-upgrade")
 
 SLOT_BYTES = 2147483648
-BOOT_BYTES = 134217728
+BOOT_BYTES = 536870912
 DATA_BYTES = 268435456
 CID = "1234567890abcdef1234567890abcdef"
 OTHER_CID = "fedcba0987654321fedcba0987654321"
@@ -25,7 +25,7 @@ BOOT_UUID = "b0070000-0000-4000-8000-000000000001"
 A_UUID = "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"
 B_UUID = "b0000000-0000-4000-8000-000000000002"
 DATA_UUID = "d0000000-0000-4000-8000-000000000004"
-DATA_START_SECTOR = 8652800
+DATA_START_SECTOR = 2048 + (BOOT_BYTES + 2 * SLOT_BYTES) // 512
 DATA_MIN_SECTORS = DATA_BYTES // 512
 DISK_SECTORS = DATA_START_SECTOR + DATA_MIN_SECTORS
 P3_START_SECTOR = DATA_START_SECTOR - (SLOT_BYTES // 512)
@@ -142,7 +142,7 @@ printf 'blockdev %s\\n' "$*" >> "$ALBOX_TRACE"
 [ "$1" != --flushbufs ] || { [ "${T586_FAIL_FLUSH:-0}" = 0 ]; exit $?; }
 for target in "$@"; do :; done
 case "$target" in
-  *mmcblk0p1) printf '%s\\n' "${T586_P1_SIZE:-134217728}" ;;
+  *mmcblk0p1) printf '%s\\n' "${T586_P1_SIZE:-536870912}" ;;
   *mmcblk0p2) printf '%s\\n' 2147483648 ;;
   *mmcblk0p3) printf '%s\\n' "${T586_P3_SIZE:-2147483648}" ;;
   *mmcblk0p4)
@@ -669,7 +669,9 @@ class UpgradeTest(unittest.TestCase):
             ("target-mounted", {"mounts": ["@ALBOX_DEV@/mmcblk0p3 /mnt/check ext4 ro 0 0"]}, "inactive slot is mounted"),
             ("alias-mounted", {"mounts": ["PARTUUID=abcd1234-03 /mnt/check ext4 ro 0 0"]}, "inactive slot is mounted"),
             ("disk-id", {"fail_disk_id": 1}, "disk ID mismatch"),
-            ("p1-size", {"p1_size": BOOT_BYTES - 4096}, "size mismatch"),
+            ("p1-size", {"p1_size": BOOT_BYTES - 4096}, "boot partition size mismatch"),
+            ("legacy-p1-128", {"p1_size": 128 * 1024 * 1024},
+             r"boot partition size mismatch: .*actual=134217728 expected=536870912 .*full bmaptool reflash"),
             ("slot-size", {"p3_size": SLOT_BYTES - 4096}, "size mismatch"),
             ("slot-uuid", {"p3_uuid": "11111111-2222-4333-8444-555555555555"}, "UUID mismatch"),
             ("slot-label", {"p3_label": "data"}, "LABEL mismatch"),

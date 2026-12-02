@@ -27,7 +27,7 @@ GROW = ROOT / "meta-solovox/recipes-core/grow-data/files/grow-data"
 MP_RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
 
 MIB = 1024 * 1024
-BOOT_MIB = 128
+BOOT_MIB = 512
 SLOT_MIB = 2048
 DATA_MIB = 256
 SLOT_BYTES = SLOT_MIB * MIB

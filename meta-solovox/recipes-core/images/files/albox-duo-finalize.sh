@@ -106,7 +106,9 @@ build_boot_partition() {
 	done
 	[ "$files" -ge 3 ] || fail "p1 has only $files boot files"
 
-	dd if="$image" of="$wic" bs=512 seek=2048 conv=notrunc status=none
+	fallocate --punch-hole --offset $((2048 * 512)) --length $((boot_mib * 1048576)) "$wic" ||
+		fail "cannot punch p1 holes in WIC"
+	dd if="$image" of="$wic" bs=512 seek=2048 conv=sparse,notrunc status=none
 	check_wic "$wic" "$boot_mib" "$slot_mib" "$data_mib"
 	printf 'duo-finalize: p1=%d bytes, %d boot files, A selected\n' $((boot_mib * 1048576)) "$files"
 }
