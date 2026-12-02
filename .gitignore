@@ -21,3 +21,5 @@ meta-raspberrypi/
 .commandcode/
 *~
 .DS_Store
+__pycache__/
+*.py[cod]
