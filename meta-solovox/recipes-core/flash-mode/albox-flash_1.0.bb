@@ -16,4 +16,4 @@ do_install() {
 }
 
 FILES:${PN} = "${sbindir}/albox-flash ${sbindir}/albox-flash-lib.sh"
-RDEPENDS:${PN} += "util-linux-blkid util-linux-blockdev util-linux-findmnt"
+RDEPENDS:${PN} += "albox-common-writer util-linux-blkid util-linux-blockdev util-linux-findmnt"

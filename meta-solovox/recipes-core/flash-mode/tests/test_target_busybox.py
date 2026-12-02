@@ -25,9 +25,11 @@ sys.path.insert(0, str(TESTS))
 import test_flash_mode as c2  # noqa: E402
 
 FILES = ROOT / "meta-solovox/recipes-core/flash-mode/files"
+COMMON = ROOT / "meta-solovox/recipes-core/albox-common-writer/files"
 LIB = FILES / "albox-flash-lib.sh"
+COMMON_LIB = COMMON / "albox-writer-lib.sh"
 WRITER = FILES / "albox-flash-writer.sh"
-STREAM_SRC = FILES / "albox-flash-stream.c"
+STREAM_SRC = COMMON / "albox-flash-stream.c"
 INIT = FILES / "init"
 INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T575-target-test")
@@ -107,19 +109,22 @@ def target_bmap(ranges, checksums):
     return body.replace(zeros, digest, 1)
 
 
-def driver_script(path, url, p1, work, verify_bmap=None):
+def driver_script(path, url, p1, work, verify_bmap=None, write_bmap=None):
     lines = [
         "#!/bin/sh",
         "set -u",
         'ALBOX_IMAGE_SIZE=%d' % IMAGE_SIZE,
         'export ALBOX_IMAGE_SIZE',
         'ALBOX_LIB=%s' % c2_shlex(str(LIB)),
+        'ALBOX_COMMON_LIB=%s' % c2_shlex(str(COMMON_LIB)),
         '. "$ALBOX_LIB"',
         '. %s' % c2_shlex(str(WRITER)),
     ]
     if verify_bmap is None:
         lines += [
-            'write_p1 %s %s %s' % (c2_shlex(url), c2_shlex(str(p1)), c2_shlex(str(work))),
+            'RANGES=%s' % c2_shlex(str(work / "write.ranges")),
+            'bmap_ranges_file %s "$RANGES" || exit 1' % c2_shlex(str(write_bmap)),
+            'write_p1 %s %s "$RANGES" %s' % (c2_shlex(url), c2_shlex(str(p1)), c2_shlex(str(work))),
             'printf "WRITE_RC=%s\\n" "$?"',
             'printf "PIPELINE_DETAIL=%%s\\n" "$(pipeline_detail %s)"' % c2_shlex(str(work)),
         ]
@@ -213,6 +218,7 @@ class TargetBusyBoxTest(unittest.TestCase):
         stream_wrapper.write_text(
             "#!/bin/sh\n"
             '[ "${T575_FAIL_STREAM:-0}" = 1 ] && exit 1\n'
+            '[ "${T575_FAIL_WRITER:-0}" = 0 ] || exit 1\n'
             "exec %s -L %s %s \"$@\"\n" % (cls.qemu, cls.root, cls.stream_bin)
         )
         stream_wrapper.chmod(0o755)
@@ -321,7 +327,7 @@ class TargetBusyBoxTest(unittest.TestCase):
             cls.server.shutdown()
         shutil.rmtree(SCRATCH, ignore_errors=True)
 
-    def make_case(self, name, stream="full", throttle=False, partial_dd=False, fail_dd=False, fail_stream=False, fail_sync=False, fail_flush=False, progress_interval=None):
+    def make_case(self, name, stream="full", throttle=False, partial_dd=False, fail_writer=False, fail_stream=False, fail_sync=False, fail_flush=False, progress_interval=None):
         case = SCRATCH / name
         shutil.rmtree(case, ignore_errors=True)
         case.mkdir()
@@ -331,15 +337,19 @@ class TargetBusyBoxTest(unittest.TestCase):
         p1 = case / "p1.bin"
         with open(p1, "wb") as target:
             target.truncate(IMAGE_SIZE)
+        with open(p1, "r+b") as target:
+            target.seek(BLOCK_SIZE)
+            target.write(b"GAP-BYTE")
         env = os.environ.copy()
         env.update({
             "PATH": "%s:/usr/bin:/bin" % self.wrappers,
             "ALBOX_LIB": str(LIB),
+            "ALBOX_COMMON_LIB": str(COMMON_LIB),
             "ALBOX_WRITER": str(WRITER),
             "ALBOX_STREAM_HELPER": str(self.wrappers / "albox-flash-stream"),
             "T575_THROTTLE": "1" if throttle else "0",
             "T575_PARTIAL_DD": "1" if partial_dd else "0",
-            "T575_FAIL_DD": "1" if fail_dd else "0",
+            "T575_FAIL_WRITER": "1" if fail_writer else "0",
             "T575_FAIL_STREAM": "1" if fail_stream else "0",
             "T575_THROTTLE_LOG": str(work / "throttled-bytes"),
             "T575_FAIL_WRITER_SYNC": "1" if fail_sync else "0",
@@ -348,7 +358,7 @@ class TargetBusyBoxTest(unittest.TestCase):
         if progress_interval is not None:
             env["ALBOX_PROGRESS_INTERVAL"] = str(progress_interval)
         driver = case / "driver.sh"
-        driver_script(driver, self.urls[stream], p1, work)
+        driver_script(driver, self.urls[stream], p1, work, write_bmap=self.serve_root / BMAP_NAME)
         return {
             "case": case, "p1": p1, "work": work, "driver": driver,
             "env": env, "url": self.urls[stream],
@@ -373,9 +383,14 @@ class TargetBusyBoxTest(unittest.TestCase):
         result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
         return result, stdout + stderr
 
-    def assert_p1_exact(self, fixture):
-        self.assertEqual(fixture["p1"].stat().st_size, IMAGE_SIZE)
-        self.assertEqual(c2.sha256_file(fixture["p1"]), self.image_hash)
+    def assert_p1_mapped(self, fixture):
+        p1 = fixture["p1"]
+        self.assertGreaterEqual(p1.stat().st_size, (RANGES[-1][1] + 1) * BLOCK_SIZE)
+        for first, last in RANGES:
+            self.assertEqual(c2.sha256_range(p1, first, last), c2.sha256_range(self.image, first, last))
+        with open(p1, "rb") as source:
+            source.seek(BLOCK_SIZE)
+            self.assertEqual(source.read(len(b"GAP-BYTE")), b"GAP-BYTE")
 
     def test_probed_target_options(self):
         tiny = SCRATCH / "probe-tiny"
@@ -455,14 +470,14 @@ class TargetBusyBoxTest(unittest.TestCase):
     def test_static_option_guard_rejects_target_unsupported_forms(self):
         for name, text in (
             ("writer", WRITER.read_text()), ("init", INIT.read_text()),
-            ("lib", LIB.read_text()),
+            ("lib", LIB.read_text()), ("common-lib", COMMON_LIB.read_text()),
         ):
             for forbidden in FORBIDDEN:
                 self.assertNotIn(forbidden, text, "%s contains %s" % (name, forbidden))
         declared = set(OPTION_TABLE)
         for name, text in (
             ("writer", WRITER.read_text()), ("init", INIT.read_text()),
-            ("lib", LIB.read_text()),
+            ("lib", LIB.read_text()), ("common-lib", COMMON_LIB.read_text()),
         ):
             for number, line in enumerate(text.splitlines(), 1):
                 stripped = re.sub(r"'[^']*'|\"[^\"]*\"", "", line)
@@ -497,7 +512,7 @@ class TargetBusyBoxTest(unittest.TestCase):
         self.assertEqual(report.get("WRITE_RC"), "0", output)
         self.assertNotIn("head: unrecognized option", output, output)
         self.assertIn("stream_bytes=%d" % IMAGE_SIZE, report.get("PIPELINE_DETAIL", ""), output)
-        self.assert_p1_exact(fixture)
+        self.assert_p1_mapped(fixture)
         print("PASS target BusyBox success: byte-exact p1 stream_bytes=%d" % IMAGE_SIZE)
 
     def test_target_fragmented_stream_succeeds(self):
@@ -506,7 +521,7 @@ class TargetBusyBoxTest(unittest.TestCase):
         report = parse_report(output)
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(report.get("WRITE_RC"), "0", output)
-        self.assert_p1_exact(fixture)
+        self.assert_p1_mapped(fixture)
         print("PASS target fragmented full stream: byte-exact p1 WRITE_RC=0")
 
     def test_target_short_and_overlong_streams_fail_closed(self):
@@ -514,46 +529,49 @@ class TargetBusyBoxTest(unittest.TestCase):
         result, output = self.run_target(short)
         report = parse_report(output)
         self.assertEqual(report.get("WRITE_RC"), "1", output)
-        self.assertEqual(report.get("STEP"), "stream-size", output)
+        self.assertEqual(report.get("STEP"), "writer", output)
         self.assertNotIn("WRITE_RC=0", output, output)
-        self.assertLess(short["p1"].stat().st_size, IMAGE_SIZE)
+        self.assertEqual(c2.sha256_range(short["p1"], 128, 128),
+                         hashlib.sha256(bytes(BLOCK_SIZE)).hexdigest())
 
         overlong = self.make_case("target-overlong", stream="overlong")
         result, output = self.run_target(overlong)
         report = parse_report(output)
         self.assertNotEqual(report.get("WRITE_RC"), "0", output)
-        self.assertIn(report.get("STEP"), ("dd", "stream-overlong"), output)
-        if report.get("STEP") == "dd":
-            self.assertIn("copied=unknown", report.get("DETAIL", ""), output)
-        self.assertEqual(overlong["p1"].stat().st_size, IMAGE_SIZE)
+        self.assertEqual(report.get("STEP"), "writer", output)
+        self.assertIn("stream_bytes=%d" % IMAGE_SIZE, report.get("DETAIL", ""), output)
+        self.assertIn("overlong stream", output, output)
+        self.assertGreaterEqual(overlong["p1"].stat().st_size, (RANGES[-1][1] + 1) * BLOCK_SIZE)
         self.assertEqual(c2.sha256_range(overlong["p1"], 0, 0),
                          hashlib.sha256(b"BOOT-BLOCK" + bytes(BLOCK_SIZE - len(b"BOOT-BLOCK"))).hexdigest())
-        print("PASS target truncated H3 stream-size and overlong H3 with p1 size bounded")
+        print("PASS target truncated/overlong streams fail closed with mapped p1 preserved")
 
-    def test_target_stream_counter_and_dd_failure_fail_closed(self):
-        partial = self.make_case("target-partial-dd", partial_dd=True)
+    def test_target_stream_counter_and_writer_failure_fail_closed(self):
+        partial = self.make_case("target-partial-stream", partial_dd=True)
         result, output = self.run_target(partial)
         report = parse_report(output)
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(report.get("WRITE_RC"), "0", output)
         self.assertIn("stream_bytes=%d" % IMAGE_SIZE, report.get("PIPELINE_DETAIL", ""), output)
-        self.assertIn("copied=%d" % IMAGE_SIZE, report.get("PIPELINE_DETAIL", ""), output)
-        self.assert_p1_exact(partial)
+        mapped_bytes = len(RANGES) * BLOCK_SIZE
+        self.assertIn("mapped_bytes=%d" % mapped_bytes, report.get("PIPELINE_DETAIL", ""), output)
+        self.assertIn("copied=%d" % mapped_bytes, report.get("PIPELINE_DETAIL", ""), output)
+        self.assert_p1_mapped(partial)
 
         failed_stream = self.make_case("target-stream-fail", fail_stream=True)
         _, output = self.run_target(failed_stream)
         report = parse_report(output)
         self.assertEqual(report.get("WRITE_RC"), "1", output)
-        self.assertEqual(report.get("STEP"), "stream", output)
-        self.assertIn("stream=1", report.get("DETAIL", ""), output)
+        self.assertEqual(report.get("STEP"), "writer", output)
+        self.assertIn("writer=1", report.get("DETAIL", ""), output)
 
-        failed = self.make_case("target-dd-fail", fail_dd=True)
+        failed = self.make_case("target-writer-fail", fail_writer=True)
         _, output = self.run_target(failed)
         report = parse_report(output)
         self.assertEqual(report.get("WRITE_RC"), "1", output)
-        self.assertEqual(report.get("STEP"), "dd", output)
+        self.assertEqual(report.get("STEP"), "writer", output)
         self.assertIn("copied=unknown", report.get("DETAIL", ""), output)
-        print("PASS target stream counter succeeds on partial dd records and dd/stream failures fail closed")
+        print("PASS target stream counter proves mapped bytes and writer failures fail closed")
 
     def test_target_progress_cadence(self):
         fixture = self.make_case("target-progress", partial_dd=True, progress_interval="0.15")
@@ -561,7 +579,7 @@ class TargetBusyBoxTest(unittest.TestCase):
         report = parse_report(output)
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(report.get("WRITE_RC"), "0", output)
-        self.assert_p1_exact(fixture)
+        self.assert_p1_mapped(fixture)
         matches = re.findall(
             r"^WRITE: progress (\d+)/(\d+) \((\d+)%\) elapsed=(\d+\.\d+)s$",
             output,
@@ -598,6 +616,14 @@ class TargetBusyBoxTest(unittest.TestCase):
             out.write(raw.read_bytes())
         fifo = bench / "stream.fifo"
         os.mkfifo(fifo)
+        target = bench / "target.bin"
+        with open(target, "wb") as target_file:
+            target_file.truncate(16 * 1024 * 1024)
+        ranges_path = bench / "ranges"
+        with open(ranges_path, "w") as ranges_file:
+            for first, last in RANGES:
+                ranges_file.write("%d %d %s\n" % (
+                    first, last, c2.sha256_range(raw, first, last)))
         bb = self.root / "bin/busybox.nosuid"
         q = "%s -L %s %s" % (self.qemu, self.root, bb)
         h = "%s -L %s %s" % (self.qemu, self.root, self.stream_bin)
@@ -612,13 +638,18 @@ class TargetBusyBoxTest(unittest.TestCase):
 
         t_gunzip = timed("%s gunzip -c < %s > /dev/null" % (q, gz))
         t_tee = timed("(%s wc -c < %s > %s/wc.out) & pid=$!; %s tee %s < %s > /dev/null; wait $pid" % (q, fifo, bench, q, fifo, raw))
-        t_stream = timed("ALBOX_IMAGE_SIZE=%d %s %s/stream.bytes < %s > /dev/null" % (size_16m, h, bench, raw))
+        t_stream = timed("ALBOX_IMAGE_SIZE=%d %s %s/legacy.bytes < %s > /dev/null" % (size_16m, h, bench, raw))
+        mapped = len(RANGES) * BLOCK_SIZE
+        t_writer = timed("ALBOX_IMAGE_SIZE=%d ALBOX_MAPPED_BLOCKS=%d %s %s/mapped.bytes %s %s %s/written.bytes < %s > /dev/null" % (
+            size_16m, len(RANGES), h, bench, ranges_path, target, bench, raw))
         t_dd = timed("%s dd of=/dev/null bs=4096 < %s 2>/dev/null" % (q, raw))
         t_old = timed("(%s wc -c < %s > %s/wc.out) & pid=$!; %s gunzip -c < %s | %s tee %s | %s dd of=/dev/null bs=4096 2>/dev/null; wait $pid" % (q, fifo, bench, q, gz, q, fifo, q))
-        t_new = timed("%s gunzip -c < %s | ALBOX_IMAGE_SIZE=%d %s %s/stream.bytes | %s dd of=/dev/null bs=4096 2>/dev/null" % (q, gz, size_16m, h, bench, q))
+        t_new = timed("%s gunzip -c < %s | ALBOX_IMAGE_SIZE=%d ALBOX_MAPPED_BLOCKS=%d %s %s/mapped.bytes %s %s %s/written.bytes > /dev/null" % (
+            q, gz, size_16m, len(RANGES), h, bench, ranges_path, target, bench))
+        self.assertEqual((bench / "written.bytes").read_text().strip(), str(mapped))
         ratio = t_old / t_new
-        print("BENCH 16MiB gunzip=%.3fs tee+wc=%.3fs stream=%.3fs dd=%.3fs old=%.3fs new=%.3fs" % (
-            t_gunzip, t_tee, t_stream, t_dd, t_old, t_new))
+        print("BENCH 16MiB gunzip=%.3fs tee+wc=%.3fs stream=%.3fs mapped-writer=%.3fs dd=%.3fs old=%.3fs new=%.3fs" % (
+            t_gunzip, t_tee, t_stream, t_writer, t_dd, t_old, t_new))
         self.assertGreaterEqual(ratio, 10.0, "expected >=10x speedup, got %.2fx" % ratio)
         print("PASS pipeline speedup >=10x: old=%.3fs new=%.3fs ratio=%.1fx" % (t_old, t_new, ratio))
 
@@ -628,21 +659,21 @@ class TargetBusyBoxTest(unittest.TestCase):
         report = parse_report(output)
         self.assertEqual(report.get("WRITE_RC"), "1", output)
         self.assertEqual(report.get("STEP"), "sync", output)
-        self.assert_p1_exact(sync)
+        self.assert_p1_mapped(sync)
 
         flush = self.make_case("target-flush-fail", fail_flush=True)
         _, output = self.run_target(flush)
         report = parse_report(output)
         self.assertEqual(report.get("WRITE_RC"), "1", output)
         self.assertEqual(report.get("STEP"), "flushbufs", output)
-        self.assert_p1_exact(flush)
+        self.assert_p1_mapped(flush)
         print("PASS target sync and flushbufs faults end H3 with no WRITE-OK")
 
     def test_target_corrupt_range_halts_verification(self):
         fixture = self.make_case("target-range")
         result, output = self.run_target(fixture)
         self.assertEqual(parse_report(output).get("WRITE_RC"), "0", output)
-        self.assert_p1_exact(fixture)
+        self.assert_p1_mapped(fixture)
         bmap = fixture["work"] / "bad.bmap"
         bmap.write_text(self.bad_bmap)
         driver = fixture["case"] / "verify.sh"
@@ -651,7 +682,7 @@ class TargetBusyBoxTest(unittest.TestCase):
         report = parse_report(output)
         self.assertEqual(report.get("VERIFY_RC"), "1", output)
         self.assertEqual(report.get("STEP"), "range", output)
-        self.assert_p1_exact(fixture)
+        self.assert_p1_mapped(fixture)
         print("PASS target verify_p1 rejects a corrupt range with H3 step=range")
 
 

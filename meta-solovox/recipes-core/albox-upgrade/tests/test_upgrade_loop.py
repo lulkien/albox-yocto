@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Real loop-device proof for the duo online inactive-slot updater.
+
+Builds disposable MBR disks with four real ext4 partitions, serves synthetic
+2 GiB slot payloads, and runs the live updater inside a privileged container.
+"""
+
+import argparse
+import functools
+import gzip
+import hashlib
+import http.server
+import os
+import pathlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+
+ROOT = pathlib.Path(__file__).resolve().parents[4]
+FLASH_TESTS = ROOT / "meta-solovox/recipes-core/flash-mode/tests"
+sys.path.insert(0, str(FLASH_TESTS))
+import test_flash_writer_loop as c2  # noqa: E402
+
+FILES = ROOT / "meta-solovox/recipes-core/albox-upgrade/files"
+COMMON = ROOT / "meta-solovox/recipes-core/albox-common-writer/files"
+UPGRADE = FILES / "albox-upgrade"
+STREAM_SRC = COMMON / "albox-flash-stream.c"
+SCRATCH = ROOT / "tmp/upgrade-loop-proof"
+CONTAINER = "solovox-yocto-host:scarthgap"
+
+MIB = 1024 * 1024
+SLOT_BYTES = 2147483648
+BOOT_BYTES = 128 * MIB
+DATA_BYTES = 256 * MIB
+PART_STARTS = (MIB, 129 * MIB, 2177 * MIB, 4225 * MIB)
+DISK_SIZE = 4481 * MIB
+SPL_START = 8192
+CID = "1234567890abcdef1234567890abcdef"
+STAMP = "20261202030000"
+UUIDS = {
+    "A": "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90",
+    "B": "b0000000-0000-4000-8000-000000000002",
+}
+BOOT_UUID = "b0070000-0000-4000-8000-000000000001"
+DATA_UUID = "d0000000-0000-4000-8000-000000000004"
+GAP_FIRST = 100000
+GAP_COUNT = 256
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+
+class QuietServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        return
+
+
+RUNNER = """#!/bin/sh
+set -u
+CASE=@CASE@
+LOOP=@LOOP@
+DISK=@DISK@
+URL=@URL@
+PAYLOAD=@PAYLOAD@
+CALLS=@CALLS@
+UPGRADE=@UPGRADE@
+ACTIVE_PART=@ACTIVE_PART@
+ACTIVE_SLOT=@ACTIVE_SLOT@
+INACTIVE_SLOT=@INACTIVE_SLOT@
+STAMP=@STAMP@
+CID=@CID@
+BOOT_UUID=@BOOT_UUID@
+DATA_UUID=@DATA_UUID@
+A_UUID=@A_UUID@
+B_UUID=@B_UUID@
+WORK=@WORK@
+export LOOP
+cleanup() {
+  umount "$CASE/active" >/dev/null 2>&1 || true
+  umount "$CASE/inactive" >/dev/null 2>&1 || true
+  umount "$CASE/p1" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$CASE/bin" "$CASE/work" "$CASE/active" "$CASE/inactive" "$CASE/p1" "$CASE/verify" \\
+  "$CASE/sys/block/mmcblk0/device" "$CASE/sys/block/mmcblk0/mmcblk0p1" \\
+  "$CASE/sys/block/mmcblk0/mmcblk0p2" "$CASE/sys/block/mmcblk0/mmcblk0p3" \\
+  "$CASE/sys/block/mmcblk0/mmcblk0p4" "$CASE/sys/block/mmcblk1/device"
+rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p4
+ln -s "$LOOP" /dev/mmcblk0
+for part in 1 2 3 4; do ln -s "${LOOP}p$part" "/dev/mmcblk0p$part"; done
+printf '%s\\n' "$CID" > "$CASE/sys/block/mmcblk0/device/cid"
+printf '%s\\n' "@OTHER_CID@" > "$CASE/sys/block/mmcblk1/device/cid"
+: > "$CALLS"
+
+cat > "$CASE/bin/findmnt" <<'WRAP'
+#!/bin/sh
+[ "$*" = "-no SOURCE /" ] || exit 1
+printf '/dev/mmcblk0p@ACTIVE_PART@\\n'
+WRAP
+
+cat > "$CASE/bin/dd" <<'WRAP'
+#!/bin/sh
+printf 'DD %s\\n' "$*" >> "@CALLS@"
+args=
+for arg in "$@"; do
+  case "$arg" in
+    if=/dev/mmcblk0|of=/dev/mmcblk0) args="$args ${arg%%=*}=@LOOP@" ;;
+    if=/dev/mmcblk0p[1-4]|of=/dev/mmcblk0p[1-4])
+      part=${arg##*mmcblk0p}
+      args="$args ${arg%%=*}=${LOOP}p$part"
+      ;;
+    *) args="$args $arg" ;;
+  esac
+done
+exec /bin/dd $args
+WRAP
+
+cat > "$CASE/bin/blkid" <<'WRAP'
+#!/bin/sh
+args=
+for arg in "$@"; do
+  case "$arg" in
+    /dev/mmcblk0p[1-4])
+      part=${arg##*mmcblk0p}
+      args="$args ${LOOP}p$part"
+      ;;
+    *) args="$args $arg" ;;
+  esac
+done
+exec /usr/sbin/blkid $args
+WRAP
+
+cat > "$CASE/bin/blockdev" <<'WRAP'
+#!/bin/sh
+args=
+for arg in "$@"; do
+  case "$arg" in
+    /dev/mmcblk0p[1-4])
+      part=${arg##*mmcblk0p}
+      args="$args ${LOOP}p$part"
+      ;;
+    *) args="$args $arg" ;;
+  esac
+done
+exec /usr/sbin/blockdev $args
+WRAP
+
+cat > "$CASE/bin/mount" <<'WRAP'
+#!/bin/sh
+printf 'MOUNT %s\\n' "$*" >> "@CALLS@"
+args=
+for arg in "$@"; do
+  case "$arg" in
+    /dev/mmcblk0p[1-4])
+      part=${arg##*mmcblk0p}
+      args="$args ${LOOP}p$part"
+      ;;
+    *) args="$args $arg" ;;
+  esac
+done
+exec /usr/bin/mount $args
+WRAP
+
+cat > "$CASE/bin/reboot" <<'WRAP'
+#!/bin/sh
+printf 'REBOOT %s\\n' "$*" >> "@CALLS@"
+exit 0
+WRAP
+
+cat > "$CASE/bin/mv" <<'WRAP'
+#!/bin/sh
+printf 'MV %s\\n' "$*" >> "@CALLS@"
+if [ "${T586_LOOP_FAIL_SELECTOR:-0}" = 1 ]; then
+  case "$*" in
+    *extlinux.conf*) printf 'MVFAIL %s\\n' "$*" >> "@CALLS@"; exit 1 ;;
+  esac
+fi
+exec /bin/mv "$@"
+WRAP
+
+cat > "$CASE/bin/albox-flash-stream" <<'WRAP'
+#!/bin/sh
+printf 'WRITER %s\\n' "$*" >> "@CALLS@"
+@STREAM_HELPER@ "$@"
+rc=$?
+if [ "$#" -ge 4 ] && [ -r "$4" ]; then
+  printf 'MAPPED_BYTES=%s\\n' "$(cat "$4")" >> "@CALLS@"
+fi
+exit $rc
+WRAP
+for wrapper in "$CASE"/bin/*; do chmod 0755 "$wrapper"; done
+
+mount -t ext4 -o ro /dev/mmcblk0p@ACTIVE_PART@ "$CASE/active" || exit 1
+
+sha256_range() {
+  dd if="$DISK" bs=1M skip="$1" count="$2" status=none 2>/dev/null | sha256sum | awk '{print $1}'
+}
+MBR_BEFORE=$(sha256_range "$DISK" 0 1)
+ACTIVE_BEFORE=$(sha256_range "$DISK" @ACTIVE_MIB@ 2048)
+DATA_BEFORE=$(sha256_range "$DISK" 4225 256)
+
+START=$(date +%s.%N)
+PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_STREAM_HELPER="$CASE/bin/albox-flash-stream" \\
+  ALBOX_SYSFS="$CASE/sys" ALBOX_PROC=/proc ALBOX_DEV=/dev ALBOX_MOUNTS=/proc/mounts \\
+  ALBOX_ACTIVE_ETC="$CASE/active/etc" ALBOX_LAYOUT_FILE="$CASE/active/etc/albox-rootfs-layout" \\
+  ALBOX_INACTIVE_MNT="$CASE/inactive" ALBOX_P1_MNT="$CASE/p1" ALBOX_TMP="$WORK" \\
+  ALBOX_IMAGE_SIZE="@SLOT_BYTES@" ALBOX_SLOT_SIZE_FILE="$CASE/no-slot-size" \\
+  T586_LOOP_FAIL_SELECTOR="@FAIL_SELECTOR@" \\
+  /bin/sh "$UPGRADE" "$URL" > "$CASE/upgrade.out" 2>&1
+RC=$?
+END=$(date +%s.%N)
+cat "$CASE/upgrade.out"
+ELAPSED=$(awk -v a="$START" -v b="$END" 'BEGIN { printf "%.3f", b - a }')
+MBPS=$(awk -v e="$ELAPSED" -v s="@SLOT_BYTES@" 'BEGIN { printf "%.1f", s / 1048576 / e }')
+echo "RC=$RC"
+echo "WRITE_SECONDS=$ELAPSED"
+echo "MBPS=$MBPS"
+umount "$CASE/active" || exit 1
+
+MAPPED_BYTES=$(grep '^MAPPED_BYTES=' "$CALLS" | tail -1 | cut -d= -f2)
+echo "MAPPED_BYTES=${MAPPED_BYTES:-none}"
+MAPPED_MATCH=yes
+while read -r first last; do
+  actual=$(dd if="${LOOP}p@INACTIVE_PART@" bs=4096 skip="$first" count=$((last - first + 1)) status=none 2>/dev/null | sha256sum | awk '{print $1}')
+  expected=$(dd if="$PAYLOAD" bs=4096 skip="$first" count=$((last - first + 1)) status=none 2>/dev/null | sha256sum | awk '{print $1}')
+  [ "$actual" = "$expected" ] || MAPPED_MATCH=no
+done < "@RANGES_FILE@"
+echo "MAPPED_MATCH=$MAPPED_MATCH"
+
+AA_SHA=$(sha256sum "@AA_BLOCK@" | awk '{print $1}')
+GAP_PRESERVED=yes
+while read -r first; do
+  actual=$(dd if="${LOOP}p@INACTIVE_PART@" bs=4096 skip="$first" count=1 status=none 2>/dev/null | sha256sum | awk '{print $1}')
+  [ "$actual" = "$AA_SHA" ] || GAP_PRESERVED=no
+done < "@GAP_FILE@"
+echo "GAP_PRESERVED=$GAP_PRESERVED"
+
+/usr/sbin/e2fsck -fn "${LOOP}p@INACTIVE_PART@" > "$CASE/fsck.out" 2>&1
+echo "FSCK_RC=$?"
+cat "$CASE/fsck.out"
+
+mount -t ext4 -o ro,noload "${LOOP}p@INACTIVE_PART@" "$CASE/inactive" || exit 1
+cmp -s "@BOOT_SOURCE@/boot/vmlinuz-6.18.53-ophub" "$CASE/inactive/boot/vmlinuz-6.18.53-ophub"
+echo "STAGED_SOURCE_MATCH=$?"
+
+mount -t ext4 -o ro "${LOOP}p1" "$CASE/p1" || exit 1
+head -1 "$CASE/p1/extlinux/extlinux.conf"
+cmp -s "$CASE/p1/slots/@INACTIVE_SLOT@/@STAMP@/boot/vmlinuz-6.18.53-ophub" \\
+  "$CASE/inactive/boot/vmlinuz-6.18.53-ophub"
+echo "P1_STAGED_MATCH=$?"
+umount "$CASE/p1" || exit 1
+umount "$CASE/inactive" || exit 1
+
+MBR_AFTER=$(sha256_range "$DISK" 0 1)
+ACTIVE_AFTER=$(sha256_range "$DISK" @ACTIVE_MIB@ 2048)
+DATA_AFTER=$(sha256_range "$DISK" 4225 256)
+[ "$MBR_BEFORE" = "$MBR_AFTER" ] && echo "MBR_SAME=yes" || echo "MBR_SAME=no"
+[ "$ACTIVE_BEFORE" = "$ACTIVE_AFTER" ] && echo "ACTIVE_SAME=yes" || echo "ACTIVE_SAME=no"
+[ "$DATA_BEFORE" = "$DATA_AFTER" ] && echo "DATA_SAME=yes" || echo "DATA_SAME=no"
+grep -c '^WRITE: progress @SLOT_BYTES@/@SLOT_BYTES@ (100%)' "$CASE/upgrade.out" | sed 's/^/FINAL_PROGRESS=/'
+echo "REBOOT_CALLS=$(grep -c '^REBOOT ' "$CALLS" || true)"
+echo "WRITER_CALLS=$(grep -c '^WRITER ' "$CALLS" || true)"
+rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p4
+chmod -R a+rwX "$CASE" 2>/dev/null || true
+exit 0
+"""
+
+
+def write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content.encode() if isinstance(content, str) else content)
+
+
+def prepare_case(case):
+    for directory in (
+        case / "bin", case / "work", case / "active", case / "inactive",
+        case / "p1", case / "verify", case / "sys/block/mmcblk0/device",
+        case / "sys/block/mmcblk0/mmcblk0p1", case / "sys/block/mmcblk0/mmcblk0p2",
+        case / "sys/block/mmcblk0/mmcblk0p3", case / "sys/block/mmcblk0/mmcblk0p4",
+        case / "sys/block/mmcblk1/device",
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o777)
+
+
+def payload_name(slot):
+    return "solovox-albox-image-graphics-duo-rootfs-%s-%s.rootfs" % (slot, STAMP)
+
+
+def slot_payload(slot, directory):
+    slot_dir = directory / ("slot-" + slot)
+    stage = slot_dir / "stage"
+    name = payload_name(slot)
+    payload = slot_dir / name
+    part = "02" if slot == "A" else "03"
+    for path, content in (
+        (stage / "etc/albox-rootfs-layout", "duo\n"),
+        (stage / "etc/albox-build", STAMP + "\n"),
+        (stage / "etc/fstab", "PARTUUID=abcd1234-%s / ext4 ro,noatime 0 1\n" % part),
+        (stage / "boot/vmlinuz-6.18.53-ophub", "kernel-%s-%s\n" % (slot, STAMP)),
+        (stage / "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s-%s\n" % (slot, STAMP)),
+    ):
+        write(path, content)
+    subprocess.run(["truncate", "-s", str(SLOT_BYTES), str(payload)], check=True)
+    subprocess.run(
+        ["/usr/sbin/mkfs.ext4", "-q", "-F", "-L", "rootfs-" + slot, "-U", UUIDS[slot],
+         "-d", str(stage), str(payload)],
+        check=True,
+    )
+    metadata = c2.metadata_blocks(payload)
+    bmap = slot_dir / (name + ".bmap")
+    subprocess.run(["bmaptool", "create", "-o", str(bmap), str(payload)], check=True)
+    ranges = []
+    for node in ET.parse(bmap).getroot().find("BlockMap"):
+        text = node.text.strip()
+        first, last = (int(value) for value in text.split("-")) if "-" in text else (int(text), int(text))
+        ranges.append((first, last))
+    uncovered = [block for block in sorted(metadata)
+                 if not any(first <= block <= last for first, last in ranges)]
+    print("METADATA_COVERAGE slot=%s blocks=%d uncovered=%d" % (slot, len(metadata), len(uncovered)))
+    if uncovered:
+        raise RuntimeError("ext4 metadata outside bmap ranges for %s: %s" % (slot, uncovered[:10]))
+    compressed = slot_dir / (name + ".gz")
+    with open(payload, "rb") as source, gzip.open(compressed, "wb", compresslevel=1) as out:
+        shutil.copyfileobj(source, out, 1 << 20)
+    return {"payload": payload, "compressed": compressed, "bmap": bmap, "ranges": ranges, "stage": stage}
+
+
+def small_fs(path, size, label, uuid, files):
+    stage = path.parent / (path.name + ".stage")
+    for name, content in files.items():
+        write(stage / name, content)
+    subprocess.run(["truncate", "-s", str(size), str(path)], check=True)
+    subprocess.run(
+        ["/usr/sbin/mkfs.ext4", "-q", "-F", "-L", label, "-U", uuid, "-d", str(stage), str(path)],
+        check=True,
+    )
+
+
+def write_partition(disk, offset, image):
+    with open(image, "rb") as source, open(disk, "r+b") as target:
+        target.seek(offset)
+        shutil.copyfileobj(source, target, 1 << 20)
+
+
+def make_disk(path, active, slots, work):
+    slot_dir = work / ("disk-" + active)
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as target:
+        target.truncate(DISK_SIZE)
+        target.seek(440)
+        target.write(bytes((0x34, 0x12, 0xCD, 0xAB)))
+        target.seek(446)
+        for index, start in enumerate(PART_STARTS):
+            size = BOOT_BYTES if index == 0 else SLOT_BYTES if index in (1, 2) else DATA_BYTES
+            target.write(bytes((0x80 if index == 0 else 0x00, 0xFE, 0xFF, 0xFF, 0x83, 0xFE, 0xFF, 0xFF)))
+            target.write(struct.pack("<II", start // 512, size // 512))
+        target.seek(510)
+        target.write(b"\x55\xaa")
+        target.seek(SPL_START)
+        target.write(b"SPL-SENTINEL")
+
+    boot = slot_dir / "boot.ext4"
+    small_fs(boot, BOOT_BYTES, "boot", BOOT_UUID, {
+        "extlinux/extlinux.conf": "DEFAULT bsp-%s\nTIMEOUT 30\n\nLABEL bsp-A\n  LINUX /boot/vmlinuz-6.18.53-ophub\n  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n  APPEND root=PARTUUID=abcd1234-02 rw\n\nLABEL bsp-B\n  LINUX /boot/vmlinuz-6.18.53-ophub\n  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n  APPEND root=PARTUUID=abcd1234-03 rw\n" % active,
+        "boot/vmlinuz-6.18.53-ophub": "initial-kernel\n",
+        "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": "initial-dtb\n",
+    })
+    data = slot_dir / "data.ext4"
+    small_fs(data, DATA_BYTES, "data", DATA_UUID, {"marker": "DATA-SENTINEL\n"})
+    inactive = "B" if active == "A" else "A"
+    write_partition(path, PART_STARTS[0], boot)
+    write_partition(path, PART_STARTS[1], slots["A"]["payload"])
+    write_partition(path, PART_STARTS[2], slots["B"]["payload"])
+    write_partition(path, PART_STARTS[3], data)
+
+    mapped = set()
+    for first, last in slots[inactive]["ranges"]:
+        mapped.update(range(first, last + 1))
+    gap_file = slot_dir / "gaps"
+    with open(gap_file, "w") as out:
+        for block in range(GAP_FIRST, GAP_FIRST + GAP_COUNT):
+            if block not in mapped:
+                out.write("%d\n" % block)
+    aa_block = bytes((0xAA,)) * 4096
+    inactive_start = PART_STARTS[2] if inactive == "B" else PART_STARTS[1]
+    with open(path, "r+b") as target:
+        for line in gap_file.read_text().splitlines():
+            target.seek(inactive_start + int(line) * 4096)
+            target.write(aa_block)
+    ranges_file = slot_dir / "ranges"
+    ranges_file.write_text("".join("%d %d\n" % pair for pair in slots[inactive]["ranges"]))
+    return {"ranges": ranges_file, "gaps": gap_file, "dir": slot_dir}
+
+
+def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fail_selector):
+    inactive = "B" if active == "A" else "A"
+    values = {
+        "@CASE@": str(case),
+        "@LOOP@": loop,
+        "@DISK@": str(disk),
+        "@URL@": url,
+        "@PAYLOAD@": str(slot["payload"]),
+        "@CALLS@": str(case / "calls"),
+        "@UPGRADE@": str(UPGRADE),
+        "@ACTIVE_PART@": "2" if active == "A" else "3",
+        "@INACTIVE_PART@": "3" if active == "A" else "2",
+        "@ACTIVE_MIB@": "129" if active == "A" else "2177",
+        "@ACTIVE_SLOT@": active,
+        "@INACTIVE_SLOT@": inactive,
+        "@STAMP@": STAMP,
+        "@CID@": CID,
+        "@OTHER_CID@": "fedcba0987654321fedcba0987654321",
+        "@BOOT_UUID@": BOOT_UUID,
+        "@DATA_UUID@": DATA_UUID,
+        "@A_UUID@": UUIDS["A"],
+        "@B_UUID@": UUIDS["B"],
+        "@WORK@": str(case / "work"),
+        "@SLOT_BYTES@": str(SLOT_BYTES),
+        "@RANGES_FILE@": str(gap_data["ranges"]),
+        "@GAP_FILE@": str(gap_data["gaps"]),
+        "@AA_BLOCK@": str(gap_data["dir"] / "aa.block"),
+        "@BOOT_SOURCE@": str(slot["stage"]),
+        "@STREAM_HELPER@": str(stream_helper),
+        "@LIB@": str(COMMON / "albox-writer-lib.sh"),
+        "@FAIL_SELECTOR@": "1" if fail_selector else "0",
+    }
+    (gap_data["dir"] / "aa.block").write_bytes(bytes((0xAA,)) * 4096)
+    script = RUNNER
+    for key, value in values.items():
+        script = script.replace(key, value)
+    path = case / "run.sh"
+    path.write_text(script)
+    path.chmod(0o755)
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fixture", action="store_true", help="build synthetic 2 GiB duo payloads locally")
+    args = parser.parse_args()
+    if not args.fixture:
+        parser.error("--fixture is required; T587 owns deployed image proof")
+
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+    SCRATCH.mkdir(parents=True)
+    serve_root = SCRATCH / "serve"
+    serve_root.mkdir()
+    work = SCRATCH / "work"
+    work.mkdir()
+    slots = {}
+    for slot in ("A", "B"):
+        slots[slot] = slot_payload(slot, serve_root)
+        (serve_root / (payload_name(slot) + ".gz")).write_bytes(slots[slot]["compressed"].read_bytes())
+        (serve_root / (payload_name(slot) + ".bmap")).write_bytes(slots[slot]["bmap"].read_bytes())
+
+    server = QuietServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(serve_root)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    stream_helper = work / "albox-flash-stream"
+    subprocess.run(
+        ["gcc", "-O2", "-static", "-Wall", "-Wextra", "-Werror", str(STREAM_SRC), "-o", str(stream_helper)],
+        check=True,
+    )
+
+    scenarios = (
+        ("upgrade-a-to-b", "A", False, 0, ("RC=0", "UPGRADE-OK active=A selected=B", "REBOOT-REQUEST",
+                                          "DEFAULT bsp-B", "MAPPED_MATCH=yes", "GAP_PRESERVED=yes",
+                                          "FSCK_RC=0", "STAGED_SOURCE_MATCH=0", "P1_STAGED_MATCH=0",
+                                          "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
+                                          "FINAL_PROGRESS=1", "REBOOT_CALLS=1")),
+        ("upgrade-b-to-a", "B", False, 0, ("RC=0", "UPGRADE-OK active=B selected=A", "REBOOT-REQUEST",
+                                          "DEFAULT bsp-A", "MAPPED_MATCH=yes", "GAP_PRESERVED=yes",
+                                          "FSCK_RC=0", "STAGED_SOURCE_MATCH=0", "P1_STAGED_MATCH=0",
+                                          "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
+                                          "FINAL_PROGRESS=1", "REBOOT_CALLS=1")),
+        ("selector-fault", "A", True, 1, ("RC=1", "selector rename failed", "DEFAULT bsp-A",
+                                         "MBR_SAME=yes", "ACTIVE_SAME=yes", "DATA_SAME=yes",
+                                         "REBOOT_CALLS=0")),
+    )
+    failed = []
+    for name, active, fail_selector, expect_rc, markers in scenarios:
+        case = SCRATCH / name
+        case.mkdir(parents=True)
+        case.chmod(0o777)
+        prepare_case(case)
+        disk = case / "disk.img"
+        inactive = "B" if active == "A" else "A"
+        url = "http://127.0.0.1:%d/%s" % (port, payload_name(inactive) + ".gz")
+        gap_data = make_disk(disk, active, slots, work)
+        setup = subprocess.run(
+            ["/usr/sbin/losetup", "-fP", "--show", str(disk)],
+            capture_output=True, text=True, check=True,
+        )
+        loop = setup.stdout.strip()
+        for _ in range(100):
+            if all(pathlib.Path(loop + "p%s" % part).exists() for part in (1, 2, 3, 4)):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("loop partitions were not scanned: " + loop)
+        container_name = "t586-upgrade-%s-%d" % (name, os.getpid())
+        script = runner_for(case, loop, disk, url, slots[inactive], active, gap_data,
+                            stream_helper, fail_selector)
+        output = ""
+        try:
+            result = subprocess.run(
+                ["docker", "run", "--rm", "--name", container_name, "--privileged", "--user", "0",
+                 "--network", "host", "--device", loop] +
+                [arg for part in (1, 2, 3, 4) for arg in ("--device", loop + "p%s" % part)] +
+                ["-v", "%s:%s" % (ROOT, ROOT), "-w", str(ROOT), CONTAINER,
+                 "/bin/sh", str(script)],
+                capture_output=True, text=True, timeout=900,
+            )
+            output = result.stdout + result.stderr
+        except subprocess.TimeoutExpired as error:
+            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
+            output = (error.stdout or b"").decode(errors="replace") + (error.stderr or b"").decode(errors="replace")
+            result = subprocess.CompletedProcess([], 124, "", output)
+        finally:
+            detach = subprocess.run(["/usr/sbin/losetup", "-d", loop], capture_output=True, text=True)
+            output += "DETACHED=%s\n" % (loop if detach.returncode == 0 else "failed:" + detach.stderr.strip())
+            disk.unlink(missing_ok=True)
+        print(output, end="")
+        values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        problems = []
+        if result.returncode != 0:
+            problems.append("container exit %d" % result.returncode)
+        if values.get("RC") != str(expect_rc):
+            problems.append("updater RC=%s expected %d" % (values.get("RC"), expect_rc))
+        for marker in markers:
+            if marker not in output:
+                problems.append("missing marker %r" % marker)
+        if not values.get("DETACHED", "").startswith(loop):
+            problems.append("loop not detached")
+        if name != "selector-fault":
+            expected_mapped = sum(last - first + 1 for first, last in slots[inactive]["ranges"]) * 4096
+            if values.get("MAPPED_BYTES") != str(expected_mapped):
+                problems.append("mapped bytes %s expected %d" % (values.get("MAPPED_BYTES"), expected_mapped))
+            for key in ("WRITE_SECONDS", "MBPS"):
+                if key not in values:
+                    problems.append("%s missing" % key)
+            print("LOOP %s: time=%ss throughput=%sMiB/s mapped=%s" % (
+                name, values.get("WRITE_SECONDS"), values.get("MBPS"), values.get("MAPPED_BYTES")))
+        else:
+            if values.get("REBOOT_CALLS") != "0":
+                problems.append("selector fault rebooted")
+        if problems:
+            failed.append((name, problems))
+            print("FAIL %s: %s" % (name, "; ".join(problems)))
+        else:
+            print("PASS loop %s: 2 GiB slot, real partitions, protected bytes unchanged, loop detached" % name)
+    server.shutdown()
+    for name, problems in failed:
+        print("FAIL %s: %s" % (name, "; ".join(problems)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,7 +2,7 @@ SUMMARY = "Solovox flash-mode BusyBox initramfs"
 LICENSE = "MIT"
 COMPATIBLE_MACHINE = "^solovox-z8pro$"
 
-PACKAGE_INSTALL = "busybox busybox-udhcpc util-linux-blkid util-linux-blockdev flash-mode"
+PACKAGE_INSTALL = "busybox busybox-udhcpc util-linux-blkid util-linux-blockdev albox-common-writer flash-mode"
 IMAGE_FEATURES = ""
 IMAGE_LINGUAS = ""
 PACKAGE_EXCLUDE = "kernel-image-*"

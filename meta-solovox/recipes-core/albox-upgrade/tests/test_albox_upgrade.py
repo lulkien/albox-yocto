@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""Target-BusyBox-shaped loop tests for the duo online inactive-slot updater."""
+
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[4]
+FILES = ROOT / "meta-solovox/recipes-core/albox-upgrade/files"
+COMMON = ROOT / "meta-solovox/recipes-core/albox-common-writer/files"
+UPGRADE = FILES / "albox-upgrade"
+LIB = COMMON / "albox-writer-lib.sh"
+SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T586-upgrade")
+
+SLOT_BYTES = 2147483648
+BOOT_BYTES = 134217728
+DATA_BYTES = 268435456
+CID = "1234567890abcdef1234567890abcdef"
+OTHER_CID = "fedcba0987654321fedcba0987654321"
+BOOT_UUID = "b0070000-0000-4000-8000-000000000001"
+A_UUID = "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"
+B_UUID = "b0000000-0000-4000-8000-000000000002"
+DATA_UUID = "d0000000-0000-4000-8000-000000000004"
+STAMP = "20261201001348"
+BLOCK_DATA = b"UPGRADE-BLOCK" + bytes(4096 - len(b"UPGRADE-BLOCK"))
+BLOCK_SHA = hashlib.sha256(BLOCK_DATA).hexdigest()
+RANGES = ((0, 0), (8192, 8192))
+URL_A = "http://127.0.0.1:8080/solovox/albox-image-graphics-solovox-z8pro-duo-rootfs-A-%s.rootfs.gz" % STAMP
+URL_B = "http://127.0.0.1:8080/solovox/albox-image-graphics-solovox-z8pro-duo-rootfs-B-%s.rootfs.gz" % STAMP
+URL_SINGLE = "http://127.0.0.1:8080/solovox/albox-image-graphics-solovox-z8pro-single-%s.rootfs.gz" % STAMP
+
+SELECTOR = """DEFAULT bsp-A
+TIMEOUT 30
+
+LABEL bsp-A
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+  APPEND root=PARTUUID=abcd1234-02 rw rootfstype=ext4 rootwait console=ttyS0,115200
+
+LABEL bsp-B
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+  APPEND root=PARTUUID=abcd1234-03 rw rootfstype=ext4 rootwait console=ttyS0,115200
+"""
+
+
+def write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content.encode() if isinstance(content, str) else content)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def bmap_text(ranges=RANGES, checksums=None):
+    zeros = "0" * 64
+    sums = checksums or [BLOCK_SHA] * len(ranges)
+    lines = "".join(
+        '    <Range chksum="%s"> %d-%d </Range>\n' % (sums[index], first, last)
+        for index, (first, last) in enumerate(ranges)
+    )
+    body = (
+        '<?xml version="1.0" ?>\n'
+        '<bmap version="2.0">\n'
+        "  <ImageSize> %d </ImageSize>\n" % SLOT_BYTES
+        + "  <BlockSize> 4096 </BlockSize>\n"
+        + "  <BlocksCount> %d </BlocksCount>\n" % (SLOT_BYTES // 4096)
+        + "  <MappedBlocksCount> %d </MappedBlocksCount>\n" % sum(last - first + 1 for first, last in ranges)
+        + "  <ChecksumType> sha256 </ChecksumType>\n"
+        + "  <BmapFileChecksum> %s </BmapFileChecksum>\n" % zeros
+        + "  <BlockMap>\n" + lines + "  </BlockMap>\n</bmap>\n"
+    )
+    return body.replace(zeros, hashlib.sha256(body.encode()).hexdigest(), 1)
+
+
+STUBS = {
+    "blkid": """#!/bin/sh
+target=
+for arg in "$@"; do
+  case "$arg" in
+    *mmcblk*p[1-4]) target=${arg##*/} ;;
+  esac
+done
+case "$*" in
+  *PARTUUID*)
+    case "$target" in
+      mmcblk0p1) printf '%s\\n' abcd1234-01 ;;
+      mmcblk0p2) printf '%s\\n' abcd1234-02 ;;
+      mmcblk0p3) printf '%s\\n' abcd1234-03 ;;
+      mmcblk0p4) printf '%s\\n' abcd1234-04 ;;
+    esac
+    ;;
+  *LABEL*)
+    case "$target" in
+      mmcblk0p1) printf '%s\\n' boot ;;
+      mmcblk0p2) printf '%s\\n' rootfs-A ;;
+      mmcblk0p3) printf '%s\\n' "${T586_P3_LABEL:-rootfs-B}" ;;
+      mmcblk0p4) printf '%s\\n' data ;;
+    esac
+    ;;
+  *UUID*)
+    case "$target" in
+      mmcblk0p1) printf '%s\\n' "$T586_BOOT_UUID" ;;
+      mmcblk0p2) printf '%s\\n' "$T586_A_UUID" ;;
+      mmcblk0p3) printf '%s\\n' "${T586_P3_UUID:-$T586_B_UUID}" ;;
+      mmcblk0p4) printf '%s\\n' "$T586_DATA_UUID" ;;
+    esac
+    ;;
+esac
+exit 0
+""",
+    "blockdev": """#!/bin/sh
+printf 'blockdev %s\\n' "$*" >> "$ALBOX_TRACE"
+[ "$1" != --flushbufs ] || { [ "${T586_FAIL_FLUSH:-0}" = 0 ]; exit $?; }
+for target in "$@"; do :; done
+case "$target" in
+  *mmcblk0p1) printf '%s\\n' "${T586_P1_SIZE:-134217728}" ;;
+  *mmcblk0p2) printf '%s\\n' 2147483648 ;;
+  *mmcblk0p3) printf '%s\\n' "${T586_P3_SIZE:-2147483648}" ;;
+  *mmcblk0p4) printf '%s\\n' 268435456 ;;
+  *) printf '%s\\n' 4698669056 ;;
+esac
+""",
+    "findmnt": """#!/bin/sh
+printf 'findmnt %s\\n' "$*" >> "$ALBOX_TRACE"
+[ "$*" = "-no SOURCE /" ] || exit 1
+printf '/dev/mmcblk0p%s\\n' "${T586_ROOT_PART:-2}"
+""",
+    "wget": """#!/bin/sh
+printf 'wget %s\\n' "$*" >> "$ALBOX_TRACE"
+output=
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -O) output=$2; shift 2 ;;
+    -q) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+body=
+case "$url" in
+  *.rootfs.bmap) body=$T586_BMAP ;;
+  *) body= ;;
+esac
+if [ -n "$output" ] && [ "$output" != - ]; then
+  if [ -n "$body" ]; then cat "$body" > "$output"; else printf 'payload-stub\\n' > "$output"; fi
+elif [ -n "$body" ]; then
+  cat "$body"
+else
+  printf 'payload-stub\\n'
+fi
+""",
+    "gunzip": """#!/bin/sh
+printf 'gunzip %s\\n' "$*" >> "$ALBOX_TRACE"
+cat > /dev/null
+exit 0
+""",
+    "dd": """#!/bin/sh
+printf 'dd %s\\n' "$*" >> "$ALBOX_TRACE"
+case "$*" in
+  *"skip=440 count=4"*)
+    [ "${T586_FAIL_DISK_ID:-0}" = 0 ] || printf '\\000\\000\\000\\000'
+    [ "${T586_FAIL_DISK_ID:-0}" = 1 ] || printf '\\064\\022\\315\\253'
+    exit 0
+    ;;
+esac
+exec /bin/dd "$@"
+""",
+    "mount": """#!/bin/sh
+printf 'mount %s\\n' "$*" >> "$ALBOX_TRACE"
+case "$*" in
+  *"-o rw"*) [ "${T586_FAIL_P1_RW:-0}" = 0 ] || exit 1 ;;
+  *"ro,noload"*)
+    [ "${T586_FAIL_RO:-0}" = 0 ] || exit 1
+    if [ "${T586_OWN_MOUNT:-0}" = 1 ]; then
+      printf '%s %s ext4 ro,noload 0 0\\n' \
+        "$ALBOX_DEV/mmcblk0p${T586_INACTIVE_PART:-3}" "$ALBOX_INACTIVE_MNT" >> "$ALBOX_MOUNTS"
+    fi
+    if [ -n "${T586_LATE_MOUNT:-}" ]; then
+      printf '%s /mnt/late ext4 ro 0 0\\n' "$T586_LATE_MOUNT" >> "$ALBOX_MOUNTS"
+    fi
+    if [ -n "${T586_MOUNT_LINES:-}" ]; then
+      printf '%s\\n' "$T586_MOUNT_LINES" >> "$ALBOX_MOUNTS"
+    fi
+    ;;
+esac
+exit 0
+""",
+    "umount": """#!/bin/sh
+printf 'umount %s\\n' "$*" >> "$ALBOX_TRACE"
+[ "${T586_FAIL_UMOUNT:-0}" = 0 ] || exit 1
+exit 0
+""",
+    "sync": """#!/bin/sh
+printf 'sync %s\\n' "$*" >> "$ALBOX_TRACE"
+if [ -n "${T586_FAIL_SYNC_CALL:-}" ]; then
+  count=0
+  [ -f "$T586_SYNC_COUNT" ] && read count < "$T586_SYNC_COUNT"
+  count=$((count + 1))
+  printf '%s\\n' "$count" > "$T586_SYNC_COUNT"
+  [ "$count" -eq "$T586_FAIL_SYNC_CALL" ] && exit 1
+fi
+exit 0
+""",
+    "cp": """#!/bin/sh
+printf 'cp %s\\n' "$*" >> "$ALBOX_TRACE"
+[ "${T586_FAIL_STAGE_CP:-0}" = 0 ] || exit 1
+exec /bin/cp "$@"
+""",
+    "mv": """#!/bin/sh
+printf 'mv %s\\n' "$*" >> "$ALBOX_TRACE"
+if [ "${T586_FAIL_SELECTOR_MV:-0}" = 1 ]; then
+  case "$*" in
+    *extlinux.conf*) exit 1 ;;
+  esac
+fi
+exec /bin/mv "$@"
+""",
+    "cmp": """#!/bin/sh
+printf 'cmp %s\\n' "$*" >> "$ALBOX_TRACE"
+if [ "${T586_FAIL_POST_CMP:-0}" = 1 ]; then
+  case "$*" in
+    *extlinux.conf*.new*) exit 1 ;;
+  esac
+fi
+exec /usr/bin/cmp "$@"
+""",
+    "reboot": """#!/bin/sh
+printf 'reboot %s\\n' "$*" >> "$ALBOX_TRACE"
+exit 0
+""",
+}
+
+WRITER_PY = """#!/usr/bin/env python3
+import pathlib
+import sys
+
+ranges, target, bytes_path, mapped_path, mode = sys.argv[1:]
+data = %r
+written = 0
+with open(target, "r+b") as disk:
+    for line in pathlib.Path(ranges).read_text().splitlines():
+        if not line.strip():
+            continue
+        first = int(line.split()[0])
+        disk.seek(first * 4096)
+        disk.write(data if mode != "verify" or first != 8192 else b"WRONG-BLOCK" + bytes(4096 - 11))
+        written += 4096
+pathlib.Path(bytes_path).write_text("%%d\\n" %% %d)
+pathlib.Path(mapped_path).write_text("%%d\\n" %% written)
+"""
+
+WRITER_SH = """#!/bin/sh
+printf 'writer %s\\n' "$*" >> "$ALBOX_TRACE"
+if [ "${T586_FAIL_WRITE:-0}" = 1 ]; then
+  printf '%s\\n' @SLOT_BYTES@ > "$1"
+  printf '0\\n' > "$4"
+  exit 1
+fi
+exec /usr/bin/python3 @WRITER_PY@ "$2" "$3" "$1" "$4" "${T586_WRITER_MODE:-ok}"
+"""
+
+
+class UpgradeTest(unittest.TestCase):
+    def make_case(self, name, active="A", url=None, **options):
+        case = SCRATCH / name
+        shutil.rmtree(case, ignore_errors=True)
+        for directory in (
+            case / "bin", case / "sys/block/mmcblk0/device",
+            case / "sys/block/mmcblk1/device",
+            case / "sys/block/mmcblk0/mmcblk0p1", case / "sys/block/mmcblk0/mmcblk0p2",
+            case / "sys/block/mmcblk0/mmcblk0p3", case / "sys/block/mmcblk0/mmcblk0p4",
+            case / "dev", case / "proc", case / "active/etc", case / "p1/extlinux",
+            case / "p1/boot/vmlinuz", case / "p1/boot/dtbs/allwinner",
+            case / "inactive/etc", case / "inactive/boot",
+            case / "inactive/boot/dtbs/allwinner", case / "work",
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        write(case / "sys/block/mmcblk0/device/cid", CID + "\n")
+        write(case / "sys/block/mmcblk1/device/cid", (CID if options.get("duplicate_cid") else OTHER_CID) + "\n")
+        for part in ("mmcblk0", "mmcblk0p1", "mmcblk0p2", "mmcblk0p3", "mmcblk0p4"):
+            with open(case / "dev" / part, "wb") as target:
+                target.truncate(4096)
+                target.write(b"ACTIVE-SENTINEL" if part == "mmcblk0p2" else b"P4-SENTINEL" if part == "mmcblk0p4" else b"DEVICE-SENTINEL")
+        with open(case / "dev/mmcblk0p3", "r+b") as target:
+            target.seek(4096)
+            target.write(b"INACTIVE-SENTINEL")
+
+        root_part = "3" if active == "B" else "2"
+        inactive_slot = "A" if active == "B" else "B"
+        inactive_part = "2" if inactive_slot == "A" else "3"
+        if options.get("inactive_symlink"):
+            link = case / "dev" / ("mmcblk0p%s" % inactive_part)
+            canonical = case / "dev" / ("loop0p%s" % inactive_part)
+            link.rename(canonical)
+            link.symlink_to(canonical.name)
+        write(case / "active/etc/albox-rootfs-layout", options.get("root_layout", "duo") + "\n")
+        write(case / "active/etc/albox-build", STAMP + "\n")
+
+        selector = SELECTOR.replace("DEFAULT bsp-A", "DEFAULT bsp-" + active)
+        write(case / "p1/extlinux/extlinux.conf", selector)
+        write(case / "p1/boot/vmlinuz/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active)
+        write(case / "p1/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % active)
+        write(case / "inactive/etc/albox-rootfs-layout", options.get("inactive_layout", "duo") + "\n")
+        write(case / "inactive/etc/albox-build", options.get("inactive_stamp", STAMP) + "\n")
+        fstab = options.get("inactive_fstab", "PARTUUID=abcd1234-0%s / ext4 ro,noatime 0 1\n" % ("3" if inactive_slot == "B" else "2"))
+        write(case / "inactive/etc/fstab", fstab)
+        write(case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive_slot)
+        write(case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive_slot)
+
+        mounts = "LABEL=rootfs / ext4 rw 0 0\n"
+        mounts += "".join(line + "\n" for line in options.get("mounts", []))
+        mounts = mounts.replace("@ALBOX_DEV@", str(case / "dev"))
+        write(case / "proc/mounts", mounts)
+        write(case / "bmap.rootfs.bmap", bmap_text())
+        for name, body in STUBS.items():
+            stub = case / "bin" / name
+            write(stub, body)
+            stub.chmod(0o755)
+        writer_py = case / "bin/writer-stub.py"
+        write(writer_py, WRITER_PY % (BLOCK_DATA, SLOT_BYTES))
+        writer_py.chmod(0o755)
+        writer = case / "bin/albox-flash-stream"
+        write(writer, WRITER_SH.replace("@SLOT_BYTES@", str(SLOT_BYTES)).replace("@WRITER_PY@", str(writer_py)))
+        writer.chmod(0o755)
+
+        mount_lines = options.get("mount_lines", "").replace("@INACTIVE_MNT@", str(case / "inactive"))
+        mount_lines = mount_lines.replace("@ALBOX_DEV@", str(case / "dev"))
+
+        env = os.environ.copy()
+        env.update({
+            "PATH": "%s:/usr/bin:/bin" % str(case / "bin"),
+            "ALBOX_TRACE": str(case / "trace"),
+            "ALBOX_LIB": str(LIB),
+            "ALBOX_COMMON_LIB": str(LIB),
+            "ALBOX_STREAM_HELPER": str(writer),
+            "ALBOX_SYSFS": str(case / "sys"),
+            "ALBOX_PROC": str(case / "proc"),
+            "ALBOX_DEV": str(case / "dev"),
+            "ALBOX_MOUNTS": str(case / "proc/mounts"),
+            "ALBOX_ACTIVE_ETC": str(case / "active/etc"),
+            "ALBOX_LAYOUT_FILE": str(case / "active/etc/albox-rootfs-layout"),
+            "ALBOX_INACTIVE_MNT": str(case / "inactive"),
+            "ALBOX_P1_MNT": str(case / "p1"),
+            "ALBOX_TMP": str(case / "work"),
+            "ALBOX_IMAGE_SIZE": str(SLOT_BYTES),
+            "ALBOX_SLOT_SIZE_FILE": str(case / "no-slot-size"),
+            "T586_BMAP": str(case / "bmap.rootfs.bmap"),
+            "T586_ROOT_PART": root_part,
+            "T586_BOOT_UUID": BOOT_UUID,
+            "T586_A_UUID": A_UUID,
+            "T586_B_UUID": B_UUID,
+            "T586_DATA_UUID": DATA_UUID,
+            "T586_SYNC_COUNT": str(case / "sync-count"),
+            "T586_WRITER_MODE": options.get("writer_mode", "ok"),
+            "T586_FAIL_WRITE": "1" if options.get("fail_write") else "0",
+            "T586_FAIL_FLUSH": "1" if options.get("fail_flush") else "0",
+            "T586_FAIL_P1_RW": "1" if options.get("fail_p1_rw") else "0",
+            "T586_FAIL_RO": "1" if options.get("fail_ro") else "0",
+            "T586_FAIL_UMOUNT": "1" if options.get("fail_umount") else "0",
+            "T586_FAIL_STAGE_CP": "1" if options.get("fail_stage_cp") else "0",
+            "T586_FAIL_SELECTOR_MV": "1" if options.get("fail_selector_mv") else "0",
+            "T586_FAIL_POST_CMP": "1" if options.get("fail_post_cmp") else "0",
+            "T586_FAIL_SYNC_CALL": str(options.get("fail_sync_call", "")),
+            "T586_FAIL_DISK_ID": "1" if options.get("fail_disk_id") else "0",
+            "T586_OWN_MOUNT": "1" if options.get("own_mount") else "0",
+            "T586_INACTIVE_PART": "2" if inactive_slot == "A" else "3",
+            "T586_LATE_MOUNT": options.get("late_mount", ""),
+            "T586_MOUNT_LINES": mount_lines,
+            "T586_P1_SIZE": str(options.get("p1_size", BOOT_BYTES)),
+            "T586_P3_SIZE": str(options.get("p3_size", SLOT_BYTES)),
+        })
+        for key in ("p3_uuid", "p3_label"):
+            if key in options:
+                env["T586_" + key.upper()] = options[key]
+        payload_url = url or (URL_B if active == "A" else URL_A)
+        self.addCleanup(shutil.rmtree, case, ignore_errors=True)
+        return {
+            "path": case, "env": env, "url": payload_url, "active": active,
+            "inactive": inactive_slot, "selector": case / "p1/extlinux/extlinux.conf",
+            "active_dev": case / ("dev/mmcblk0p%s" % root_part),
+            "data_dev": case / "dev/mmcblk0p4",
+            "inactive_dev": case / ("dev/mmcblk0p%s" % ("3" if active == "A" else "2")),
+        }
+
+    def run_upgrade(self, fixture, *args):
+        return subprocess.run(
+            ["/bin/sh", str(UPGRADE), fixture["url"], *args],
+            env=fixture["env"], cwd=str(fixture["path"]),
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def output(self, result):
+        return result.stdout + result.stderr
+
+    def trace(self, fixture):
+        path = fixture["path"] / "trace"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def state(self, fixture):
+        return {
+            "selector": fixture["selector"].read_bytes(),
+            "active": fixture["active_dev"].read_bytes(),
+            "data": fixture["data_dev"].read_bytes(),
+        }
+
+    def selector_label(self, text, label):
+        match = re.search(r"LABEL bsp-%s\n((?:  .*\n)+)" % label, text)
+        self.assertIsNotNone(match, text)
+        return match.group(1)
+
+    def test_a_to_b_and_b_to_a_success(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case("upgrade-success-" + active, active=active, own_mount=True)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
+                self.assertIn("REBOOT-REQUEST", output)
+                selector = fixture["selector"].read_text()
+                self.assertTrue(selector.startswith("DEFAULT bsp-%s\n" % fixture["inactive"]), selector)
+                original = SELECTOR.replace("DEFAULT bsp-A", "DEFAULT bsp-" + active)
+                self.assertEqual(self.selector_label(selector, active), self.selector_label(original, active))
+                inactive = self.selector_label(selector, fixture["inactive"])
+                prefix = "/slots/%s/%s/boot/" % (fixture["inactive"], STAMP)
+                self.assertIn("  LINUX " + prefix, inactive)
+                self.assertIn("  FDT " + prefix, inactive)
+                self.assertIn("root=PARTUUID=abcd1234-0%s" % ("3" if fixture["inactive"] == "B" else "2"), inactive)
+                for ref in re.findall(r"^\s*(?:LINUX|FDT)\s+(\S+)", inactive, re.MULTILINE):
+                    staged = fixture["path"] / "p1" / ref.lstrip("/")
+                    self.assertTrue(staged.is_file(), str(staged))
+                    suffix = ref.split("/boot/", 1)[1]
+                    self.assertEqual(staged.read_bytes(), (fixture["path"] / "inactive/boot" / suffix).read_bytes())
+                self.assertEqual(self.state(fixture)["active"], before["active"])
+                self.assertEqual(self.state(fixture)["data"], before["data"])
+                self.assertIn("writer ", "\n".join(self.trace(fixture)))
+                print("PASS live %s->%s: DEFAULT selects inactive, staged boot assets, reboot after success" % (active, fixture["inactive"]))
+
+    def test_final_preflight_ignores_owned_mount_but_rejects_external_mount(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                inactive_part = "2" if active == "B" else "3"
+                alias = "PARTUUID=abcd1234-0%s" % inactive_part
+                fixture = self.make_case(
+                    "late-mount-" + active, active=active, own_mount=True, late_mount=alias
+                )
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("inactive slot is mounted", output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertEqual(self.state(fixture), before)
+                mounts = (fixture["path"] / "proc/mounts").read_text()
+                self.assertIn("ro,noload", mounts)
+                self.assertIn(alias, mounts)
+        print("PASS final preflight: own ro,noload mount allowed, external alias rejected, selector unchanged")
+
+    def test_final_preflight_rejects_wrong_source_and_rw_mounts_at_inactive_path(self):
+        for active in ("A", "B"):
+            inactive_part = "2" if active == "B" else "3"
+            scenarios = (
+                ("wrong-source", "/dev/mmcblk0p4", "ro,noload"),
+                ("rw", "@ALBOX_DEV@/mmcblk0p%s" % inactive_part, "rw,noload"),
+            )
+            for name, source, option_text in scenarios:
+                with self.subTest(active=active, name=name):
+                    injected = "%s @INACTIVE_MNT@ ext4 %s 0 0" % (source, option_text)
+                    fixture = self.make_case(
+                        "path-mount-%s-%s" % (name, active),
+                        active=active, own_mount=True, mount_lines=injected,
+                    )
+                    before = self.state(fixture)
+                    result = self.run_upgrade(fixture)
+                    output = self.output(result)
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertIn("inactive slot is mounted", output)
+                    self.assertNotIn("REBOOT-REQUEST", output)
+                    self.assertNotIn("UPGRADE-OK", output)
+                    self.assertEqual(self.state(fixture), before)
+                    mounts = (fixture["path"] / "proc/mounts").read_text()
+                    expected_line = injected.replace("@INACTIVE_MNT@", str(fixture["path"] / "inactive"))
+                    expected_line = expected_line.replace("@ALBOX_DEV@", str(fixture["path"] / "dev"))
+                    self.assertIn(expected_line, mounts)
+        print("PASS final preflight: wrong-source and rw mounts at inactive path rejected before selection")
+
+    def test_final_preflight_rejects_foreign_same_basename_source_at_inactive_path(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case("foreign-basename-" + active, active=active, own_mount=True)
+                inactive = fixture["inactive_dev"]
+                foreign = fixture["path"] / "foreign" / inactive.name
+                write(foreign, b"FOREIGN-DEVICE")
+                self.assertEqual(foreign.name, inactive.name)
+                self.assertNotEqual(os.path.realpath(foreign), os.path.realpath(inactive))
+                fixture["env"]["T586_MOUNT_LINES"] = "%s %s ext4 ro,noload 0 0" % (
+                    foreign, fixture["env"]["ALBOX_INACTIVE_MNT"])
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("inactive slot is mounted", output)
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertEqual(self.state(fixture), before)
+        print("PASS final preflight: foreign same-basename ro,noload source rejected for A and B")
+
+    def test_external_canonical_mount_rejects_symlinked_inactive_device(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case(
+                    "inactive-symlink-" + active, active=active, own_mount=True,
+                    inactive_symlink=True,
+                )
+                inactive = fixture["inactive_dev"]
+                canonical = fixture["path"] / "dev" / (
+                    "loop0p%s" % ("2" if fixture["inactive"] == "A" else "3"))
+                self.assertEqual(inactive.resolve(), canonical.resolve())
+                fixture["env"]["T586_MOUNT_LINES"] = "%s /mnt/late ext4 ro 0 0" % canonical
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("inactive slot is mounted", output)
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertEqual(self.state(fixture), before)
+        print("PASS final preflight: canonical external mount of symlinked inactive device rejected")
+
+    def test_preflight_refusals_leave_active_selector_and_data_byte_identical(self):
+        scenarios = (
+            ("wrong-layout", {"root_layout": "single"}, "layout stamp is not duo"),
+            ("single-url", {"url": URL_SINGLE}, "non-duo URL"),
+            ("wrong-slot", {"url": URL_A}, "does not match inactive slot"),
+            ("duplicate-cid", {"duplicate_cid": 1}, "CID .* matched 2 mmc disks"),
+            ("target-mounted", {"mounts": ["@ALBOX_DEV@/mmcblk0p3 /mnt/check ext4 ro 0 0"]}, "inactive slot is mounted"),
+            ("alias-mounted", {"mounts": ["PARTUUID=abcd1234-03 /mnt/check ext4 ro 0 0"]}, "inactive slot is mounted"),
+            ("disk-id", {"fail_disk_id": 1}, "disk ID mismatch"),
+            ("p1-size", {"p1_size": BOOT_BYTES - 4096}, "size mismatch"),
+            ("slot-size", {"p3_size": SLOT_BYTES - 4096}, "size mismatch"),
+            ("slot-uuid", {"p3_uuid": "11111111-2222-4333-8444-555555555555"}, "UUID mismatch"),
+            ("slot-label", {"p3_label": "data"}, "LABEL mismatch"),
+        )
+        for name, options, message in scenarios:
+            with self.subTest(name=name):
+                fixture = self.make_case("refuse-" + name, **options)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertRegex(output, message)
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertNotIn("writer ", "\n".join(self.trace(fixture)))
+                self.assertEqual(self.state(fixture), before)
+        print("PASS %d preflight refusals: no write, no selector/data/active change, no reboot" % len(scenarios))
+
+    def test_failure_injections_before_selection_preserve_every_protected_byte(self):
+        scenarios = (
+            ("write", {"fail_write": 1}),
+            ("verify", {"writer_mode": "verify"}),
+            ("stage-mount", {"fail_p1_rw": 1}),
+            ("stage-copy", {"fail_stage_cp": 1}),
+            ("preselect-sync", {"fail_sync_call": 4}),
+            ("preselect-rename", {"fail_selector_mv": 1}),
+            ("post-write-stamp", {"inactive_stamp": "19990101000000"}),
+            ("post-write-layout", {"inactive_layout": "single"}),
+            ("post-write-fstab", {"inactive_fstab": "PARTUUID=abcd1234-02 / ext4 ro 0 1\n"}),
+        )
+        for name, options in scenarios:
+            with self.subTest(name=name):
+                fixture = self.make_case("inject-" + name, **options)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertEqual(self.state(fixture), before)
+        print("PASS %d write/verify/stage/preselection failures leave active slot, selector and p4 byte-identical" % len(scenarios))
+
+    def test_post_rename_failure_never_reboots_or_guesses_rollback(self):
+        fixture = self.make_case("post-rename", fail_post_cmp=1)
+        before = self.state(fixture)
+        result = self.run_upgrade(fixture)
+        output = self.output(result)
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("selection may be armed", output)
+        self.assertNotIn("REBOOT-REQUEST", output)
+        self.assertNotIn("UPGRADE-OK", output)
+        self.assertEqual(self.state(fixture)["active"], before["active"])
+        self.assertEqual(self.state(fixture)["data"], before["data"])
+        self.assertTrue(
+            fixture["selector"].read_text().startswith("DEFAULT bsp-%s\n" % fixture["inactive"]),
+            "post-rename failure must report an armed selector, not guess a rollback",
+        )
+        print("PASS post-rename read-back failure reports armed selector and never reboots")
+
+    def test_writer_target_is_inactive_slot_only(self):
+        fixture = self.make_case("writer-target")
+        result = self.run_upgrade(fixture)
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        lines = "\n".join(self.trace(fixture))
+        self.assertIn(str(fixture["inactive_dev"]), lines)
+        self.assertNotIn(str(fixture["active_dev"]) + " " + str(fixture["path"] / "work"), lines)
+        mapped = [line for line in lines.splitlines() if line.startswith("writer ")]
+        self.assertTrue(mapped, lines)
+        self.assertGreaterEqual(fixture["inactive_dev"].stat().st_size, (RANGES[-1][1] + 1) * 4096)
+        print("PASS writer targets only the CID-bound inactive partition")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,420 @@
 #!/bin/sh
-# Fail-closed placeholder. T586 supplies the online inactive-slot updater.
-echo "albox-upgrade: unavailable in this build; no disk or boot selector changed" >&2
-exit 1
+set -u
+
+LIB=${ALBOX_LIB:-/usr/sbin/albox-writer-lib.sh}
+. "$LIB"
+
+SYSFS=${ALBOX_SYSFS:-/sys}
+PROC=${ALBOX_PROC:-/proc}
+DEV=${ALBOX_DEV:-/dev}
+MOUNTS=${ALBOX_MOUNTS:-$PROC/mounts}
+ACTIVE_ETC=${ALBOX_ACTIVE_ETC:-/etc}
+LAYOUT_FILE=${ALBOX_LAYOUT_FILE:-$ACTIVE_ETC/albox-rootfs-layout}
+INACTIVE_MNT=${ALBOX_INACTIVE_MNT:-/run/albox-upgrade/inactive}
+P1_MNT=${ALBOX_P1_MNT:-/run/albox-upgrade/boot}
+WORK=${ALBOX_TMP:-/run/albox-upgrade}
+
+SLOT_SIZE_BYTES=2147483648
+BOOT_SIZE_BYTES=134217728
+DATA_SIZE_BYTES=268435456
+DISK_ID=abcd1234
+DISK_ID_OD=1234abcd
+BOOT_UUID=b0070000-0000-4000-8000-000000000001
+A_UUID=9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90
+B_UUID=b0000000-0000-4000-8000-000000000002
+
+USAGE="usage: albox-upgrade <http-url> [--test] | --status"
+
+URL=
+TEST_ONLY=0
+MODE=
+DISK=
+CID=
+ACTIVE_SLOT=
+INACTIVE_SLOT=
+ACTIVE_PART=
+INACTIVE_PART=
+ACTIVE_PARTUUID=
+INACTIVE_PARTUUID=
+ACTIVE_LABEL=
+INACTIVE_LABEL=
+ACTIVE_UUID=
+INACTIVE_UUID=
+BMAP=
+BMAP_ZERO=
+RANGES=
+NEW_CONF=
+SELECTED=0
+P1_MOUNTED=0
+INACTIVE_MOUNTED=0
+
+die() {
+	echo "albox-upgrade: $*" >&2
+	exit 1
+}
+
+canonical_path() {
+	resolved=$(readlink -f "$1" 2>/dev/null) || return 1
+	[ -n "$resolved" ] || return 1
+	printf '%s\n' "$resolved"
+}
+
+cleanup() {
+	[ "$P1_MOUNTED" = 0 ] || umount "$P1_MNT" >/dev/null 2>&1 || true
+	[ "$INACTIVE_MOUNTED" = 0 ] || umount "$INACTIVE_MNT" >/dev/null 2>&1 || true
+	[ -z "$NEW_CONF" ] || [ ! -e "$NEW_CONF" ] || rm -f "$NEW_CONF"
+	[ -z "$BMAP" ] || [ ! -e "$BMAP" ] || rm -f "$BMAP" "$BMAP_ZERO"
+	[ -z "$RANGES" ] || [ ! -e "$RANGES" ] || rm -f "$RANGES"
+}
+trap cleanup EXIT INT TERM
+
+duo_url_ok() {
+	printf '%s\n' "${1-}" | grep -Eq '^http://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]*-duo-rootfs-[AB]-[0-9]{14}\.rootfs\.gz$'
+}
+
+duo_url_slot() {
+	printf '%s\n' "${1-}" | sed -n 's/.*-duo-rootfs-\([AB]\)-[0-9]\{14\}\.rootfs\.gz$/\1/p'
+}
+
+partition_devices() {
+	for dir in "$SYSFS"/block/"$DISK"/"$DISK"p* "$SYSFS"/block/"$DISK"/"$DISK"[0-9]*; do
+		[ -d "$dir" ] || continue
+		part=${dir##*/}
+		[ -e "$DEV/$part" ] || continue
+		printf '%s\n' "$DEV/$part"
+	done
+}
+
+cid_disk_count() {
+	cid=$1
+	count=0
+	for dir in "$SYSFS"/block/mmcblk*; do
+		[ -d "$dir" ] || continue
+		[ "$(partition_cid "${dir##*/}")" = "$cid" ] || continue
+		count=$((count + 1))
+	done
+	printf '%s\n' "$count"
+}
+
+resolve_root_slot() {
+	root_src=$(findmnt -no SOURCE / 2>/dev/null) || die "findmnt failed"
+	[ -n "$root_src" ] || die "no root device"
+	case "$root_src" in
+		/dev/root) root_src=$(readlink -f "$root_src" 2>/dev/null || printf '%s\n' "$root_src") ;;
+	esac
+	case "$root_src" in
+		/dev/*) ;;
+		*) die "unexpected root source: $root_src" ;;
+	esac
+	root_part=${root_src##*/}
+	case "$root_part" in
+		mmcblk*p2)
+			ACTIVE_SLOT=A
+			INACTIVE_SLOT=B
+			ACTIVE_PART=2
+			INACTIVE_PART=3
+			ACTIVE_PARTUUID=abcd1234-02
+			INACTIVE_PARTUUID=abcd1234-03
+			ACTIVE_LABEL=rootfs-A
+			INACTIVE_LABEL=rootfs-B
+			ACTIVE_UUID=$A_UUID
+			INACTIVE_UUID=$B_UUID
+			;;
+		mmcblk*p3)
+			ACTIVE_SLOT=B
+			INACTIVE_SLOT=A
+			ACTIVE_PART=3
+			INACTIVE_PART=2
+			ACTIVE_PARTUUID=abcd1234-03
+			INACTIVE_PARTUUID=abcd1234-02
+			ACTIVE_LABEL=rootfs-B
+			INACTIVE_LABEL=rootfs-A
+			ACTIVE_UUID=$B_UUID
+			INACTIVE_UUID=$A_UUID
+			;;
+		*) die "root is not a duo slot: $root_src" ;;
+	esac
+	for dir in "$SYSFS"/block/mmcblk*; do
+		[ -d "$dir" ] || continue
+		candidate=${dir##*/}
+		[ -e "$dir/$root_part" ] || continue
+		cid=$(partition_cid "$candidate")
+		[ -n "$cid" ] || die "root disk has no mmc CID: $candidate"
+		count=$(cid_disk_count "$cid")
+		[ "$count" = 1 ] || die "CID $cid matched $count mmc disks"
+		DISK=$candidate
+		CID=$cid
+		return 0
+	done
+	die "root disk has no bound mmc CID"
+}
+
+disk_id_ok() {
+	bytes=$(dd if="$DEV/$DISK" bs=1 skip=440 count=4 2>/dev/null | od -x | awk 'NR == 1 { print $2 $3; exit }')
+	[ "$bytes" = "$DISK_ID_OD" ] || die "disk ID mismatch: actual=${bytes:-none} expected=$DISK_ID"
+}
+
+check_part() {
+	device=$1
+	partuuid=$2
+	label=$3
+	uuid=$4
+	size=$5
+	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
+	[ "$actual_size" = "$size" ] || die "size mismatch: device=$device actual=$actual_size expected=$size"
+	actual_partuuid=$(blkid -s PARTUUID -o value "$device" 2>/dev/null | tr 'A-Z' 'a-z') || actual_partuuid=
+	[ "$actual_partuuid" = "$partuuid" ] || die "PARTUUID mismatch: device=$device actual=${actual_partuuid:-none} expected=$partuuid"
+	actual_label=$(blkid -p -s LABEL -o value "$device" 2>/dev/null) || actual_label=
+	[ "$actual_label" = "$label" ] || die "LABEL mismatch: device=$device actual=${actual_label:-none} expected=$label"
+	actual_uuid=$(blkid -p -s UUID -o value "$device" 2>/dev/null | tr 'A-Z' 'a-z') || actual_uuid=
+	[ "$actual_uuid" = "$uuid" ] || die "UUID mismatch: device=$device actual=${actual_uuid:-none} expected=$uuid"
+}
+
+own_inactive_mount() {
+	[ "$INACTIVE_MOUNTED" = 1 ] || return 1
+	[ "${1:-}" = "$INACTIVE_MNT" ] || return 1
+	[ "${2:-}" = ext4 ] || return 1
+	mount_source=$(canonical_path "$3") || return 1
+	inactive_source=$(canonical_path "$INACTIVE") || return 1
+	[ "$mount_source" = "$inactive_source" ] || return 1
+	case ",${4:-}," in
+		*,ro,*) ;;
+		*) return 1 ;;
+	esac
+	case ",${4:-}," in
+		*,noload,*) return 0 ;;
+		*,norecovery,*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+check_mounted() {
+	target=$1
+	target_path=$(canonical_path "$target") || die "cannot resolve inactive device: $target"
+	while read -r source mountpoint fstype options rest; do
+		[ -n "${source:-}" ] || continue
+		[ "${mountpoint:-}" = / ] && continue
+		own_inactive_mount "$mountpoint" "$fstype" "$source" "$options" && continue
+		[ "${mountpoint:-}" = "$INACTIVE_MNT" ] && return 0
+		case "$source" in
+			/dev/*|"$DEV"/*)
+				resolved=$(canonical_path "$source") || die "cannot resolve mount source: $source"
+				[ "$resolved" = "$target_path" ] && return 0
+				;;
+			PARTUUID=*|LABEL=*|UUID=*)
+				alias=$(printf '%s\n' "$source" | tr 'A-Z' 'a-z')
+				case "$alias" in
+					"partuuid=$INACTIVE_PARTUUID"|"label=$(printf '%s\n' "$INACTIVE_LABEL" | tr 'A-Z' 'a-z')"|"uuid=$(printf '%s\n' "$INACTIVE_UUID" | tr 'A-Z' 'a-z')") return 0 ;;
+				esac
+				;;
+		esac
+	done < "$MOUNTS"
+	return 1
+}
+
+preflight() {
+	[ -r "$LAYOUT_FILE" ] || die "layout stamp is missing: $LAYOUT_FILE"
+	layout=$(cat "$LAYOUT_FILE") || die "cannot read layout stamp"
+	[ "$layout" = duo ] || die "layout stamp is not duo: actual=${layout:-none}"
+	resolve_root_slot
+	disk_id_ok
+	P1=$DEV/${DISK}p1
+	ACTIVE=$DEV/${DISK}p${ACTIVE_PART}
+	INACTIVE=$DEV/${DISK}p${INACTIVE_PART}
+	DATA=$DEV/${DISK}p4
+	check_part "$P1" abcd1234-01 boot "$BOOT_UUID" "$BOOT_SIZE_BYTES"
+	check_part "$ACTIVE" "$ACTIVE_PARTUUID" "$ACTIVE_LABEL" "$ACTIVE_UUID" "$SLOT_SIZE_BYTES"
+	check_part "$INACTIVE" "$INACTIVE_PARTUUID" "$INACTIVE_LABEL" "$INACTIVE_UUID" "$SLOT_SIZE_BYTES"
+	check_part "$DATA" abcd1234-04 data d0000000-0000-4000-8000-000000000004 "$DATA_SIZE_BYTES"
+	check_mounted "$INACTIVE" && die "inactive slot is mounted: $INACTIVE"
+	count=$(cid_disk_count "$CID")
+	[ "$count" = 1 ] || die "CID $CID matched $count mmc disks"
+	return 0
+}
+
+fetch_bmap() {
+	url=$1
+	bmap_url=$(bmap_url_for "$url")
+	BMAP="$WORK/albox-upgrade-$$.bmap"
+	BMAP_ZERO="$BMAP.zero"
+	wget -q -O "$BMAP" "$bmap_url" || die "bmap fetch failed: $bmap_url"
+	checksum=$(bmap_validate "$BMAP" "$BMAP_ZERO") || die "invalid bmap: $bmap_url"
+	RANGES="$WORK/albox-upgrade-$$.ranges"
+	bmap_ranges_file "$BMAP" "$RANGES" || die "invalid bmap ranges: $bmap_url"
+	CHECKSUM=$checksum
+}
+
+check_inactive() {
+	url=$1
+	mkdir -p "$INACTIVE_MNT" || die "cannot create inactive mount point"
+	mount -t ext4 -o ro,noload "$INACTIVE" "$INACTIVE_MNT" || die "inactive ro,noload mount failed"
+	INACTIVE_MOUNTED=1
+	layout=$(cat "$INACTIVE_MNT/etc/albox-rootfs-layout" 2>/dev/null) || layout=
+	[ "$layout" = duo ] || die "inactive layout stamp is not duo: actual=${layout:-none}"
+	build_stamp_ok "$url" "$INACTIVE_MNT" || die "inactive build stamp mismatch: expected=$(url_stamp "$url")"
+	fstab=$(cat "$INACTIVE_MNT/etc/fstab" 2>/dev/null) || fstab=
+	case "$fstab" in
+		*"$INACTIVE_PARTUUID"*) ;;
+		*) die "inactive fstab does not bind $INACTIVE_PARTUUID" ;;
+	esac
+	case "$fstab" in
+		*"$ACTIVE_PARTUUID"*) die "inactive fstab still points at active slot $ACTIVE_PARTUUID" ;;
+	esac
+}
+
+selector_label() {
+	awk -v label="bsp-$1" '
+		$1 == "LABEL" { inside = ($2 == label); next }
+		inside && ($1 == "LINUX" || $1 == "FDT" || $1 == "INITRD") { print $2 }
+	' "$2"
+}
+
+stage_boot() {
+	conf=$1
+	stamp=$2
+	stage_prefix="/slots/$INACTIVE_SLOT/$stamp/boot"
+	stage_root="$P1_MNT${stage_prefix}"
+	stage_tmp="$P1_MNT/slots/$INACTIVE_SLOT/$stamp/.boot.$$"
+	refs=$(selector_label "$INACTIVE_SLOT" "$conf")
+	[ -n "$refs" ] || die "inactive extlinux entry has no boot files"
+	rm -rf "$stage_tmp" || die "cannot clear staging directory"
+	mkdir -p "$stage_tmp" || die "cannot create staging directory"
+	cp -a "$INACTIVE_MNT/boot/." "$stage_tmp/" || die "cannot copy inactive /boot"
+	for ref in $refs; do
+		case "$ref" in
+			*/boot/*) suffix=${ref##*/boot/} ;;
+			*) die "unsupported boot path in selector: $ref" ;;
+		esac
+		[ -f "$INACTIVE_MNT/boot/$suffix" ] || die "missing inactive boot asset: $suffix"
+		cmp -s "$INACTIVE_MNT/boot/$suffix" "$stage_tmp/$suffix" || die "staged boot asset differs: $suffix"
+	done
+	sync || die "sync before staged boot rename failed"
+	rm -rf "$stage_root" || die "cannot replace old staged boot directory"
+	mv "$stage_tmp" "$stage_root" || die "staged boot rename failed"
+	sync || die "sync after staged boot rename failed"
+	STAGE_PREFIX=$stage_prefix
+}
+
+rewrite_selector() {
+	conf=$1
+	[ "$(grep -c '^DEFAULT bsp-' "$conf")" = 1 ] || die "unexpected selector DEFAULT"
+	grep -q "^DEFAULT bsp-$ACTIVE_SLOT\$" "$conf" || die "selector DEFAULT does not name active slot"
+	NEW_CONF="$WORK/extlinux.conf.$$.new"
+	awk -v label="bsp-$INACTIVE_SLOT" -v prefix="$STAGE_PREFIX" -v selected="bsp-$INACTIVE_SLOT" '
+		$1 == "DEFAULT" { print "DEFAULT " selected; next }
+		$1 == "LABEL" { inside = ($2 == label) }
+		inside && ($1 == "LINUX" || $1 == "FDT" || $1 == "INITRD") {
+			ref = $2
+			sub(/^.*\/boot\//, "", ref)
+			print "  " $1 " " prefix "/" ref
+			next
+		}
+		{ print }
+	' "$conf" > "$NEW_CONF" || die "cannot stage selector"
+	for ref in $(selector_label "$INACTIVE_SLOT" "$NEW_CONF"); do
+		case "$ref" in
+			"$STAGE_PREFIX"/*) ;;
+			*) die "staged selector path is not slot-specific: $ref" ;;
+		esac
+		[ -f "$P1_MNT$ref" ] || die "staged selector file missing: $ref"
+	done
+	active_before=$(awk -v label="bsp-$ACTIVE_SLOT" '
+		$1 == "LABEL" { inside = ($2 == label); if (!inside) next }
+		inside { print }
+	' "$conf")
+	active_after=$(awk -v label="bsp-$ACTIVE_SLOT" '
+		$1 == "LABEL" { inside = ($2 == label); if (!inside) next }
+		inside { print }
+	' "$NEW_CONF")
+	[ "$active_before" = "$active_after" ] || die "active selector entry changed"
+	grep -q "^DEFAULT bsp-$INACTIVE_SLOT\$" "$NEW_CONF" || die "staged selector does not select inactive slot"
+	[ "$(grep -c 'root=PARTUUID=' "$conf")" = "$(grep -c 'root=PARTUUID=' "$NEW_CONF")" ] || die "selector root entries changed"
+}
+
+select_slot() {
+	conf=$1
+	tmp="$conf.upgrade.$$"
+	cp "$NEW_CONF" "$tmp" || die "cannot stage selector replace"
+	sync || die "sync before selector rename failed"
+	mv "$tmp" "$conf" || die "selector rename failed"
+	SELECTED=1
+	cmp -s "$conf" "$NEW_CONF" || die "post-selection readback failed; selection may be armed"
+	sync || die "post-selection sync failed; selection may be armed"
+}
+
+status() {
+	[ -f "$P1_MNT/extlinux/extlinux.conf" ] || die "no readable p1 selector"
+	awk '$1 == "DEFAULT" { print "state=selected-" $2; exit }' "$P1_MNT/extlinux/extlinux.conf"
+}
+
+for arg do
+	case "$arg" in
+		--test)
+			[ "$TEST_ONLY" = 0 ] || die "$USAGE"
+			TEST_ONLY=1
+			;;
+		--status)
+			[ -z "$MODE" ] || die "$USAGE"
+			MODE=status
+			;;
+		-*)
+			die "unknown option: $arg"
+			;;
+		*)
+			[ -z "$URL" ] || die "too many arguments"
+			URL=$arg
+			;;
+	esac
+done
+
+if [ "$MODE" = status ]; then
+	[ "$TEST_ONLY" = 0 ] && [ -z "$URL" ] || die "$USAGE"
+	preflight
+	mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
+	mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || die "p1 mount failed"
+	P1_MOUNTED=1
+	status
+	exit 0
+fi
+
+[ -n "$URL" ] || die "$USAGE"
+duo_url_ok "$URL" || die "unsafe, unstamped or non-duo URL: $URL"
+PAYLOAD_SLOT=$(duo_url_slot "$URL")
+STAMP=$(url_stamp "$URL")
+[ -n "$STAMP" ] || die "no build stamp in URL: $URL"
+
+preflight
+[ "$PAYLOAD_SLOT" = "$INACTIVE_SLOT" ] || die "payload slot $PAYLOAD_SLOT does not match inactive slot $INACTIVE_SLOT"
+fetch_bmap "$URL"
+preflight
+
+if [ "$TEST_ONLY" = 1 ]; then
+	echo "TEST active=$ACTIVE_SLOT inactive=$INACTIVE_SLOT url=$URL bmap=$CHECKSUM cid=$CID"
+	exit 0
+fi
+
+echo "UPGRADE: writing $INACTIVE_SLOT slot $INACTIVE"
+write_slot "$URL" "$INACTIVE" "$RANGES" "$WORK" || die "write failed: $(cat "$WORK/write.step" 2>/dev/null) $(cat "$WORK/write.detail" 2>/dev/null)"
+verify_slot "$INACTIVE" "$RANGES" "$WORK" "$INACTIVE_LABEL" "$INACTIVE_UUID" || die "read-back failed: $(cat "$WORK/write.step" 2>/dev/null) $(cat "$WORK/write.detail" 2>/dev/null)"
+preflight || die "state changed before selection"
+
+check_inactive "$URL"
+mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
+mount -t ext4 -o rw "$P1" "$P1_MNT" || die "p1 rw mount failed"
+P1_MOUNTED=1
+P1_CONF="$P1_MNT/extlinux/extlinux.conf"
+[ -f "$P1_CONF" ] && [ -r "$P1_CONF" ] || die "p1 selector is missing"
+stage_boot "$P1_CONF" "$STAMP"
+rewrite_selector "$P1_CONF"
+preflight || die "state changed before selector replacement"
+select_slot "$P1_CONF"
+
+umount "$P1_MNT" || die "post-selection p1 umount failed; selection may be armed"
+P1_MOUNTED=0
+umount "$INACTIVE_MNT" || die "post-selection inactive umount failed; selection may be armed"
+INACTIVE_MOUNTED=0
+sync || die "post-selection sync failed; selection may be armed"
+echo "UPGRADE-OK active=$ACTIVE_SLOT selected=$INACTIVE_SLOT stamp=$STAMP bmap=$CHECKSUM cid=$CID"
+echo "REBOOT-REQUEST"
+reboot || die "reboot failed; selection may be armed"
+exit 0

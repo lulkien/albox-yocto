@@ -1,42 +1,16 @@
-ALBOX_SLOT_SIZE_FILE=${ALBOX_SLOT_SIZE_FILE:-/etc/albox-slot-size-bytes}
-if [ -z "${ALBOX_IMAGE_SIZE:-}" ] && [ -r "$ALBOX_SLOT_SIZE_FILE" ]; then
-	IFS= read -r ALBOX_IMAGE_SIZE < "$ALBOX_SLOT_SIZE_FILE" || ALBOX_IMAGE_SIZE=
-fi
-case "${ALBOX_IMAGE_SIZE:-}" in
-	''|*[!0-9]*) ALBOX_IMAGE_SIZE=0 ;;
-esac
-ALBOX_BMAP_ZEROS=0000000000000000000000000000000000000000000000000000000000000000
-
-valid_hex64() {
-	printf '%s\n' "$1" | grep -Eq '^[0-9a-fA-F]{64}$'
-}
+ALBOX_COMMON_LIB=${ALBOX_COMMON_LIB:-/usr/sbin/albox-writer-lib.sh}
+. "$ALBOX_COMMON_LIB"
 
 valid_cid() {
-	printf '%s\n' "$1" | grep -Eq '^[0-9a-fA-F]{1,32}$'
+	printf '%s\n' "${1-}" | grep -Eq '^[0-9a-fA-F]{1,32}$'
 }
 
 url_ok() {
-	printf '%s\n' "$1" | grep -Eq '^http://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]*-[0-9]{14}\.rootfs\.gz$'
-}
-
-bmap_url_for() {
-	printf '%s\n' "${1%.rootfs.gz}.rootfs.bmap"
-}
-
-bmap_validate() {
-	[ -r "$1" ] || return 1
-	grep -q '^<bmap version="2\.0">$' "$1" || return 1
-	grep -q '<ChecksumType> sha256 </ChecksumType>' "$1" || return 1
-	size=$(sed -n 's|.*<ImageSize>[[:space:]]*\([0-9][0-9]*\)[[:space:]]*</ImageSize>.*|\1|p' "$1")
-	[ "$size" = "$ALBOX_IMAGE_SIZE" ] || return 1
-	checksum=$(sed -n 's|.*<BmapFileChecksum>[[:space:]]*\([0-9a-fA-F][0-9a-fA-F]*\)[[:space:]]*</BmapFileChecksum>.*|\1|p' "$1")
-	valid_hex64 "$checksum" || return 1
-	grep -q '<Range chksum=' "$1" || return 1
-	sed "s/\(<BmapFileChecksum>[[:space:]]*\)[0-9a-fA-F][0-9a-fA-F]*/\1$ALBOX_BMAP_ZEROS/" "$1" > "$2" || return 1
-	computed=$(sha256sum "$2" | awk '{print $1}') || return 1
-	checksum=$(printf '%s\n' "$checksum" | tr 'A-Z' 'a-z')
-	[ "$computed" = "$checksum" ] || return 1
-	printf '%s\n' "$checksum"
+	printf '%s\n' "${1-}" | grep -Eq '^http://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]*-[0-9]{14}\.rootfs\.gz$' || return 1
+	case "${1-}" in
+		*-duo-rootfs-*) return 1 ;;
+	esac
+	return 0
 }
 
 config_default() {

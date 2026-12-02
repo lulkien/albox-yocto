@@ -13,8 +13,12 @@ LAYOUT_CLASS = ROOT / "meta-solovox/classes/solovox-layout-image.bbclass"
 WIC_CLASS = ROOT / "poky/meta/classes-recipe/image_types_wic.bbclass"
 P1_CLASS = ROOT / "meta-solovox/classes/solovox-p1-image.bbclass"
 INITRAMFS = ROOT / "meta-solovox/recipes-core/images/albox-flash-initramfs.bb"
-LIB = ROOT / "meta-solovox/recipes-core/flash-mode/files/albox-flash-lib.sh"
-STREAM = ROOT / "meta-solovox/recipes-core/flash-mode/files/albox-flash-stream.c"
+COMMON = ROOT / "meta-solovox/recipes-core/albox-common-writer"
+LIB = COMMON / "files/albox-writer-lib.sh"
+STREAM = COMMON / "files/albox-flash-stream.c"
+COMMON_RECIPE = COMMON / "albox-common-writer_1.0.bb"
+FLASH_RECIPE = ROOT / "meta-solovox/recipes-core/flash-mode/albox-flash_1.0.bb"
+FLASH_MODE_RECIPE = ROOT / "meta-solovox/recipes-core/flash-mode/flash-mode_1.0.bb"
 HELPER = ROOT / "meta-solovox/recipes-core/images/files/albox-duo-finalize.sh"
 DUO_SELECTOR = ROOT / "meta-solovox/recipes-core/images/files/extlinux-duo.conf"
 IMAGE_APPEND = ROOT / "meta-solovox/recipes-core/images/albox-image-%.bbappend"
@@ -143,13 +147,22 @@ def main():
     for mode in ("check-wic", "p1", "payloads"):
         assert mode in helper, mode
     assert "mkfs.ext4" in helper and "dumpe2fs" in helper and "bmaptool create" in helper
-    stub = UPGRADE_RECIPE.read_text()
-    assert 'FILES:${PN} = "${sbindir}/albox-upgrade"' in stub
+    upgrade = UPGRADE_RECIPE.read_text()
+    assert 'FILES:${PN} = "${sbindir}/albox-upgrade"' in upgrade
+    for dependency in ("albox-common-writer", "util-linux-blkid", "util-linux-blockdev", "util-linux-findmnt"):
+        assert dependency in upgrade, dependency
+    common_recipe = COMMON_RECIPE.read_text()
+    assert "albox-flash-stream" in common_recipe and "albox-writer-lib.sh" in common_recipe
+    assert "albox-common-writer" in FLASH_RECIPE.read_text()
+    assert "albox-common-writer" in FLASH_MODE_RECIPE.read_text()
+    assert "albox-common-writer" in INITRAMFS.read_text()
+    assert "write_slot" in lib and "verify_slot" in lib
+    assert "ranges target-device mapped-bytes-file" in stream
     grow = GROW_DATA.read_text()
     assert "/etc/albox-rootfs-layout" in grow and "/etc/albox-slot-size-bytes" in grow
     assert "expected_partno=4" in grow and "expected_partno=2" in grow
     assert "sed -i '1s|^\\([^ ]* / ext4 \\).*|" in MP_RECIPE.read_text()
-    print("duo selector, fail-closed stub, grow-data preflight and MP field-1 rule present")
+    print("duo selector, shared-writer updater, grow-data preflight and MP field-1 rule present")
     return 0
 
 

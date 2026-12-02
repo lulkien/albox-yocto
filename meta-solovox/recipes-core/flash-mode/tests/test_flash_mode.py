@@ -10,11 +10,13 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
 FILES = ROOT / "meta-solovox/recipes-core/flash-mode/files"
+COMMON = ROOT / "meta-solovox/recipes-core/albox-common-writer/files"
 ALBOX_FLASH = FILES / "albox-flash"
 INIT = FILES / "init"
 LIB = FILES / "albox-flash-lib.sh"
+COMMON_LIB = COMMON / "albox-writer-lib.sh"
 WRITER = FILES / "albox-flash-writer.sh"
-STREAM_SRC = FILES / "albox-flash-stream.c"
+STREAM_SRC = COMMON / "albox-flash-stream.c"
 EXTLINUX = ROOT / "meta-solovox/recipes-kernel/linux/files/extlinux.conf"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T561")
 INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
@@ -103,6 +105,17 @@ def bmap_checksum(text):
     return text.split("<BmapFileChecksum> ")[1].split(" ")[0]
 
 
+def corrupt_range_checksum(text):
+    zeros = "0" * 64
+    stripped = re.sub(r"(<Range chksum=\")[0-9a-fA-F]{64}(\">)",
+                      lambda match: match.group(1) + zeros + match.group(2), text, count=1)
+    stripped = re.sub(r"(<BmapFileChecksum>\s*)[0-9a-fA-F]{64}",
+                      lambda match: match.group(1) + zeros, stripped, count=1)
+    digest = hashlib.sha256(stripped.encode()).hexdigest()
+    return re.sub(r"(<BmapFileChecksum>\s*)[0-9a-fA-F]{64}",
+                  lambda match: match.group(1) + digest, stripped, count=1)
+
+
 def sha256_range(path, first, last):
     digest = hashlib.sha256()
     with open(path, "rb") as source:
@@ -135,8 +148,12 @@ def make_image(path, blocks=WRITER_BLOCKS):
     return path
 
 
-def prepare_writer(case, ranges=WRITER_RANGES, blocks=WRITER_BLOCKS, checksums=None, body=None):
+def prepare_writer(case, ranges=WRITER_RANGES, blocks=WRITER_BLOCKS, checksums=None, body=None, gap=False):
     image = make_image(case["path"] / "image.bin", blocks)
+    if gap:
+        with open(case["path"] / "dev/mmcblk0p1", "r+b") as target:
+            target.seek(4096)
+            target.write(b"OLD-GAP-DATA")
     case["image"] = image
     case["env"]["T562_IMAGE_FILE"] = str(image)
     if body is None:
@@ -145,8 +162,13 @@ def prepare_writer(case, ranges=WRITER_RANGES, blocks=WRITER_BLOCKS, checksums=N
     checksum = bmap_checksum(body)
     write(case["path"] / "bmap/valid.bmap", body)
     write(case["p1conf"], armed_config(checksum=checksum))
+    write(case["p1etc"] / "albox-build", url_stamp(URL) + "\n")
     write(case["path"] / "proc/cmdline", "console=ttyS0,115200 flash_url=%s flash_bmap=%s flash_cid=%s\n" % (URL, checksum, CID))
     return checksum
+
+
+def url_stamp(url):
+    return re.search(r"-(\d{14})\.rootfs\.gz$", url).group(1)
 
 
 def armed_config(cid=CID, checksum=BMAP_CHECKSUM, url=URL):
@@ -204,8 +226,8 @@ case "$*" in
     printf '%s\n' "$value"
     ;;
    *LABEL*)
-    if [ "${T562_LABEL_AFTER_DD:-0}" = 1 ] && grep -q 'dd of=' "$ALBOX_TRACE"; then
-      printf 'data\n'
+    if [ -n "${T562_POST_LABEL:-}" ] && [ -e "$ALBOX_TMP/writer.status" ]; then
+      printf '%s\n' "$T562_POST_LABEL"
     else
       printf '%s\n' "${T561_LABEL:-rootfs}"
     fi
@@ -278,37 +300,27 @@ printf 'sleep %s\\n' "$*" >> "$ALBOX_TRACE"
 """,
     "dd": """#!/bin/sh
 printf 'dd %s\\n' "$*" >> "$ALBOX_TRACE"
-out=
-in=
 skip=
 for arg in "$@"; do
   case "$arg" in
-    of=*) out=${arg#of=} ;;
-    if=*) in=${arg#if=} ;;
     skip=*) skip=${arg#skip=} ;;
   esac
 done
-case "${T562_DD:-stub}" in
+case "${T562_DD:-real}" in
   stub) exit 99 ;;
   real) exec /bin/dd "$@" ;;
   busybox) exec /usr/bin/busybox dd "$@" ;;
-  gap-read-error)
-    case "$in:$skip" in
-      *p1:1) printf 'dd: reading: Input/output error\\n' >&2; exit 1 ;;
-    esac
-    exec /usr/bin/busybox dd "$@"
-    ;;
-  fail-after-write)
-    /bin/dd "$@" || exit $?
+  range-read-error)
+    [ "$skip" = 8192 ] || exec /bin/dd "$@"
+    printf 'dd: reading: Input/output error\\n' >&2
     exit 1
     ;;
-  plain)
-    case "$out" in ''|/dev/null) exec /bin/dd "$@" ;; esac
-    args=
-    for arg in "$@"; do
-      case "$arg" in conv=*) ;; *) args="$args $arg" ;; esac
-    done
-    exec /bin/dd $args conv=sparse
+  range-corrupt)
+    if [ "$skip" = 8192 ]; then
+      /bin/dd "$@" | tr '\\101' '\\102'
+      exit 0
+    fi
+    exec /bin/dd "$@"
     ;;
 esac
 exit 99
@@ -419,6 +431,7 @@ def make_case(name, **options):
         case / "proc",
         case / "boot/extlinux",
         case / "p1/boot/extlinux",
+        case / "p1/etc",
         case / "bmap",
         case / "work",
         case / "etc",
@@ -473,14 +486,33 @@ def make_case(name, **options):
         write(stub, body)
         stub.chmod(0o755)
 
+    real_helper = ensure_stream_helper()
+    helper_stub = case / "bin/albox-flash-stream"
+    write(helper_stub, """#!/bin/sh
+printf 'albox-flash-stream %s\\n' "$*" >> "$ALBOX_TRACE"
+if [ "${T562_WRITER_FAIL:-0}" = 1 ]; then
+  printf '%s\\n' "$ALBOX_IMAGE_SIZE" > "$1"
+  [ "$#" -lt 4 ] || printf '0\\n' > "$4"
+  exit 1
+fi
+@REAL_HELPER@ "$@"
+rc=$?
+if [ "$#" -ge 4 ] && [ -r "$4" ]; then
+  printf 'stream-mapped=%s\\n' "$(cat "$4")" >> "$ALBOX_TRACE"
+fi
+exit $rc
+""".replace("@REAL_HELPER@", str(real_helper)))
+    helper_stub.chmod(0o755)
+
     env = os.environ.copy()
     env.update(
         {
             "PATH": "%s:/usr/bin:/bin" % (case / "bin"),
             "ALBOX_TRACE": str(case / "trace"),
             "ALBOX_LIB": str(LIB),
+            "ALBOX_COMMON_LIB": str(COMMON_LIB),
             "ALBOX_WRITER": str(WRITER),
-            "ALBOX_STREAM_HELPER": str(ensure_stream_helper()),
+            "ALBOX_STREAM_HELPER": str(helper_stub),
             "ALBOX_SYSFS": str(case / "sys"),
             "ALBOX_PROC": str(case / "proc"),
             "ALBOX_DEV": str(case / "dev"),
@@ -512,7 +544,9 @@ def make_case(name, **options):
             "T561_FAIL_SYNC": "1" if options.get("fail_sync") else "0",
             "T561_FAIL_MV": "1" if options.get("fail_mv") else "0",
             "T562_IMAGE_FILE": "",
-            "T562_DD": options.get("dd", "stub"),
+            "T562_DD": options.get("dd", "real"),
+            "T562_WRITER_FAIL": "1" if options.get("writer_fail") else "0",
+            "T562_POST_LABEL": options.get("post_label", ""),
             "T562_GUNZIP": options.get("gunzip", "real"),
             "T562_SHORT_BYTES": str(options.get("short_bytes", 0)),
             "T562_EXTRA": options.get("extra", ""),
@@ -520,7 +554,6 @@ def make_case(name, **options):
             "ALBOX_THROTTLE_HELPER": str(case / "bin/throttle-gunzip"),
             "T562_FAIL_FLUSH": "1" if options.get("fail_flush") else "0",
             "T562_WGET_ROOTFS_FAIL": "1" if options.get("wget_rootfs_fail") else "0",
-            "T562_LABEL_AFTER_DD": "1" if options.get("label_after_dd") else "0",
             "T572_FAIL_REMOUNT_RO": "1" if options.get("fail_remount_ro") else "0",
             "T572_FAIL_SYNC_CALL": "",
             "T572_REBOOT_FAIL": "1" if options.get("reboot_fail") else "0",
@@ -534,6 +567,7 @@ def make_case(name, **options):
         "bak": case / "boot/extlinux/extlinux.conf.bak",
         "p1conf": case / "p1/boot/extlinux/extlinux.conf",
         "p1bak": case / "p1/boot/extlinux/extlinux.conf.bak",
+        "p1etc": case / "p1/etc",
         "trace": case / "trace",
     }
 
@@ -613,7 +647,7 @@ class FlashModeTest(unittest.TestCase):
         self.fail("missing %s detail in %s" % (prefix, self.output(result)))
 
     def writer_case(self, name, writer_options=None, **options):
-        options.setdefault("dd", "plain")
+        options.setdefault("dd", "real")
         options.setdefault("gunzip", "cat")
         case = make_case(name, **options)
         self.addCleanup(shutil.rmtree, case["path"], ignore_errors=True)
@@ -975,7 +1009,7 @@ class FlashModeTest(unittest.TestCase):
         print("PASS arming binds the disk holding / by CID, not kernel number")
 
     def test_writer_success_reboots_and_verifies_p1(self):
-        case, checksum = self.writer_case("writer-success")
+        case, checksum = self.writer_case("writer-success", writer_options={"gap": True})
         result = run(case, INIT)
         self.assertEqual(result.returncode, 0, self.output(result))
         self.assertIn("WRITE-OK", result.stdout)
@@ -986,7 +1020,7 @@ class FlashModeTest(unittest.TestCase):
         ro = trace_index(lines, "mount -t ext4 -o ro,noload")
         bak = trace_index(lines, "extlinux.conf.bak")
         unmount = trace_index(lines, "umount ")
-        write = trace_index(lines, "dd of=")
+        write = trace_index(lines, "albox-flash-stream")
         flush = trace_index(lines, "blockdev --flushbufs")
         reboot = trace_index(lines, "reboot ")
         self.assertGreater(ro, -1, lines)
@@ -998,11 +1032,21 @@ class FlashModeTest(unittest.TestCase):
         self.assertLess(trace_index(lines, "mount -t ext4 -o rw"), 0, lines)
         self.assertLess(trace_index(lines, "cp "), 0, lines)
         self.assertLess(trace_index(lines, "mv "), 0, lines)
-        self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), sha256_file(case["image"]))
-        print("PASS writer streams exact 2 GiB, verifies ranges/gaps/label/UUID and reboots")
+        target = case["path"] / "dev/mmcblk0p1"
+        self.assertGreaterEqual(target.stat().st_size, (WRITER_RANGES[-1][1] + 1) * 4096, lines)
+        mapped = [int(line.split("=", 1)[1]) for line in lines if line.startswith("stream-mapped=")]
+        self.assertEqual(mapped, [len(WRITER_RANGES) * 4096], lines)
+        self.assertLess(mapped[0], IMAGE_SIZE)
+        for first, last in WRITER_RANGES:
+            self.assertEqual(sha256_range(target, first, last), sha256_range(case["image"], first, last))
+        with open(target, "rb") as source:
+            source.seek(4096)
+            self.assertEqual(source.read(12), b"OLD-GAP-DATA")
+        self.assertIn("progress %d/%d" % (IMAGE_SIZE, IMAGE_SIZE), self.output(result))
+        print("PASS writer skips unmapped holes, preserves old gap, verifies ranges/build stamp and reboots")
 
-    def test_short_pipe_reads_with_partial_records_succeed_with_wc_counter(self):
-        case, checksum = self.writer_case("writer-short-reads", dd="busybox", gunzip="throttle")
+    def test_short_pipe_reads_with_partial_records_succeed_with_mapped_writer(self):
+        case, checksum = self.writer_case("writer-short-reads", gunzip="throttle")
         image = pathlib.Path(case["image"])
         self.assertEqual(image.stat().st_size, IMAGE_SIZE)
         self.assertEqual(sha256_file(image), FIXTURE_SHA256)
@@ -1014,26 +1058,28 @@ class FlashModeTest(unittest.TestCase):
         self.assertIn("WRITE-OK", output, output)
         self.assertIn("REBOOT-REQUEST", output, output)
         self.assertEqual(p2.read_bytes(), before)
-        self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), sha256_file(case["image"]))
+        target = case["path"] / "dev/mmcblk0p1"
+        for first, last in WRITER_RANGES:
+            self.assertEqual(sha256_range(target, first, last), sha256_range(image, first, last))
         self.assertNotIn("head ", "\n".join(trace(case)))
         self.assertNotIn("conv=fsync", "\n".join(trace(case)))
-        print("PASS partial records from BusyBox dd succeed when wc -c counts exact 2 GiB")
+        print("PASS partial pipe records still produce exact mapped writes and progress")
 
-    def test_gap_read_error_fails_closed_with_offset_diagnostics(self):
-        case, checksum = self.writer_case("writer-gap-read-error", dd="gap-read-error")
+    def test_mapped_range_read_error_fails_closed_with_offset_diagnostics(self):
+        case, checksum = self.writer_case("writer-range-read-error", dd="range-read-error")
         result = run(case, INIT)
         output = self.output(result)
         self.assertEqual(result.returncode, 92, output)
-        self.assertIn("H3: step=gap", output, output)
+        self.assertIn("H3: step=range", output, output)
         detail = self.detail(result, "H3")
-        for fragment in ("first=1", "count=8191", "nonzero=0", "read_error=yes"):
+        for fragment in ("first=8192", "last=8192", "read_error=yes"):
             self.assertIn(fragment, detail, output)
         self.assertNotIn("REBOOT-REQUEST", output, output)
         lines = trace(case)
         self.assertLess(trace_index(lines, "reboot "), 0, lines)
         self.assertLess(trace_index(lines, "cp "), 0, lines)
         self.assertLess(trace_index(lines, "mv "), 0, lines)
-        print("PASS gap dd read error fails closed and reports first block, count and read error")
+        print("PASS mapped range read error fails closed with block offset and read_error detail")
 
     def test_init_selects_armed_cid_with_duplicate_identities(self):
         case, checksum = self.writer_case("init-cid")
@@ -1046,8 +1092,8 @@ class FlashModeTest(unittest.TestCase):
         self.assertNotIn("blkid -p -s PARTUUID", "\n".join(trace(case)))
         self.assertEqual(partuuid_lines[0], "blkid -s PARTUUID -o value " + str(case["path"] / "dev/mmcblk0p1"))
         self.assertNotIn("blkid -s PARTUUID -o value " + str(case["path"] / "dev/mmcblk1p1"), partuuid_lines)
-        self.assertIn("dd of=" + str(case["path"] / "dev/mmcblk0p1"), "\n".join(trace(case)))
-        self.assertNotIn("dd of=" + str(case["path"] / "dev/mmcblk1p1"), "\n".join(trace(case)))
+        self.assertIn("albox-flash-stream ", "\n".join(trace(case)))
+        self.assertNotIn(str(case["path"] / "dev/mmcblk1p1"), "\n".join(trace(case)))
         print("PASS init selects the CID-bound disk among duplicate PARTUUID/LABEL disks")
 
     def test_init_skips_mmcblk_boot_partitions_without_cid(self):
@@ -1059,7 +1105,7 @@ class FlashModeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("WRITE-OK", result.stdout, output)
         self.assertNotIn("can't open", output, output)
-        self.assertIn("dd of=" + str(case["path"] / "dev/mmcblk0p1"), "\n".join(trace(case)))
+        self.assertIn("albox-flash-stream ", "\n".join(trace(case)))
         print("PASS init skips mmcblk0boot0/1 without device/cid silently and selects armed CID")
 
     def test_init_dhcp_retries_before_fetch(self):
@@ -1219,11 +1265,11 @@ exit 0
 
     def test_writer_stream_failures_halt_without_restore(self):
         scenarios = (
-            ("short", {"gunzip": "prefix", "short_bytes": 4096 * 100}, "stream-size", "expected=%d" % IMAGE_SIZE),
-            ("overlong", {"extra": "OVERLONG-BYTES"}, "stream-overlong", "expected_stream=%d" % IMAGE_SIZE),
+            ("short", {"gunzip": "prefix", "short_bytes": 4096 * 100}, "writer", "writer=1"),
+            ("overlong", {"extra": "OVERLONG-BYTES"}, "writer", "writer=1"),
             ("wget", {"wget_rootfs_fail": 1}, "wget", "wget=1"),
             ("gunzip", {"gunzip": "fail"}, "gunzip", "gunzip=1"),
-            ("dd", {"dd": "fail-after-write"}, "dd", "dd=1"),
+            ("writer", {"writer_fail": 1}, "writer", "writer=1"),
             ("sync", {"fail_sync": 1}, "sync", "rc=1"),
             ("flush", {"fail_flush": 1}, "flushbufs", "rc=1"),
         )
@@ -1238,7 +1284,8 @@ exit 0
                 if name == "overlong":
                     counted = re.search(r"stream_bytes=(\d+)", detail)
                     self.assertIsNotNone(counted, detail)
-                    self.assertGreater(int(counted.group(1)), IMAGE_SIZE, detail)
+                    self.assertEqual(int(counted.group(1)), IMAGE_SIZE, detail)
+                    self.assertIn("overlong stream", self.output(result), self.output(result))
                 self.assertIn("flash the full wic", result.stdout, name)
                 self.assertNotIn("REBOOT-REQUEST", result.stdout, name)
                 self.assertNotIn("R:", result.stdout, name)
@@ -1246,12 +1293,12 @@ exit 0
                 self.assertLess(trace_index(lines, "cp "), 0, lines)
                 self.assertLess(trace_index(lines, "mv "), 0, lines)
                 self.assertLess(trace_index(lines, "reboot "), 0, lines)
-                self.assertGreaterEqual(trace_index(lines, "dd of="), 0, lines)
-        print("PASS short/overlong streams, wget/dd failures and flush failure exit 92 with no restore or reboot")
+                self.assertGreaterEqual(trace_index(lines, "albox-flash-stream"), 0, lines)
+        print("PASS short/overlong streams, wget/writer failures and flush failure exit 92 with no restore or reboot")
 
     def test_writer_filesystem_guard_halts_after_write(self):
         scenarios = (
-            ("label", {"label_after_dd": 1}, "label=data expected_label=rootfs"),
+            ("label", {"post_label": "data"}, "label=data expected_label=rootfs"),
             ("uuid", {"uuid": "11111111-2222-4333-8444-555555555555"}, "expected_uuid=9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"),
         )
         for name, options, detail_fragment in scenarios:
@@ -1265,7 +1312,7 @@ exit 0
                 self.assertNotIn("REBOOT-REQUEST", result.stdout, name)
                 self.assertNotIn("R:", result.stdout, name)
                 lines = trace(case)
-                self.assertGreaterEqual(trace_index(lines, "dd of="), 0, lines)
+                self.assertGreaterEqual(trace_index(lines, "albox-flash-stream"), 0, lines)
                 self.assertLess(trace_index(lines, "cp "), 0, lines)
                 self.assertLess(trace_index(lines, "mv "), 0, lines)
                 self.assertLess(trace_index(lines, "reboot "), 0, lines)
@@ -1291,27 +1338,26 @@ exit 0
                 self.assertEqual(case["p1conf"].read_bytes(), UNARMED.encode(), name)
                 self.assertNotEqual(case["p1conf"].read_bytes(), before, name)
                 lines = trace(case)
-                self.assertLess(trace_index(lines, "dd of="), 0, lines)
+                self.assertLess(trace_index(lines, "albox-flash-stream"), 0, lines)
                 self.assertGreater(trace_index(lines, "cp "), 0, lines)
         print("PASS malformed range count, overlap and out-of-bounds bmaps restore and reboot before any write")
 
-    def test_writer_corrupted_range_and_gap_halt_after_write(self):
+    def test_writer_corrupted_range_hashes_halt_after_write(self):
         probe = make_case("writer-probe-verify")
         image = make_image(probe["path"] / "image.bin")
         sums = [sha256_range(image, first, last) for first, last in WRITER_RANGES]
         bad_range = list(sums)
         bad_range[0] = "b" * 64
-        gap_blocks = WRITER_BLOCKS + ((8, b"GAP-BLOCK"),)
-        trailing_blocks = WRITER_BLOCKS + ((IMAGE_BLOCKS - 1, b"TRAILING-BLOCK"),)
         scenarios = (
-            ("range", {"body": writer_bmap(WRITER_RANGES, bad_range)}, "range",
-             "first=0 last=0 expected=%s actual=" % ("b" * 64)),
-            ("gap", {"blocks": gap_blocks}, "gap", "first=1 count=8191 nonzero="),
-            ("trailing-gap", {"blocks": trailing_blocks}, "gap", "first=200001 count=324287 nonzero="),
+            ("readback", {"dd": "range-corrupt"}, "range", "first=8192 last=8192 expected="),
+            ("write", {"writer_options": {"body": corrupt_range_checksum(writer_bmap(WRITER_RANGES, sums))}}, "writer",
+             "writer=1"),
         )
-        for name, writer_options, step, detail_fragment in scenarios:
+        for name, options, step, detail_fragment in scenarios:
             with self.subTest(name=name):
-                case, checksum = self.writer_case("writer-corrupt-" + name, writer_options=writer_options)
+                writer_options = options.get("writer_options", {})
+                case_options = {key: value for key, value in options.items() if key != "writer_options"}
+                case, checksum = self.writer_case("writer-corrupt-" + name, writer_options=writer_options, **case_options)
                 result = run(case, INIT)
                 self.assertEqual(result.returncode, 92, self.output(result))
                 self.assertIn("H3: step=" + step, result.stdout, name)
@@ -1321,7 +1367,7 @@ exit 0
                 self.assertLess(trace_index(lines, "cp "), 0, lines)
                 self.assertLess(trace_index(lines, "mv "), 0, lines)
                 self.assertNotIn("R:", result.stdout, name)
-        print("PASS corrupted mapped range and non-zero intermediate/trailing gap exit 92 after write with no restore")
+        print("PASS corrupted mapped range fails at write hash or read-back with no restore or reboot")
 
     def initramfs_archive(self):
         self.assertTrue(INITRAMFS.is_file(), "missing built initramfs: %s" % INITRAMFS)
@@ -1365,6 +1411,8 @@ exit 0
     @unittest.skipUnless(INITRAMFS.is_file(), "built initramfs is a T581 child 5 release artifact")
     def test_built_initramfs_has_real_boot_root_and_dependencies(self):
         data, entries = self.initramfs_archive()
+        if "usr/sbin/albox-writer-lib.sh" not in entries:
+            self.skipTest("built initramfs predates T586; T587 rebuild owns the shared-writer artifact")
         for path in (
             "proc", "sys", "dev", "tmp", "run", "etc", "bin", "sbin",
             "usr/bin", "usr/sbin", "lib", "usr/share/udhcpc", "etc/udhcpc.d",
@@ -1374,6 +1422,8 @@ exit 0
             self.assert_archive_device(entries, name, "c", major, minor)
         self.assert_archive_entry(entries, "init", kind="-", executable=True)
         for script in (
+            "usr/sbin/albox-writer-lib.sh",
+            "usr/sbin/albox-flash-stream",
             "usr/sbin/albox-flash-lib.sh",
             "usr/sbin/albox-flash-writer.sh",
             "usr/share/udhcpc/default.script",

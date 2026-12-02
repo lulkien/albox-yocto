@@ -129,15 +129,19 @@ and `--cancel`, so dry runs and those modes keep their existing behavior.
 
 Flash mode identifies the disk by CID, never trusts the kernel mmc number, and
 checks p1's fixed 2 GiB geometry, PARTUUID, label and mounts before doing
-anything. It streams the whole 2 GiB p1 through
-`wget | gunzip | albox-flash-stream | dd`, printing
-progress every ~10 s (`WRITE: progress <bytes>/<total> (<percent>%) elapsed=<elapsed>s`),
-then verifies every mapped range, every gap and the ext4 label/UUID before
-requesting a reboot. The MBR, SPL at 8 KiB and p2 are never opened. The console
-reports one outcome:
+anything. The shared `albox-common-writer` package feeds
+`wget | gunzip | albox-flash-stream` and the C helper consumes the entire
+uncompressed stream while writing only bmap-mapped 4 KiB blocks directly to p1;
+unmapped holes are skipped, not zeroed. It hashes each mapped range while
+writing, prints progress every ~10 s by input bytes
+(`WRITE: progress <bytes>/<total> (<percent>%) elapsed=<elapsed>s`), then reads
+the mapped ranges back, checks the ext4 label/UUID and mounts p1 `ro,noload` to
+compare `/etc/albox-build` with the URL stamp before requesting a reboot. The
+MBR, SPL at 8 KiB and p2 are never opened. The console reports one outcome:
 
-- `WRITE-OK` then `REBOOT-REQUEST`: p1 matches the image. On the next boot
-  `/etc/albox-build` must match the timestamp in the armed URL.
+- `WRITE-OK` then `REBOOT-REQUEST`: mapped ranges match the image and the build
+  stamp agrees. Unmapped holes may still contain old bytes; they are unused by
+  the written ext4 filesystem.
 - `R:` then `REBOOT-REQUEST`: a pre-write failure restored `extlinux.conf.bak`
   and rebooted; no image was written.
 - `H1:` no writes, no reboot. The target was unsafe; the next power-on enters
@@ -177,6 +181,54 @@ ALBOX_REQUIRE_TARGET_BUSYBOX=1 python3 -m unittest discover \
 The final real-board check is manual: write a file to p2, arm and flash an
 update, boot the new image, then confirm `/etc/albox-build` matches the armed
 URL timestamp and the p2 file is still present.
+
+## Update an inactive duo slot online
+
+The duo layout (`ALBOX_ROOTFS_LAYOUT = "duo"`, the Solovox default) installs
+`albox-upgrade` instead of `albox-flash`. It runs on the live system, not in the
+RAM initramfs, and uses the same `albox-common-writer` bmap-aware writer. Fetch a
+slot-specific stamped pair whose name contains `duo-rootfs-A` or
+`duo-rootfs-B` and pass only the `.rootfs.gz` URL:
+
+```sh
+albox-upgrade http://10.21.50.2:8080/solovox-z8pro/<stamped>-duo-rootfs-B-<14-digit-stamp>.rootfs.gz
+albox-upgrade --test <same-url>
+```
+
+The tool finds the mounted root disk and its mmc CID, derives the active slot
+from the root PARTUUID (`abcd1234-02` = A, `abcd1234-03` = B), and uses the other
+slot as the target. It refuses single-layout or wrong-slot URLs, a duplicate or
+missing CID, a wrong disk ID, a mounted target, wrong partition identities or
+geometry, invalid bmap ranges, and an inactive image whose layout, build stamp
+or fstab does not identify its own slot. The stamp is an identity check only; no
+network authenticity is claimed.
+
+After fetching and validating the bmap, the shared writer streams all 2 GiB of
+input but writes and hashes only mapped blocks on the inactive partition, then
+reads those ranges back and checks the expected ext4 label/UUID. The inactive
+root is mounted `ro,noload` to confirm its stamps and copy its `/boot` tree into
+p1 at `/slots/{A|B}/<stamp>/boot/`. Only then is the inactive label's `LINUX`,
+`FDT` and `INITRD` path in the live `extlinux.conf` changed, together with
+`DEFAULT` selecting that inactive label; the active label, its paths and both
+`root=PARTUUID=` entries stay intact for manual rollback. The new selector is
+atomically renamed and read back last, followed by `sync` and a single
+`REBOOT-REQUEST`. Stale files from a failed staging attempt are harmless.
+
+Any failure before the selector rename leaves the active root, the current
+selector and p4 byte-identical; the inactive slot may be partially written and
+a retry may overwrite it. A failure after the rename reports that selection may
+be armed and never reboots or guesses a rollback. There is no automatic fallback:
+a bad selected slot still needs the documented manual card-reader selector
+change back to the known-good label.
+
+```sh
+python3 -B -m unittest discover -s meta-solovox/recipes-core/albox-upgrade/tests -v
+```
+
+The loop proof uses a 2 GiB ext4 payload, prefilled unmapped gap blocks,
+`e2fsck -fn` and a real loop partition; it reports mapped bytes, input bytes,
+final progress, elapsed time and MB/s. Actual deployed-image and board upgrades
+belong to the final release proof.
 
 ## Flash a full Solovox card on a PC
 

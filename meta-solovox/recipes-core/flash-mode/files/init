@@ -43,10 +43,10 @@ cleanup() {
 	[ -z "$NEW" ] || [ ! -e "$NEW" ] || rm -f "$NEW"
 	[ -z "$BMAP" ] || [ ! -e "$BMAP" ] || rm -f "$BMAP" "$BMAP_ZERO"
 	[ -z "$RANGES" ] || [ ! -e "$RANGES" ] || rm -f "$RANGES"
-	for stage in wget gunzip stream dd sync; do
+	for stage in wget gunzip writer sync; do
 		[ ! -e "$WORK/${stage}.status" ] || rm -f "$WORK/${stage}.status"
 	done
-	for file in write.step write.detail stream.bytes dd.log gap.log gap.rc; do
+	for file in write.step write.detail stream.bytes stream.mapped range.log range.rc; do
 		[ ! -e "$WORK/$file" ] || rm -f "$WORK/$file"
 	done
 }
@@ -167,6 +167,25 @@ dhcp_lease() {
 	return 1
 }
 
+verify_build_stamp() {
+	mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || {
+		writer_step build-stamp "$WORK" "mount rc=$?"
+		return 1
+	}
+	actual=$(cat "$P1_MNT/etc/albox-build" 2>/dev/null) || actual=none
+	if build_stamp_ok "$FLASH_URL" "$P1_MNT"; then
+		rc=0
+	else
+		rc=1
+	fi
+	umount "$P1_MNT" || {
+		writer_step build-stamp "$WORK" "umount rc=$?"
+		return 1
+	}
+	[ "$rc" = 0 ] || writer_step build-stamp "$WORK" "expected=$(url_stamp "$FLASH_URL") actual=${actual:-none}"
+	return "$rc"
+}
+
 restore_and_reboot() {
 	echo "R: $1"
 	mount -t ext4 -o rw "$P1" "$P1_MNT" || h1 "rw mount failed" "rc=$?"
@@ -277,8 +296,8 @@ RANGES="$WORK/albox-flash-$$.ranges"
 bmap_ranges_file "$BMAP" "$RANGES" || restore_and_reboot "invalid-bmap-ranges"
 
 echo "WRITE: streaming p1 from $FLASH_URL"
-if write_p1 "$FLASH_URL" "$P1" "$WORK" && verify_p1 "$P1" "$RANGES" "$WORK"; then
-	echo "WRITE-OK: p1 checksums, gaps, LABEL and UUID verified"
+if write_p1 "$FLASH_URL" "$P1" "$RANGES" "$WORK" && verify_p1 "$P1" "$RANGES" "$WORK" && verify_build_stamp; then
+	echo "WRITE-OK: p1 mapped ranges, LABEL, UUID and build stamp verified"
 	echo "REBOOT-REQUEST"
 	reboot
 	exit 0

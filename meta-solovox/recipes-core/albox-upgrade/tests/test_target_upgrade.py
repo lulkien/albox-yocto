@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Run the real duo updater with packaged target BusyBox commands under qemu."""
+
+import functools
+import gzip
+import hashlib
+import http.server
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[4]
+FILES = ROOT / "meta-solovox/recipes-core/albox-upgrade/files"
+COMMON = ROOT / "meta-solovox/recipes-core/albox-common-writer/files"
+UPGRADE = FILES / "albox-upgrade"
+LIB = COMMON / "albox-writer-lib.sh"
+STREAM_SRC = COMMON / "albox-flash-stream.c"
+INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
+SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T586-target-upgrade")
+
+IMAGE_SIZE = 4 * 1024 * 1024
+BLOCK = 4096
+RANGES = ((0, 0), (128, 128), (900, 900))
+CID = "1234567890abcdef1234567890abcdef"
+OTHER_CID = "fedcba0987654321fedcba0987654321"
+BOOT_UUID = "b0070000-0000-4000-8000-000000000001"
+A_UUID = "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"
+B_UUID = "b0000000-0000-4000-8000-000000000002"
+DATA_UUID = "d0000000-0000-4000-8000-000000000004"
+STAMP = "20261201020000"
+BOOT_BYTES = 134217728
+SLOT_BYTES = 2147483648
+DATA_BYTES = 268435456
+COMMANDS = (
+    "awk", "cat", "cmp", "cp", "dd", "grep", "gunzip", "mkdir", "mv",
+    "od", "readlink", "rm", "sed", "sha256sum", "sync", "tr", "wget",
+)
+
+SELECTOR = """DEFAULT bsp-{active}
+TIMEOUT 30
+
+LABEL bsp-A
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+  APPEND root=PARTUUID=abcd1234-02 rw rootfstype=ext4 rootwait console=ttyS0,115200
+
+LABEL bsp-B
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+  APPEND root=PARTUUID=abcd1234-03 rw rootfstype=ext4 rootwait console=ttyS0,115200
+"""
+
+
+def write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content.encode() if isinstance(content, str) else content)
+
+
+def block_bytes(first):
+    return ("T586-BLOCK-%04d-" % first).encode().ljust(BLOCK, b"t")
+
+
+def bmap_text(checksums):
+    zeros = "0" * 64
+    lines = "".join(
+        '    <Range chksum="%s"> %d-%d </Range>\n' % (checksums[index], first, last)
+        for index, (first, last) in enumerate(RANGES)
+    )
+    body = (
+        '<?xml version="1.0" ?>\n'
+        '<bmap version="2.0">\n'
+        "  <ImageSize> %d </ImageSize>\n" % IMAGE_SIZE
+        + "  <BlockSize> %d </BlockSize>\n" % BLOCK
+        + "  <BlocksCount> %d </BlocksCount>\n" % (IMAGE_SIZE // BLOCK)
+        + "  <MappedBlocksCount> %d </MappedBlocksCount>\n" % len(RANGES)
+        + "  <ChecksumType> sha256 </ChecksumType>\n"
+        + "  <BmapFileChecksum> %s </BmapFileChecksum>\n" % zeros
+        + "  <BlockMap>\n" + lines + "  </BlockMap>\n</bmap>\n"
+    )
+    return body.replace(zeros, hashlib.sha256(body.encode()).hexdigest(), 1)
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+
+class QuietServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        return
+
+
+class TargetUpgradeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+        cls.aarch64_gcc = shutil.which("aarch64-linux-gnu-gcc")
+        missing = []
+        if not cls.qemu:
+            missing.append("qemu-aarch64")
+        if not cls.aarch64_gcc:
+            missing.append("aarch64-linux-gnu-gcc")
+        if not INITRAMFS.is_file():
+            missing.append("built initramfs %s" % INITRAMFS)
+        if missing:
+            message = "missing target prerequisites: %s" % ", ".join(missing)
+            if os.environ.get("ALBOX_REQUIRE_TARGET_BUSYBOX") == "1":
+                raise AssertionError(message)
+            raise unittest.SkipTest(message)
+
+        shutil.rmtree(SCRATCH, ignore_errors=True)
+        SCRATCH.mkdir(parents=True)
+        cls.root = SCRATCH / "root"
+        cls.root.mkdir()
+        archive = gzip.open(INITRAMFS, "rb").read()
+        extract = subprocess.run(
+            ["cpio", "-idmu", "--quiet", "--no-absolute-filenames",
+             "bin/*", "sbin/*", "usr/*", "lib/*"],
+            input=archive, cwd=cls.root, capture_output=True,
+        )
+        assert extract.returncode == 0, extract.stderr.decode(errors="replace")
+        entries = set(subprocess.run(
+            ["cpio", "-it"], input=archive, capture_output=True, check=True
+        ).stdout.decode(errors="replace").splitlines())
+
+        def resolve(command):
+            for directory in ("bin", "sbin", "usr/bin", "usr/sbin"):
+                name = "%s/%s" % (directory, command)
+                if name not in entries:
+                    continue
+                path = cls.root / name
+                target = os.readlink(path) if path.is_symlink() else ""
+                if target.endswith("busybox.nosuid"):
+                    return cls.root / "bin/busybox.nosuid", command
+                if target.startswith("/"):
+                    return cls.root / target.lstrip("/"), None
+                return path.resolve(), None
+            raise AssertionError("packaged command missing from initramfs: %s" % command)
+
+        cls.busybox = cls.root / "bin/busybox.nosuid"
+        cls.stream_bin = SCRATCH / "albox-flash-stream"
+        subprocess.run(
+            [cls.aarch64_gcc, "-O2", "-static", "-Wall", "-Wextra", "-Werror",
+             str(STREAM_SRC), "-o", str(cls.stream_bin)],
+            check=True,
+        )
+        cls.wrappers = SCRATCH / "wrappers"
+        cls.wrappers.mkdir()
+        for command in COMMANDS:
+            executable, applet = resolve(command)
+            args = "%s -L %s %s" % (cls.qemu, cls.root, executable)
+            if applet:
+                args += " " + applet
+            wrapper = cls.wrappers / command
+            write(wrapper, "#!/bin/sh\nexec %s \"$@\"\n" % args)
+            wrapper.chmod(0o755)
+
+        payload = bytearray(IMAGE_SIZE)
+        checksums = []
+        for first, last in RANGES:
+            data = block_bytes(first) * (last - first + 1)
+            payload[first * BLOCK:(last + 1) * BLOCK] = data
+            checksums.append(hashlib.sha256(data).hexdigest())
+        cls.mapped_bytes = len(RANGES) * BLOCK
+        cls.serve_root = SCRATCH / "serve"
+        cls.serve_root.mkdir()
+        with gzip.open(cls.serve_root / "image.gz", "wb") as out:
+            out.write(payload)
+        (cls.serve_root / "image.rootfs.bmap").write_text(bmap_text(checksums))
+        cls.server = QuietServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(cls.serve_root)))
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d/" % cls.server.server_address[1]
+        cls.urls = {
+            "A": base + "albox-image-graphics-solovox-z8pro-duo-rootfs-A-%s.rootfs.gz" % STAMP,
+            "B": base + "albox-image-graphics-solovox-z8pro-duo-rootfs-B-%s.rootfs.gz" % STAMP,
+            "single": base + "albox-image-graphics-solovox-z8pro-single-%s.rootfs.gz" % STAMP,
+        }
+        for slot in ("A", "B"):
+            (cls.serve_root / cls.urls[slot].rsplit("/", 1)[1]).write_bytes(
+                (cls.serve_root / "image.gz").read_bytes()
+            )
+        (cls.serve_root / cls.urls["single"].rsplit("/", 1)[1]).write_bytes(
+            (cls.serve_root / "image.gz").read_bytes()
+        )
+        for slot in ("A", "B"):
+            name = cls.urls[slot].rsplit("/", 1)[1].replace(".rootfs.gz", ".rootfs.bmap")
+            (cls.serve_root / name).write_text(bmap_text(checksums))
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "server"):
+            cls.server.shutdown()
+        shutil.rmtree(SCRATCH, ignore_errors=True)
+
+    def make_case(self, name, active="A", url=None, fail_selector=False, late_mount=None):
+        case = SCRATCH / name
+        shutil.rmtree(case, ignore_errors=True)
+        for directory in (
+            case / "bin", case / "work", case / "active/etc", case / "inactive/etc",
+            case / "inactive/boot/dtbs/allwinner", case / "p1/extlinux",
+            case / "p1/boot/vmlinuz", case / "p1/boot/dtbs/allwinner",
+            case / "sys/block/mmcblk0/device", case / "sys/block/mmcblk1/device",
+            case / "sys/block/mmcblk0/mmcblk0p1", case / "sys/block/mmcblk0/mmcblk0p2",
+            case / "sys/block/mmcblk0/mmcblk0p3", case / "sys/block/mmcblk0/mmcblk0p4",
+            case / "dev",
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, case, ignore_errors=True)
+
+        inactive = "B" if active == "A" else "A"
+        root_part = "2" if active == "A" else "3"
+        inactive_part = "3" if active == "A" else "2"
+        with open(case / "dev/mmcblk0", "wb") as disk:
+            disk.truncate(8192)
+            disk.seek(440)
+            disk.write(bytes((0x34, 0x12, 0xCD, 0xAB)))
+        for part in ("p1", "p2", "p3", "p4"):
+            with open(case / ("dev/mmcblk0" + part), "wb") as target:
+                target.truncate(8192)
+        for path, content in (
+            (case / "sys/block/mmcblk0/device/cid", CID + "\n"),
+            (case / "sys/block/mmcblk1/device/cid", OTHER_CID + "\n"),
+            (case / "active/etc/albox-rootfs-layout", "duo\n"),
+            (case / "active/etc/albox-build", STAMP + "\n"),
+            (case / "inactive/etc/albox-rootfs-layout", "duo\n"),
+            (case / "inactive/etc/albox-build", STAMP + "\n"),
+            (case / "inactive/etc/fstab", "PARTUUID=abcd1234-0%s / ext4 ro 0 1\n" % inactive_part),
+            (case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive),
+            (case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive),
+            (case / "p1/extlinux/extlinux.conf", SELECTOR.format(active=active)),
+            (case / "p1/boot/vmlinuz/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active),
+            (case / "p1/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % active),
+            (case / "proc/mounts", "LABEL=rootfs / ext4 rw 0 0\n"),
+        ):
+            write(path, content)
+
+        wrappers = {
+            "findmnt": """#!/bin/sh
+printf 'findmnt %s\\n' "$*" >> "$ALBOX_TRACE"
+[ "$*" = "-no SOURCE /" ] || exit 1
+printf '/dev/mmcblk0p%s\\n' "$T586_ROOT_PART"
+""",
+            "blkid": """#!/bin/sh
+printf 'blkid %s\\n' "$*" >> "$ALBOX_TRACE"
+target=
+want_key=0
+for arg in "$@"; do
+  [ "$want_key" = 0 ] || { key=$arg; want_key=0; continue; }
+  [ "$arg" = -s ] && want_key=1
+  case "$arg" in *mmcblk*p[1-4]) target=${arg##*/} ;; esac
+done
+case "$key:$target" in
+  PARTUUID:mmcblk0p1) printf 'abcd1234-01\\n' ;;
+  PARTUUID:mmcblk0p2) printf 'abcd1234-02\\n' ;;
+  PARTUUID:mmcblk0p3) printf 'abcd1234-03\\n' ;;
+  PARTUUID:mmcblk0p4) printf 'abcd1234-04\\n' ;;
+  LABEL:mmcblk0p1) printf 'boot\\n' ;;
+  LABEL:mmcblk0p2) printf 'rootfs-A\\n' ;;
+  LABEL:mmcblk0p3) printf 'rootfs-B\\n' ;;
+  LABEL:mmcblk0p4) printf 'data\\n' ;;
+  UUID:mmcblk0p1) printf '%s\\n' "$T586_BOOT_UUID" ;;
+  UUID:mmcblk0p2) printf '%s\\n' "$T586_A_UUID" ;;
+  UUID:mmcblk0p3) printf '%s\\n' "$T586_B_UUID" ;;
+  UUID:mmcblk0p4) printf '%s\\n' "$T586_DATA_UUID" ;;
+esac
+exit 0
+""",
+            "blockdev": """#!/bin/sh
+printf 'blockdev %s\\n' "$*" >> "$ALBOX_TRACE"
+[ "$1" != --getsize64 ] || case "$*" in
+  *mmcblk0p1) printf '%s\\n' "$T586_BOOT_SIZE" ;;
+  *mmcblk0p2|*mmcblk0p3) printf '%s\\n' "$T586_SLOT_SIZE" ;;
+  *mmcblk0p4) printf '%s\\n' "$T586_DATA_SIZE" ;;
+  *) printf '%s\\n' "$T586_SLOT_SIZE" ;;
+esac
+exit 0
+""",
+            "mount": """#!/bin/sh
+printf 'mount %s\\n' "$*" >> "$ALBOX_TRACE"
+case "$*" in
+  *"-o rw"*)
+    printf '/dev/mmcblk0p1 %s ext4 rw 0 0\\n' "$ALBOX_P1_MNT" >> "$ALBOX_MOUNTS"
+    ;;
+  *"ro,noload"*)
+    printf '%s %s ext4 ro,noload 0 0\\n' "$ALBOX_DEV/mmcblk0p$T586_INACTIVE_PART" "$ALBOX_INACTIVE_MNT" >> "$ALBOX_MOUNTS"
+    [ -z "${T586_LATE_MOUNT:-}" ] || printf '%s /mnt/late ext4 ro 0 0\\n' "$T586_LATE_MOUNT" >> "$ALBOX_MOUNTS"
+    [ -z "${T586_MOUNT_LINES:-}" ] || printf '%s\\n' "$T586_MOUNT_LINES" >> "$ALBOX_MOUNTS"
+    ;;
+esac
+exit 0
+""",
+            "umount": """#!/bin/sh
+printf 'umount %s\\n' "$*" >> "$ALBOX_TRACE"
+for target in "$@"; do
+  case "$target" in
+    */*) grep -v " $target " "$ALBOX_MOUNTS" > "$ALBOX_MOUNTS.new" && mv "$ALBOX_MOUNTS.new" "$ALBOX_MOUNTS" ;;
+  esac
+done
+exit 0
+""",
+            "reboot": """#!/bin/sh
+printf 'reboot %s\\n' "$*" >> "$ALBOX_TRACE"
+exit 0
+""",
+            "albox-flash-stream": """#!/bin/sh
+printf 'target-writer %%s\\n' "$*" >> "$ALBOX_TRACE"
+exec %s -L %s %s "$@"
+""" % (self.qemu, self.root, self.stream_bin),
+            "mv": """#!/bin/sh
+printf 'mv %%s\\n' "$*" >> "$ALBOX_TRACE"
+[ "${T586_FAIL_SELECTOR_MV:-0}" = 0 ] || case "$*" in
+  *extlinux.conf*) exit 1 ;;
+esac
+exec %s -L %s %s mv "$@"
+""" % (self.qemu, self.root, self.busybox),
+        }
+        for name, body in wrappers.items():
+            wrapper = case / "bin" / name
+            write(wrapper, body)
+            wrapper.chmod(0o755)
+
+        env = os.environ.copy()
+        env.update({
+            "PATH": "%s:%s:/usr/bin:/bin" % (case / "bin", self.wrappers),
+            "ALBOX_TRACE": str(case / "trace"),
+            "ALBOX_LIB": str(LIB),
+            "ALBOX_STREAM_HELPER": str(case / "bin/albox-flash-stream"),
+            "ALBOX_SYSFS": str(case / "sys"),
+            "ALBOX_PROC": str(case / "proc"),
+            "ALBOX_DEV": str(case / "dev"),
+            "ALBOX_MOUNTS": str(case / "proc/mounts"),
+            "ALBOX_ACTIVE_ETC": str(case / "active/etc"),
+            "ALBOX_LAYOUT_FILE": str(case / "active/etc/albox-rootfs-layout"),
+            "ALBOX_INACTIVE_MNT": str(case / "inactive"),
+            "ALBOX_P1_MNT": str(case / "p1"),
+            "ALBOX_TMP": str(case / "work"),
+            "ALBOX_IMAGE_SIZE": str(IMAGE_SIZE),
+            "ALBOX_SLOT_SIZE_FILE": str(case / "no-slot-size"),
+            "ALBOX_PROGRESS_INTERVAL": "0.1",
+            "T586_ROOT_PART": root_part,
+            "T586_INACTIVE_PART": inactive_part,
+            "T586_BOOT_UUID": BOOT_UUID,
+            "T586_A_UUID": A_UUID,
+            "T586_B_UUID": B_UUID,
+            "T586_DATA_UUID": DATA_UUID,
+            "T586_BOOT_SIZE": str(BOOT_BYTES),
+            "T586_SLOT_SIZE": str(SLOT_BYTES),
+            "T586_DATA_SIZE": str(DATA_BYTES),
+            "T586_LATE_MOUNT": late_mount or "",
+            "T586_MOUNT_LINES": "",
+            "T586_FAIL_SELECTOR_MV": "1" if fail_selector else "0",
+        })
+        return {
+            "case": case, "env": env, "active": active, "inactive": inactive,
+            "url": url or self.urls[inactive], "selector": case / "p1/extlinux/extlinux.conf",
+            "active_dev": case / ("dev/mmcblk0p" + root_part),
+            "data_dev": case / "dev/mmcblk0p4",
+        }
+
+    def run_upgrade(self, fixture, timeout=120):
+        proc = subprocess.Popen(
+            [self.qemu, "-L", str(self.root), str(self.busybox), "sh", str(UPGRADE), fixture["url"]],
+            cwd=str(self.root), env=fixture["env"], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+            raise AssertionError("target upgrade timed out: %s" % (stdout + stderr))
+        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+    def trace(self, fixture):
+        path = fixture["case"] / "trace"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def state(self, fixture):
+        return {
+            "selector": fixture["selector"].read_bytes(),
+            "active": fixture["active_dev"].read_bytes(),
+            "data": fixture["data_dev"].read_bytes(),
+        }
+
+    def test_target_busybox_upgrade_selects_inactive_slot(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case("target-upgrade-" + active, active=active)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
+                self.assertIn("REBOOT-REQUEST", output)
+                selector = fixture["selector"].read_text()
+                self.assertTrue(selector.startswith("DEFAULT bsp-%s\n" % fixture["inactive"]), selector)
+                staged = fixture["case"] / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))
+                self.assertEqual(
+                    (staged / "vmlinuz-6.18.53-ophub").read_bytes(),
+                    ("kernel-%s\n" % fixture["inactive"]).encode(),
+                )
+                lines = "\n".join(self.trace(fixture))
+                self.assertIn("target-writer ", lines)
+                self.assertIn("findmnt -no SOURCE /", lines)
+                self.assertIn("reboot ", lines)
+                self.assertEqual(self.state(fixture)["active"], before["active"])
+                self.assertEqual(self.state(fixture)["data"], before["data"])
+        print("TARGET-UPGRADE A->B/B->A: qemu BusyBox, compiled writer, DEFAULT inactive, reboot after success")
+
+    def test_target_busybox_rejects_wrong_layout_payload_and_slot(self):
+        scenarios = (
+            ("wrong-layout", {"url": self.urls["single"]}, "non-duo URL"),
+            ("wrong-slot", {"url": self.urls["A"]}, "does not match inactive slot"),
+        )
+        for name, options, message in scenarios:
+            with self.subTest(name=name):
+                fixture = self.make_case("target-refuse-" + name, **options)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertRegex(output, message)
+                self.assertNotIn("target-writer ", "\n".join(self.trace(fixture)))
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertEqual(self.state(fixture), before)
+        print("TARGET-UPGRADE refusals: wrong layout and slot rejected before writer under qemu")
+
+    def test_target_busybox_selection_fault_leaves_selector_and_protected_bytes(self):
+        fixture = self.make_case("target-select-fault", fail_selector=True)
+        before = self.state(fixture)
+        result = self.run_upgrade(fixture)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("selector rename failed", output)
+        self.assertNotIn("REBOOT-REQUEST", output)
+        self.assertNotIn("UPGRADE-OK", output)
+        self.assertEqual(self.state(fixture), before)
+        print("TARGET-UPGRADE selection fault: qemu BusyBox leaves selector, active slot and p4 unchanged")
+
+    def test_target_busybox_final_preflight_sees_own_mount_and_external_mount(self):
+        fixture = self.make_case("target-late-mount", late_mount="PARTUUID=abcd1234-03")
+        before = self.state(fixture)
+        result = self.run_upgrade(fixture)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("inactive slot is mounted", output)
+        self.assertNotIn("REBOOT-REQUEST", output)
+        self.assertEqual(self.state(fixture), before)
+        self.assertIn("mount -t ext4 -o ro,noload", "\n".join(self.trace(fixture)))
+        mounts = (fixture["case"] / "proc/mounts").read_text()
+        self.assertIn("PARTUUID=abcd1234-03", mounts)
+        print("TARGET-UPGRADE preflight: owned ro,noload mount allowed, late external mount rejected")
+
+    def test_target_busybox_rejects_foreign_same_basename_source_at_inactive_path(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case("target-foreign-basename-" + active, active=active)
+                inactive = fixture["case"] / ("dev/mmcblk0p%s" % ("3" if active == "A" else "2"))
+                foreign = fixture["case"] / "foreign" / inactive.name
+                write(foreign, b"FOREIGN-DEVICE")
+                self.assertEqual(foreign.name, inactive.name)
+                self.assertNotEqual(os.path.realpath(foreign), os.path.realpath(inactive))
+                fixture["env"]["T586_MOUNT_LINES"] = "%s %s ext4 ro,noload 0 0" % (
+                    foreign, fixture["env"]["ALBOX_INACTIVE_MNT"])
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("inactive slot is mounted", output)
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+                self.assertEqual(self.state(fixture), before)
+        print("TARGET-UPGRADE foreign same-basename ro,noload source rejected for A and B under qemu")
+
+
+if __name__ == "__main__":
+    unittest.main()
