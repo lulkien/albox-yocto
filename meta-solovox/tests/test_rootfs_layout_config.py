@@ -10,6 +10,7 @@ LAYOUT_INC = ROOT / "meta-solovox/conf/machine/include/solovox-rootfs-layout.inc
 SINGLE_WKS = ROOT / "meta-solovox/wic/solovox-z8pro-single.wks.in"
 DUO_WKS = ROOT / "meta-solovox/wic/solovox-z8pro-duo.wks.in"
 LAYOUT_CLASS = ROOT / "meta-solovox/classes/solovox-layout-image.bbclass"
+WIC_CLASS = ROOT / "poky/meta/classes-recipe/image_types_wic.bbclass"
 P1_CLASS = ROOT / "meta-solovox/classes/solovox-p1-image.bbclass"
 INITRAMFS = ROOT / "meta-solovox/recipes-core/images/albox-flash-initramfs.bb"
 LIB = ROOT / "meta-solovox/recipes-core/flash-mode/files/albox-flash-lib.sh"
@@ -23,6 +24,19 @@ def variable(name, text):
     if not match:
         raise AssertionError("missing variable %s" % name)
     return match.group(1)
+
+
+def check_wicvars(layout_inc, wic_class):
+    assert not re.search(r'^WICVARS\s*(?:\+=|=|\?=|=+)', layout_inc, re.M), \
+        "WICVARS immediate assignment drops the Poky default"
+    append = re.search(r'^WICVARS:append\s*=\s*"([^"]*)"', layout_inc, re.M)
+    assert append, "missing WICVARS:append in layout include"
+    default = re.search(r'^WICVARS\s*\?=\s*"([^"]*)"', wic_class, re.M)
+    assert default, "missing WICVARS ?= in Poky wic class"
+    assert "RECIPE_SYSROOT_NATIVE" in default.group(1).split(), default.group(0)
+    for name in ("ALBOX_ROOTFS_LAYOUT", "ALBOX_SLOT_SIZE_MIB", "ALBOX_SLOT_SIZE_BYTES"):
+        assert name in append.group(1).split(), name
+    print("WICVARS default+append: RECIPE_SYSROOT_NATIVE + 3 ALBOX names")
 
 
 def main():
@@ -42,7 +56,7 @@ def main():
 
     wks_template = variable("WKS_FILE", machine)
     assert wks_template == "solovox-z8pro-${ALBOX_ROOTFS_LAYOUT}.wks.in", wks_template
-    assert "ALBOX_SLOT_SIZE_MIB" in variable("WICVARS", layout_inc)
+    check_wicvars(layout_inc, WIC_CLASS.read_text())
     assert "wic.bmap" in variable("IMAGE_FSTYPES", machine)
 
     templates = {"single": SINGLE_WKS, "duo": DUO_WKS}
