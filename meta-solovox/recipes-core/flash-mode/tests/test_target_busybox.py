@@ -1,0 +1,583 @@
+"""Run the real flash writer with the target BusyBox from the built initramfs.
+
+Every child command is dispatched to the packaged aarch64 executable through
+qemu-aarch64; host binaries are never used for the writer pipeline. The p1
+fixture is a sparse file capped at the image size by RLIMIT_FSIZE, which gives
+the same write boundary as the p1 partition node without needing root.
+"""
+
+import gzip
+import hashlib
+import http.server
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[4]
+TESTS = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS))
+import test_flash_mode as c2  # noqa: E402
+
+FILES = ROOT / "meta-solovox/recipes-core/flash-mode/files"
+LIB = FILES / "albox-flash-lib.sh"
+WRITER = FILES / "albox-flash-writer.sh"
+INIT = FILES / "init"
+INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
+SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T575-target-test")
+
+IMAGE_SIZE = 4 * 1024 * 1024
+BLOCK_SIZE = 4096
+BLOCKS = IMAGE_SIZE // BLOCK_SIZE
+RANGES = ((0, 0), (128, 128), (900, 900))
+MARKERS = ((0, b"BOOT-BLOCK"), (128, b"DATA-BLOCK"), (900, b"TAIL-BLOCK"))
+STAMP = "20261201000000"
+FULL_NAME = "target-%s.rootfs.gz" % STAMP
+BMAP_NAME = FULL_NAME.replace(".rootfs.gz", ".rootfs.bmap")
+COMMANDS = (
+    "awk", "blockdev", "blkid", "cat", "cmp", "cp", "dd", "grep", "gunzip",
+    "head", "mkdir", "mkfifo", "mount", "mv", "readlink", "reboot", "rm",
+    "sed", "sha256sum", "sleep", "sync", "tee", "tr", "udhcpc", "umount",
+    "wc", "wget",
+)
+OPTION_TABLE = {
+    "awk": ("-v",),
+    "blkid": ("-p", "-s", "-o", "value"),
+    "blockdev": ("--flushbufs", "--getsize64"),
+    "cat": (),
+    "cmp": ("-s",),
+    "cp": (),
+    "dd": ("bs=", "count=", "if=", "of=", "skip="),
+    "grep": ("-c", "-q", "-E", "-Eq"),
+    "gunzip": ("-c",),
+    "head": ("-n",),
+    "mkdir": ("-p",),
+    "mkfifo": (),
+    "mount": ("-t", "-o"),
+    "mv": (),
+    "readlink": ("-f",),
+    "reboot": (),
+    "rm": ("-f",),
+    "sed": ("-n", "-e"),
+    "sha256sum": (),
+    "sleep": (),
+    "sync": (),
+    "tee": (),
+    "tr": ("-d",),
+    "udhcpc": ("-i", "-n", "-q", "-t"),
+    "umount": (),
+    "wc": ("-c",),
+    "wget": ("-q", "-O", "-O-", "-T"),
+}
+FORBIDDEN = ("head -c", "iflag=", "oflag=", "conv=")
+
+
+def parse_report(output):
+    values = {}
+    for line in output.splitlines():
+        if "=" in line and line.split("=", 1)[0] in ("WRITE_RC", "STEP", "DETAIL", "PIPELINE_DETAIL", "VERIFY_RC"):
+            key, value = line.split("=", 1)
+            values[key] = value
+    return values
+
+
+def target_bmap(ranges, checksums):
+    zeros = "0" * 64
+    lines = "".join(
+        '    <Range chksum="%s"> %d-%d </Range>\n' % (checksums[i], first, last)
+        for i, (first, last) in enumerate(ranges)
+    )
+    count = sum(last - first + 1 for first, last in ranges)
+    body = (
+        '<?xml version="1.0" ?>\n'
+        '<bmap version="2.0">\n'
+        "  <ImageSize> %d </ImageSize>\n" % IMAGE_SIZE
+        + "  <BlockSize> %d </BlockSize>\n" % BLOCK_SIZE
+        + "  <BlocksCount> %d </BlocksCount>\n" % BLOCKS
+        + "  <MappedBlocksCount> %d </MappedBlocksCount>\n" % count
+        + "  <ChecksumType> sha256 </ChecksumType>\n"
+        + "  <BmapFileChecksum> %s </BmapFileChecksum>\n" % zeros
+        + "  <BlockMap>\n" + lines + "  </BlockMap>\n</bmap>\n"
+    )
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    return body.replace(zeros, digest, 1)
+
+
+def driver_script(path, url, p1, work, verify_bmap=None):
+    lines = [
+        "#!/bin/sh",
+        "set -u",
+        'ALBOX_IMAGE_SIZE=%d' % IMAGE_SIZE,
+        'export ALBOX_IMAGE_SIZE',
+        'ALBOX_LIB=%s' % c2_shlex(str(LIB)),
+        '. "$ALBOX_LIB"',
+        '. %s' % c2_shlex(str(WRITER)),
+    ]
+    if verify_bmap is None:
+        lines += [
+            'write_p1 %s %s %s' % (c2_shlex(url), c2_shlex(str(p1)), c2_shlex(str(work))),
+            'printf "WRITE_RC=%s\\n" "$?"',
+            'printf "PIPELINE_DETAIL=%%s\\n" "$(pipeline_detail %s)"' % c2_shlex(str(work)),
+        ]
+    else:
+        lines += [
+            'RANGES=%s' % c2_shlex(str(work / "verify.ranges")),
+            'bmap_ranges_file %s "$RANGES" || exit 1' % c2_shlex(str(verify_bmap)),
+            'verify_p1 %s "$RANGES" %s' % (c2_shlex(str(p1)), c2_shlex(str(work))),
+            'printf "VERIFY_RC=%s\\n" "$?"',
+        ]
+    lines += [
+        '[ ! -f %s ] || printf "STEP=%%s\\n" "$(cat %s)"' % (c2_shlex(str(work / "write.step")), c2_shlex(str(work / "write.step"))),
+        '[ ! -f %s ] || printf "DETAIL=%%s\\n" "$(cat %s)"' % (c2_shlex(str(work / "write.detail")), c2_shlex(str(work / "write.detail"))),
+        "exit 0",
+    ]
+    path.write_text("\n".join(lines) + "\n")
+    path.chmod(0o755)
+
+
+def c2_shlex(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+
+class QuietServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        return
+
+
+class TargetBusyBoxTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+        missing = []
+        if not cls.qemu:
+            missing.append("qemu-aarch64")
+        if not INITRAMFS.is_file():
+            missing.append("built initramfs %s" % INITRAMFS)
+        if missing:
+            message = "missing target prerequisites: %s" % ", ".join(missing)
+            if os.environ.get("ALBOX_REQUIRE_TARGET_BUSYBOX") == "1":
+                raise AssertionError(message)
+            raise unittest.SkipTest(message)
+
+        shutil.rmtree(SCRATCH, ignore_errors=True)
+        SCRATCH.mkdir(parents=True)
+        cls.root = SCRATCH / "root"
+        cls.root.mkdir()
+        with gzip.open(INITRAMFS, "rb") as source:
+            archive = source.read()
+        extract = subprocess.run(
+            ["cpio", "-idmu", "--quiet", "--no-absolute-filenames",
+             "bin/*", "sbin/*", "usr/*", "lib/*", "etc/*"],
+            input=archive, cwd=cls.root, capture_output=True,
+        )
+        assert extract.returncode == 0, extract.stderr.decode(errors="replace")
+        listing = subprocess.run(["cpio", "-it"], input=archive, capture_output=True, check=True)
+        entries = set(listing.stdout.decode(errors="replace").splitlines())
+
+        def resolve(command):
+            for directory in ("bin", "sbin", "usr/bin", "usr/sbin"):
+                name = "%s/%s" % (directory, command)
+                if name not in entries:
+                    continue
+                path = cls.root / name
+                target = os.readlink(path) if path.is_symlink() else ""
+                if target.endswith("busybox.nosuid"):
+                    return cls.root / "bin/busybox.nosuid", command
+                if target.startswith("/"):
+                    return cls.root / target.lstrip("/"), None
+                return path.resolve(), None
+            raise AssertionError("packaged command missing from cpio: %s" % command)
+
+        cls.command_map = {command: resolve(command) for command in COMMANDS}
+        cls.wrappers = SCRATCH / "bin"
+        cls.wrappers.mkdir()
+        for command, (executable, applet) in cls.command_map.items():
+            body = ["#!/bin/sh"]
+            if command == "dd":
+                body.append('[ "${T575_FAIL_DD:-0}" = 1 ] && exit 1')
+                body.append("ulimit -f %d" % (IMAGE_SIZE // 512))
+            if command == "wc":
+                body.append('[ "${T575_FAIL_WC:-0}" = 1 ] && exit 1')
+            if command == "sync":
+                body.append('[ "${T575_FAIL_WRITER_SYNC:-0}" = 1 ] && exit 1')
+            if command == "blockdev":
+                body.append('[ "$1" = --flushbufs ] || exec %s -L %s %s %s "$@"' % (
+                    cls.qemu, cls.root, executable, applet or ""))
+                body.append('[ "${T575_FAIL_FLUSH:-0}" = 0 ] || exit 1')
+                body.append("exit 0")
+            if command == "wget":
+                body.append('if [ "${T575_THROTTLE:-0}" = 1 ]; then')
+                body.append("  %s -L %s %s %s \"$@\" | /usr/bin/python3 %s \"$T575_THROTTLE_LOG\"" % (
+                    cls.qemu, cls.root, executable, applet or "", SCRATCH / "throttle.py"))
+                body.append("  exit 0")
+                body.append("fi")
+            if command == "gunzip":
+                body.append('if [ "${T575_PARTIAL_DD:-0}" = 1 ]; then')
+                body.append("  %s -L %s %s %s \"$@\" | /usr/bin/python3 %s \"$T575_THROTTLE_LOG\"" % (
+                    cls.qemu, cls.root, executable, applet or "", SCRATCH / "throttle.py"))
+                body.append("  exit 0")
+                body.append("fi")
+            args = "%s -L %s %s" % (cls.qemu, cls.root, executable)
+            if applet:
+                args += " " + applet
+            body.append("exec %s \"$@\"" % args)
+            wrapper = cls.wrappers / command
+            wrapper.write_text("\n".join(body) + "\n")
+            wrapper.chmod(0o755)
+
+        (SCRATCH / "throttle.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, signal, sys, time\n"
+            "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n"
+            "delivered = 0\n"
+            "with open(sys.argv[1], 'w') as log:\n"
+            "    while True:\n"
+            "        chunk = sys.stdin.buffer.read(1024 if delivered < 65536 else 1 << 20)\n"
+            "        if not chunk:\n"
+            "            break\n"
+            "        view = memoryview(chunk)\n"
+            "        while view:\n"
+            "            try:\n"
+            "                view = view[os.write(1, view):]\n"
+            "            except BrokenPipeError:\n"
+            "                log.write(str(delivered))\n"
+            "                sys.exit(0)\n"
+            "        delivered += len(chunk)\n"
+            "        if delivered <= 65536:\n"
+            "            time.sleep(0.01)\n"
+            "    log.write(str(delivered))\n"
+        )
+
+        cls.image = SCRATCH / "image.bin"
+        with open(cls.image, "wb") as target:
+            target.truncate(IMAGE_SIZE)
+        with open(cls.image, "r+b") as target:
+            for first, data in MARKERS:
+                target.seek(first * BLOCK_SIZE)
+                target.write(data)
+        cls.image_hash = c2.sha256_file(cls.image)
+        sums = [c2.sha256_range(cls.image, first, last) for first, last in RANGES]
+        bmap = target_bmap(RANGES, sums)
+        cls.bad_bmap = target_bmap(RANGES, ["b" * 64] + sums[1:])
+        cls.serve_root = SCRATCH / "serve"
+        cls.serve_root.mkdir()
+        (cls.serve_root / BMAP_NAME).write_text(bmap)
+        with gzip.open(cls.serve_root / FULL_NAME, "wb") as out:
+            with open(cls.image, "rb") as source:
+                for chunk in iter(lambda: source.read(1 << 20), b""):
+                    out.write(chunk)
+        truncated_name = "truncated-%s.rootfs.gz" % STAMP
+        with gzip.open(cls.serve_root / truncated_name, "wb") as out:
+            with open(cls.image, "rb") as source:
+                out.write(source.read(100 * BLOCK_SIZE))
+        overlong_name = "overlong-%s.rootfs.gz" % STAMP
+        with gzip.open(cls.serve_root / overlong_name, "wb") as out:
+            with open(cls.image, "rb") as source:
+                for chunk in iter(lambda: source.read(1 << 20), b""):
+                    out.write(chunk)
+            out.write(b"OVERLONG-BYTES")
+        tiny_name = "tiny-%s.rootfs.gz" % STAMP
+        (cls.serve_root / tiny_name).write_bytes(b"probe-bytes\n")
+        with gzip.open(SCRATCH / "probe-tiny.gz", "wb") as out:
+            out.write(b"x" * BLOCK_SIZE)
+        cls.server = QuietServer(("127.0.0.1", 0), functools_handler(cls.serve_root))
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base_url = "http://127.0.0.1:%d/" % cls.server.server_address[1]
+        cls.urls = {
+            "full": cls.base_url + FULL_NAME,
+            "truncated": cls.base_url + truncated_name,
+            "overlong": cls.base_url + overlong_name,
+            "tiny": cls.base_url + tiny_name,
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "server"):
+            cls.server.shutdown()
+        shutil.rmtree(SCRATCH, ignore_errors=True)
+
+    def make_case(self, name, stream="full", throttle=False, partial_dd=False, fail_dd=False, fail_wc=False, fail_sync=False, fail_flush=False):
+        case = SCRATCH / name
+        shutil.rmtree(case, ignore_errors=True)
+        case.mkdir()
+        self.addCleanup(shutil.rmtree, case, True)
+        work = case / "work"
+        work.mkdir()
+        p1 = case / "p1.bin"
+        with open(p1, "wb") as target:
+            target.truncate(IMAGE_SIZE)
+        env = os.environ.copy()
+        env.update({
+            "PATH": "%s:/usr/bin:/bin" % self.wrappers,
+            "ALBOX_LIB": str(LIB),
+            "ALBOX_WRITER": str(WRITER),
+            "T575_THROTTLE": "1" if throttle else "0",
+            "T575_PARTIAL_DD": "1" if partial_dd else "0",
+            "T575_FAIL_DD": "1" if fail_dd else "0",
+            "T575_FAIL_WC": "1" if fail_wc else "0",
+            "T575_THROTTLE_LOG": str(work / "throttled-bytes"),
+            "T575_FAIL_WRITER_SYNC": "1" if fail_sync else "0",
+            "T575_FAIL_FLUSH": "1" if fail_flush else "0",
+        })
+        driver = case / "driver.sh"
+        driver_script(driver, self.urls[stream], p1, work)
+        return {
+            "case": case, "p1": p1, "work": work, "driver": driver,
+            "env": env, "url": self.urls[stream],
+        }
+
+    def run_target(self, fixture, driver=None, timeout=120):
+        proc = subprocess.Popen(
+            [self.qemu, "-L", str(self.root), str(self.root / "bin/busybox.nosuid"),
+             "sh", str(driver or fixture["driver"])],
+            cwd=self.root, env=fixture["env"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+            raise AssertionError(
+                "target qemu timed out after %ds\n%s" % (timeout, stdout + stderr)
+            )
+        result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+        return result, stdout + stderr
+
+    def assert_p1_exact(self, fixture):
+        self.assertEqual(fixture["p1"].stat().st_size, IMAGE_SIZE)
+        self.assertEqual(c2.sha256_file(fixture["p1"]), self.image_hash)
+
+    def test_probed_target_options(self):
+        tiny = SCRATCH / "probe-tiny"
+        tiny_bytes = b"A" * (BLOCK_SIZE - 1) + b"\n" + b"B" * (BLOCK_SIZE - 1) + b"\n"
+        tiny.write_bytes(tiny_bytes)
+        dd_out = SCRATCH / "dd-probe-out"
+        dd_skip_out = SCRATCH / "dd-skip-out"
+        tee_out = SCRATCH / "tee-probe"
+        mkdir_dir = SCRATCH / "probe-dir/sub"
+        cp_out = SCRATCH / "probe-cp"
+        mv_out = SCRATCH / "probe-mv"
+        cases = (
+            ("dd", "if= of= bs=4096 count=1", ["dd", "if=%s" % tiny, "of=%s" % dd_out, "bs=4096", "count=1"], None),
+            ("dd", "if= of= bs=4096 skip=1", ["dd", "if=%s" % tiny, "of=%s" % dd_skip_out, "bs=4096", "skip=1"], None),
+            ("wc", "-c", ["wc", "-c", str(tiny)], (str(len(tiny_bytes)),)),
+            ("tee", "(no option)", ["tee", str(tee_out)], ("xxx",)),
+            ("mkfifo", "(no option)", ["mkfifo", str(SCRATCH / "probe.fifo")], None),
+            ("sha256sum", "(no option)", ["sha256sum", str(tiny)], (hashlib.sha256(tiny_bytes).hexdigest(),)),
+            ("gunzip", "-c", ["gunzip", "-c", str(SCRATCH / "probe-tiny.gz")], ("x" * 16,)),
+            ("wget", "-q -O- -T", ["wget", "-q", "-T", "5", "-O-", self.urls["tiny"]], ("probe-bytes",)),
+            ("sync", "(no option)", ["sync"], None),
+            ("grep", "-c", ["grep", "-c", "^A", str(tiny)], ("1",)),
+            ("grep", "-q", ["grep", "-q", "^A", str(tiny)], None),
+            ("grep", "-E", ["grep", "-E", "^A", str(tiny)], ("A",)),
+            ("grep", "-Eq", ["grep", "-Eq", "^A", str(tiny)], None),
+            ("sed", "-n -e", ["sed", "-n", "-e", "1p", str(tiny)], ("A",)),
+            ("awk", "-v", ["awk", "-v", "x=1", "{print x}"], ("1",)),
+            ("tr", "-d", ["tr", "-d", "x"], None),
+            ("blkid", "-p -s -o", ["blkid", "--help"], ("-p", "-s", "-o")),
+            ("blockdev", "--flushbufs --getsize64", ["blockdev", "--help"], ("--flushbufs", "--getsize64")),
+            ("mount", "-t -o", ["mount", "-t", "ext4", "-o", "ro,noload", "/dev/null", str(SCRATCH / "no-mountpoint")], ("No such file or directory",)),
+            ("umount", "(no option)", ["umount", "--help"], ("Usage:",)),
+            ("udhcpc", "-i -n -q -t", ["udhcpc", "--help"], ("-i", "-n", "-fbqRB", "-t")),
+            ("cmp", "-s", ["cmp", "-s", str(tiny), str(tiny)], None),
+            ("readlink", "-f", ["readlink", "-f", str(tiny)], (str(tiny),)),
+            ("head", "-n", ["head", "-n", "1", str(tiny)], ("A",)),
+            ("mkdir", "-p", ["mkdir", "-p", str(mkdir_dir)], None),
+            ("cat", "(no option)", ["cat", str(SCRATCH / "probe-tiny")], ("A",)),
+            ("cp", "(no option)", ["cp", str(tiny), str(cp_out)], None),
+            ("mv", "(no option)", ["mv", str(cp_out), str(mv_out)], None),
+            ("rm", "-f", ["rm", "-f", str(mv_out)], None),
+            ("sleep", "(no option)", ["sleep", "0"], None),
+            ("reboot", "(no option)", ["reboot", "--help"], ("Usage:",)),
+        )
+        unsupported = []
+        for command, options, argv, expected_tokens in cases:
+            executable, applet = self.command_map[command]
+            args = [self.qemu, "-L", str(self.root), str(executable)]
+            if applet:
+                args.append(applet)
+            result = subprocess.run(args + argv[1:], cwd=self.root, input="xxx\n",
+                                    capture_output=True, text=True, timeout=30)
+            combined = result.stdout + result.stderr
+            print("TARGET %-10s %-28s rc=%s %s" % (
+                command, options, result.returncode,
+                combined.splitlines()[0][:80] if combined else ""))
+            if command == "mount":
+                if result.returncode == 0 or "unrecognized option" in combined or "Usage:" in combined:
+                    unsupported.append((command, options, "rc=%s %s" % (result.returncode, combined.strip())))
+                elif expected_tokens:
+                    for token in expected_tokens:
+                        if token not in combined:
+                            unsupported.append((command, options, "missing %r in output" % token))
+            elif result.returncode != 0:
+                unsupported.append((command, options, "rc=%s" % result.returncode))
+            elif expected_tokens:
+                for token in expected_tokens:
+                    if token not in combined:
+                        unsupported.append((command, options, "missing %r in output" % token))
+        self.assertEqual(unsupported, [], "unsupported target options: %s" % unsupported)
+        self.assertEqual(dd_out.read_bytes(), tiny_bytes[:BLOCK_SIZE], "small target dd count=1 output mismatch")
+        self.assertEqual(dd_skip_out.read_bytes(), tiny_bytes[BLOCK_SIZE:], "small target dd skip=1 output mismatch")
+        self.assertEqual(tee_out.read_bytes(), b"xxx\n", "target tee output mismatch")
+        head_c = subprocess.run(
+            [self.qemu, "-L", str(self.root), str(self.root / "bin/busybox.nosuid"),
+             "head", "-c", "2", str(tiny)], cwd=self.root, capture_output=True, text=True, timeout=30)
+        print("TARGET head -c (rejected as expected): rc=%s %s" % (
+            head_c.returncode, head_c.stderr.splitlines()[0] if head_c.stderr else "no diagnostic"))
+        self.assertNotEqual(head_c.returncode, 0)
+
+    def test_static_option_guard_rejects_target_unsupported_forms(self):
+        for name, text in (
+            ("writer", WRITER.read_text()), ("init", INIT.read_text()),
+            ("lib", LIB.read_text()),
+        ):
+            for forbidden in FORBIDDEN:
+                self.assertNotIn(forbidden, text, "%s contains %s" % (name, forbidden))
+        declared = set(OPTION_TABLE)
+        for name, text in (
+            ("writer", WRITER.read_text()), ("init", INIT.read_text()),
+            ("lib", LIB.read_text()),
+        ):
+            for number, line in enumerate(text.splitlines(), 1):
+                stripped = re.sub(r"'[^']*'|\"[^\"]*\"", "", line)
+                stripped = re.sub(r"#.*$", "", stripped).strip()
+                if not stripped:
+                    continue
+                for segment in re.split(r"\s*(?:\|\||&&|\||;|\$\(|\)|\{|\}|`)\s*", stripped):
+                    match = re.match(r"^(?:if|elif|while|then|else)?\s*!?\s*(\w+)\s+(.*)$", segment.strip())
+                    if not match or match.group(1) not in declared:
+                        continue
+                    command, rest = match.groups()
+                    for token in rest.split():
+                        if token in ("]]", "]"):
+                            break
+                        if token.startswith("-"):
+                            self.assertIn(
+                                token, OPTION_TABLE[command],
+                                "%s:%d %s %s is not in the probed target table" % (name, number, command, token),
+                            )
+                        elif command == "dd" and "=" in token:
+                            self.assertIn(
+                                token.split("=", 1)[0] + "=", OPTION_TABLE[command],
+                                "%s:%d %s %s is not in the probed target table" % (name, number, command, token),
+                            )
+        print("PASS static guard: writer/init/lib use only probed target options")
+
+    def test_target_writer_success_is_byte_exact(self):
+        fixture = self.make_case("target-success")
+        result, output = self.run_target(fixture)
+        report = parse_report(output)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(report.get("WRITE_RC"), "0", output)
+        self.assertNotIn("head: unrecognized option", output, output)
+        self.assertIn("stream_bytes=%d" % IMAGE_SIZE, report.get("PIPELINE_DETAIL", ""), output)
+        self.assert_p1_exact(fixture)
+        print("PASS target BusyBox success: byte-exact p1 stream_bytes=%d" % IMAGE_SIZE)
+
+    def test_target_fragmented_stream_succeeds(self):
+        fixture = self.make_case("target-fragmented", throttle=True)
+        result, output = self.run_target(fixture)
+        report = parse_report(output)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(report.get("WRITE_RC"), "0", output)
+        self.assert_p1_exact(fixture)
+        print("PASS target fragmented full stream: byte-exact p1 WRITE_RC=0")
+
+    def test_target_short_and_overlong_streams_fail_closed(self):
+        short = self.make_case("target-short", stream="truncated")
+        result, output = self.run_target(short)
+        report = parse_report(output)
+        self.assertEqual(report.get("WRITE_RC"), "1", output)
+        self.assertEqual(report.get("STEP"), "stream-size", output)
+        self.assertNotIn("WRITE_RC=0", output, output)
+        self.assertLess(short["p1"].stat().st_size, IMAGE_SIZE)
+
+        overlong = self.make_case("target-overlong", stream="overlong")
+        result, output = self.run_target(overlong)
+        report = parse_report(output)
+        self.assertNotEqual(report.get("WRITE_RC"), "0", output)
+        self.assertIn(report.get("STEP"), ("dd", "stream-overlong"), output)
+        if report.get("STEP") == "dd":
+            self.assertIn("copied=unknown", report.get("DETAIL", ""), output)
+        self.assertEqual(overlong["p1"].stat().st_size, IMAGE_SIZE)
+        self.assertEqual(c2.sha256_range(overlong["p1"], 0, 0),
+                         hashlib.sha256(b"BOOT-BLOCK" + bytes(BLOCK_SIZE - len(b"BOOT-BLOCK"))).hexdigest())
+        print("PASS target truncated H3 stream-size and overlong H3 with p1 size bounded")
+
+    def test_target_wc_counter_and_dd_failure_fail_closed(self):
+        partial = self.make_case("target-partial-dd", partial_dd=True)
+        result, output = self.run_target(partial)
+        report = parse_report(output)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(report.get("WRITE_RC"), "0", output)
+        self.assertIn("stream_bytes=%d" % IMAGE_SIZE, report.get("PIPELINE_DETAIL", ""), output)
+        self.assertIn("copied=%d" % IMAGE_SIZE, report.get("PIPELINE_DETAIL", ""), output)
+        self.assert_p1_exact(partial)
+
+        failed_wc = self.make_case("target-wc-fail", fail_wc=True)
+        _, output = self.run_target(failed_wc)
+        report = parse_report(output)
+        self.assertEqual(report.get("WRITE_RC"), "1", output)
+        self.assertEqual(report.get("STEP"), "wc", output)
+        self.assertIn("wc=1", report.get("DETAIL", ""), output)
+
+        failed = self.make_case("target-dd-fail", fail_dd=True)
+        _, output = self.run_target(failed)
+        report = parse_report(output)
+        self.assertEqual(report.get("WRITE_RC"), "1", output)
+        self.assertEqual(report.get("STEP"), "dd", output)
+        self.assertIn("copied=unknown", report.get("DETAIL", ""), output)
+        print("PASS target wc stream counter succeeds on partial dd records and dd/wc failures fail closed")
+
+    def test_target_sync_and_flush_failures_fail_closed(self):
+        sync = self.make_case("target-sync-fail", fail_sync=True)
+        _, output = self.run_target(sync)
+        report = parse_report(output)
+        self.assertEqual(report.get("WRITE_RC"), "1", output)
+        self.assertEqual(report.get("STEP"), "sync", output)
+        self.assert_p1_exact(sync)
+
+        flush = self.make_case("target-flush-fail", fail_flush=True)
+        _, output = self.run_target(flush)
+        report = parse_report(output)
+        self.assertEqual(report.get("WRITE_RC"), "1", output)
+        self.assertEqual(report.get("STEP"), "flushbufs", output)
+        self.assert_p1_exact(flush)
+        print("PASS target sync and flushbufs faults end H3 with no WRITE-OK")
+
+    def test_target_corrupt_range_halts_verification(self):
+        fixture = self.make_case("target-range")
+        result, output = self.run_target(fixture)
+        self.assertEqual(parse_report(output).get("WRITE_RC"), "0", output)
+        self.assert_p1_exact(fixture)
+        bmap = fixture["work"] / "bad.bmap"
+        bmap.write_text(self.bad_bmap)
+        driver = fixture["case"] / "verify.sh"
+        driver_script(driver, fixture["url"], fixture["p1"], fixture["work"], verify_bmap=bmap)
+        _, output = self.run_target(fixture, driver=driver)
+        report = parse_report(output)
+        self.assertEqual(report.get("VERIFY_RC"), "1", output)
+        self.assertEqual(report.get("STEP"), "range", output)
+        self.assert_p1_exact(fixture)
+        print("PASS target verify_p1 rejects a corrupt range with H3 step=range")
+
+
+def functools_handler(directory):
+    import functools
+    return functools.partial(QuietHandler, directory=str(directory))
+
+
+if __name__ == "__main__":
+    unittest.main()

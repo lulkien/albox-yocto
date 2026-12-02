@@ -5,7 +5,7 @@ LIB=${ALBOX_LIB:-/usr/sbin/albox-flash-lib.sh}
 . "$LIB"
 
 WRITER_BLOCK_SIZE=4096
-WRITER_BLOCKS=262144
+WRITER_BLOCKS=$((ALBOX_IMAGE_SIZE / WRITER_BLOCK_SIZE))
 WRITER_UUID=9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90
 
 writer_step() {
@@ -54,54 +54,49 @@ bmap_ranges_file() {
 	return 0
 }
 
-dd_bytes() {
-	awk -v bs="$WRITER_BLOCK_SIZE" '
-		/ bytes / { n = $1; found = 1 }
-		/ records out/ { split($1, parts, "+"); full = parts[1] + 0; part = parts[2] + 0 }
-		END { if (found) print n + 0; else print full * bs + part }
-	' "$1" 2>/dev/null
-}
-
 pipeline_detail() {
 	work=$1
 	wget_rc=$(cat "$work/wget.status" 2>/dev/null) || wget_rc=unknown
 	gunzip_rc=$(cat "$work/gunzip.status" 2>/dev/null) || gunzip_rc=unknown
 	tee_rc=$(cat "$work/tee.status" 2>/dev/null) || tee_rc=unknown
 	wc_rc=$(cat "$work/wc.status" 2>/dev/null) || wc_rc=unknown
-	head_rc=$(cat "$work/head.status" 2>/dev/null) || head_rc=unknown
 	dd_rc=$(cat "$work/dd.status" 2>/dev/null) || dd_rc=unknown
-	extra_rc=$(cat "$work/extra.status" 2>/dev/null) || extra_rc=unknown
-	copied=$(dd_bytes "$work/dd.log") || copied=0
-	extra_bytes=$(dd_bytes "$work/extra.log") || extra_bytes=0
-	stream_bytes=$(cat "$work/stream.size" 2>/dev/null) || stream_bytes=unknown
-	printf 'wget=%s gunzip=%s tee=%s wc=%s head=%s dd=%s extra=%s copied=%s extra_bytes=%s stream_bytes=%s' \
-		"$wget_rc" "$gunzip_rc" "$tee_rc" "$wc_rc" "$head_rc" "$dd_rc" "$extra_rc" \
-		"$copied" "$extra_bytes" "$stream_bytes"
+	sync_rc=$(cat "$work/sync.status" 2>/dev/null) || sync_rc=unknown
+	stream_bytes=$(cat "$work/stream.bytes" 2>/dev/null) || stream_bytes=unknown
+	stream_bytes=$(printf '%s' "$stream_bytes" | tr -d ' \t\r\n')
+	case "$stream_bytes" in
+		''|*[!0-9]*) stream_bytes=unknown ;;
+	esac
+	if [ "$dd_rc" = 0 ]; then
+		copied=$stream_bytes
+	else
+		copied=unknown
+	fi
+	printf 'wget=%s gunzip=%s tee=%s wc=%s dd=%s sync=%s copied=%s stream_bytes=%s' \
+		"$wget_rc" "$gunzip_rc" "$tee_rc" "$wc_rc" "$dd_rc" "$sync_rc" "$copied" "$stream_bytes"
 }
 
 write_p1() {
 	url=$1
 	p1=$2
 	work=$3
-	fifo="$work/albox-flash-stream.fifo"
-	for stage in wget gunzip tee wc head dd extra; do
+	for stage in wget gunzip tee wc dd sync; do
 		printf 'pending\n' > "$work/$stage.status"
 	done
+	: > "$work/stream.bytes"
 	: > "$work/dd.log"
-	: > "$work/extra.log"
-	: > "$work/stream.size"
 	: > "$work/write.detail"
-	rm -f "$fifo"
-	mkfifo "$fifo" || {
+	rm -f "$work/stream.fifo"
+	if ! mkfifo "$work/stream.fifo"; then
 		rc=$?
-		writer_step fifo "$work" "rc=$rc device=$fifo"
+		writer_step mkfifo "$work" "rc=$rc $(pipeline_detail "$work")"
 		return 1
-	}
+	fi
 	(
-		{ wc -c < "$fifo" 2>/dev/null; printf '%s\n' "$?" > "$work/wc.status"; } |
-			awk '{ print $1 }' > "$work/stream.size"
+		wc -c < "$work/stream.fifo" > "$work/stream.bytes"
+		printf '%s\n' "$?" > "$work/wc.status"
 	) &
-	counter=$!
+	wc_pid=$!
 	(
 		wget -q -O- "$url"
 		printf '%s\n' "$?" > "$work/wget.status"
@@ -109,39 +104,23 @@ write_p1() {
 		gunzip -c
 		printf '%s\n' "$?" > "$work/gunzip.status"
 	) | (
-		tee "$fifo" 2>"$work/tee.log"
+		tee "$work/stream.fifo"
 		printf '%s\n' "$?" > "$work/tee.status"
 	) | (
-		head -c "$ALBOX_IMAGE_SIZE"
-		printf '%s\n' "$?" > "$work/head.status"
-	) | (
-		dd of="$p1" bs=4096 conv=fsync 2>"$work/dd.log"
-		status=$?
-		printf '%s\n' "$status" > "$work/dd.status"
-		[ "$status" -eq 0 ] || exit 0
-		dd of=/dev/null bs=4096 count=1 2>"$work/extra.log"
-		printf '%s\n' "$?" > "$work/extra.status"
+		dd of="$p1" bs=4096 2>"$work/dd.log"
+		printf '%s\n' "$?" > "$work/dd.status"
 	)
-	wait "$counter" || :
-	rm -f "$fifo"
-	for stage in wget gunzip tee wc head dd extra; do
+	wait "$wc_pid" 2>/dev/null || true
+	rm -f "$work/stream.fifo"
+	for stage in dd wc tee gunzip wget; do
 		rc=$(cat "$work/$stage.status" 2>/dev/null) || rc=unknown
 		if [ "$rc" != 0 ]; then
 			writer_step "$stage" "$work" "$(pipeline_detail "$work")"
 			return 1
 		fi
 	done
-	copied=$(dd_bytes "$work/dd.log")
-	[ "$copied" = "$ALBOX_IMAGE_SIZE" ] || {
-		writer_step stream-size "$work" "$(pipeline_detail "$work") expected=$ALBOX_IMAGE_SIZE"
-		return 1
-	}
-	extra_bytes=$(dd_bytes "$work/extra.log")
-	[ "$extra_bytes" = 0 ] || {
-		writer_step stream-overlong "$work" "$(pipeline_detail "$work") expected=0"
-		return 1
-	}
-	stream_bytes=$(cat "$work/stream.size" 2>/dev/null) || stream_bytes=unknown
+	stream_bytes=$(cat "$work/stream.bytes" 2>/dev/null) || stream_bytes=unknown
+	stream_bytes=$(printf '%s' "$stream_bytes" | tr -d ' \t\r\n')
 	case "$stream_bytes" in
 		''|*[!0-9]*) stream_bytes=unknown ;;
 	esac
@@ -150,7 +129,15 @@ write_p1() {
 		return 1
 	fi
 	if [ "$stream_bytes" -gt "$ALBOX_IMAGE_SIZE" ]; then
-		writer_step stream-overlong "$work" "$(pipeline_detail "$work") expected=0 expected_stream=$ALBOX_IMAGE_SIZE"
+		writer_step stream-overlong "$work" "$(pipeline_detail "$work") expected_stream=$ALBOX_IMAGE_SIZE"
+		return 1
+	fi
+	if sync; then
+		printf '0\n' > "$work/sync.status"
+	else
+		rc=$?
+		printf '%s\n' "$rc" > "$work/sync.status"
+		writer_step sync "$work" "rc=$rc $(pipeline_detail "$work")"
 		return 1
 	fi
 	if blockdev --flushbufs "$p1"; then

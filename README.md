@@ -145,6 +145,12 @@ an armed ext4 p1 and a sentinel p2, runs all five outcomes in a privileged
 container, and byte-compares p1, `[0, 1 MiB)` and p2:
 
 ```sh
+ALBOX_REQUIRE_TARGET_BUSYBOX=1 python3 -m unittest discover \
+  -s meta-solovox/recipes-core/flash-mode/tests -p 'test_target_busybox.py' -v
+
+python3 -m unittest discover \
+  -s meta-solovox/recipes-core/flash-mode/tests -p 'test_flash_mode.py' -v
+
 python3 meta-solovox/recipes-core/flash-mode/tests/test_flash_writer_loop.py \
   --wic tmp/deploy/images/solovox-z8pro/<timestamped>.wic \
   --rootfs tmp/deploy/images/solovox-z8pro/<timestamped>.rootfs.gz \

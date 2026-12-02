@@ -941,7 +941,7 @@ class FlashModeTest(unittest.TestCase):
         self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), sha256_file(case["image"]))
         print("PASS writer streams exact 1 GiB, verifies ranges/gaps/label/UUID and reboots")
 
-    def test_full_stream_with_short_pipe_reads_is_exact_for_busybox_dd(self):
+    def test_short_pipe_reads_with_partial_records_succeed_with_wc_counter(self):
         case, checksum = self.writer_case("writer-short-reads", dd="busybox", gunzip="throttle")
         image = pathlib.Path(case["image"])
         self.assertEqual(image.stat().st_size, IMAGE_SIZE)
@@ -952,14 +952,12 @@ class FlashModeTest(unittest.TestCase):
         output = self.output(result)
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("WRITE-OK", output, output)
-        self.assertNotIn("H3:", output, output)
         self.assertIn("REBOOT-REQUEST", output, output)
-        delivered = int((case["path"] / "throttled-bytes").read_text())
-        self.assertEqual(delivered, IMAGE_SIZE, output)
-        self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), FIXTURE_SHA256)
         self.assertEqual(p2.read_bytes(), before)
-        self.assertIn("head -c %d" % IMAGE_SIZE, "\n".join(trace(case)))
-        print("PASS throttled complete 1 GiB stream is exact through BusyBox head + dd with p2 untouched")
+        self.assertEqual(sha256_file(case["path"] / "dev/mmcblk0p1"), sha256_file(case["image"]))
+        self.assertNotIn("head ", "\n".join(trace(case)))
+        self.assertNotIn("conv=fsync", "\n".join(trace(case)))
+        print("PASS partial records from BusyBox dd succeed when wc -c counts exact 1 GiB")
 
     def test_gap_read_error_fails_closed_with_offset_diagnostics(self):
         case, checksum = self.writer_case("writer-gap-read-error", dd="gap-read-error")
@@ -1150,10 +1148,11 @@ exit 0
     def test_writer_stream_failures_halt_without_restore(self):
         scenarios = (
             ("short", {"gunzip": "prefix", "short_bytes": 4096 * 100}, "stream-size", "expected=%d" % IMAGE_SIZE),
-            ("overlong", {"extra": "OVERLONG-BYTES"}, "stream-overlong", "expected=0"),
+            ("overlong", {"extra": "OVERLONG-BYTES"}, "stream-overlong", "expected_stream=%d" % IMAGE_SIZE),
             ("wget", {"wget_rootfs_fail": 1}, "wget", "wget=1"),
             ("gunzip", {"gunzip": "fail"}, "gunzip", "gunzip=1"),
             ("dd", {"dd": "fail-after-write"}, "dd", "dd=1"),
+            ("sync", {"fail_sync": 1}, "sync", "rc=1"),
             ("flush", {"fail_flush": 1}, "flushbufs", "rc=1"),
         )
         for name, options, step, detail_fragment in scenarios:

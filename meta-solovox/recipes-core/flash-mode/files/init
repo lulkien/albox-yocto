@@ -42,10 +42,10 @@ cleanup() {
 	[ -z "$NEW" ] || [ ! -e "$NEW" ] || rm -f "$NEW"
 	[ -z "$BMAP" ] || [ ! -e "$BMAP" ] || rm -f "$BMAP" "$BMAP_ZERO"
 	[ -z "$RANGES" ] || [ ! -e "$RANGES" ] || rm -f "$RANGES"
-	for stage in wget gunzip tee wc head dd extra; do
+	for stage in wget gunzip dd sync; do
 		[ ! -e "$WORK/${stage}.status" ] || rm -f "$WORK/${stage}.status"
 	done
-	for file in write.step write.detail dd.log extra.log gap.log gap.rc tee.log stream.size albox-flash-stream.fifo; do
+	for file in write.step write.detail dd.log gap.log gap.rc; do
 		[ ! -e "$WORK/$file" ] || rm -f "$WORK/$file"
 	done
 }
