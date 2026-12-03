@@ -11,6 +11,7 @@ import functools
 import gzip
 import hashlib
 import http.server
+import os
 import pathlib
 import re
 import shutil
@@ -306,6 +307,202 @@ done
 exit 0
 """
 
+FLASH_RUNNER = """#!/bin/sh
+set -u
+CASE=@CASE@
+LOOP=@LOOP@
+URL=@URL@
+BMAP=@BMAP@
+SCENARIO=@SCENARIO@
+CALLS=@CALLS@
+OUT=@OUT@
+CID=@CID@
+CHECKSUM=@CHECKSUM@
+CONF=@CONF@
+BAK=@BAK@
+LAYOUT=@LAYOUT@
+
+mkdir -p "$CASE/dev" "$CASE/sys/block/mmcblk0/device" "$CASE/sys/block/mmcblk0/mmcblk0p1" \\
+  "$CASE/bin" "$CASE/proc" "$CASE/work" "$CASE/p1mnt" "$CASE/data"
+: > "$CALLS"
+: > "$OUT"
+make_node() {
+  src=$1
+  dst=$2
+  major=$(stat -c %t "$src")
+  minor=$(stat -c %T "$src")
+  mknod "$dst" b "$major" "$minor"
+}
+make_node "$LOOP" /dev/mmcblk0
+make_node "${LOOP}p1" /dev/mmcblk0p1
+rm -f /dev/mmcblk0 /dev/mmcblk0p1
+ln -s "$LOOP" /dev/mmcblk0
+ln -s "${LOOP}p1" /dev/mmcblk0p1
+printf '%s\\n' "@CID@" > "$CASE/sys/block/mmcblk0/device/cid"
+/usr/sbin/mkfs.ext4 -q -F -L '@LABEL@' -U '@UUID@' "${LOOP}p1" || exit 1
+printf '%s\\n' 'single' > "$LAYOUT"
+printf '%s\\n' '@ROOT_LINE@' > "$CASE/proc/mounts"
+if [ "$SCENARIO" = overlay ]; then
+  printf '%s\\n' '/dev/mmcblk0p1 /mnt/albox-lower ext4 ro,noload 0 0' >> "$CASE/proc/mounts"
+fi
+printf 'console=ttyS0,115200 root=PARTUUID=abcd1234-01 albox.mp.safe=1 flash_url=%s flash_bmap=%s flash_cid=%s\\n' \\
+  "$URL" "$CHECKSUM" "$CID" > "$CASE/proc/cmdline"
+
+cat > "$CASE/bin/findmnt" <<'WRAP'
+#!/bin/sh
+printf 'FIND %s\\n' "$*" >> "@CALLS@"
+printf '%s\\n' /dev/mmcblk0p1
+WRAP
+cat > "$CASE/bin/blkid" <<'WRAP'
+#!/bin/sh
+printf 'BLKID %s\\n' "$*" >> "@CALLS@"
+key=
+want_key=0
+for arg in "$@"; do
+  [ "$want_key" = 1 ] && key=$arg && want_key=0 && continue
+  [ "$arg" = -s ] && want_key=1
+done
+target="@LOOP@p1"
+case "$key" in
+  PARTUUID) printf '%s\\n' "@PARTUUID@" ;;
+  *) exec /usr/sbin/blkid -p -s "$key" -o value "$target" ;;
+esac
+WRAP
+cat > "$CASE/bin/blockdev" <<'WRAP'
+#!/bin/sh
+printf 'BLOCKDEV %s\\n' "$*" >> "@CALLS@"
+args=
+for arg in "$@"; do
+  case "$arg" in
+    *mmcblk0p1*) args="$args @LOOP@p1" ;;
+    *) args="$args $arg" ;;
+  esac
+done
+exec /usr/sbin/blockdev $args
+WRAP
+cat > "$CASE/bin/wget" <<'WRAP'
+#!/bin/sh
+printf 'WGET %s\\n' "$*" >> "@CALLS@"
+output=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -O) output="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$output" ] && cp "@BMAP@" "$output"
+WRAP
+cat > "$CASE/bin/mount" <<'WRAP'
+#!/bin/sh
+printf 'MOUNT %s\\n' "$*" >> "@CALLS@"
+case "$*" in
+  *remount*) exit 0 ;;
+esac
+exec /usr/bin/mount "$@"
+WRAP
+cat > "$CASE/bin/sync" <<'WRAP'
+#!/bin/sh
+printf 'SYNC %s\\n' "$*" >> "@CALLS@"
+exec /bin/sync
+WRAP
+cat > "$CASE/bin/cp" <<'WRAP'
+#!/bin/sh
+printf 'CP %s\\n' "$*" >> "@CALLS@"
+exec /bin/cp "$@"
+WRAP
+cat > "$CASE/bin/mv" <<'WRAP'
+#!/bin/sh
+printf 'MV %s\\n' "$*" >> "@CALLS@"
+exec /bin/mv "$@"
+WRAP
+cat > "$CASE/bin/rm" <<'WRAP'
+#!/bin/sh
+printf 'RM %s\\n' "$*" >> "@CALLS@"
+exec /bin/rm "$@"
+WRAP
+chmod 0755 "$CASE/bin/findmnt" "$CASE/bin/blkid" "$CASE/bin/blockdev" "$CASE/bin/wget" \\
+  "$CASE/bin/mount" "$CASE/bin/sync" "$CASE/bin/cp" "$CASE/bin/mv" "$CASE/bin/rm"
+
+/usr/bin/mount -t ext4 -o rw,noatime "${LOOP}p1" "$CASE/p1mnt" || exit 1
+mkdir -p "$CASE/p1mnt/boot/extlinux" "$CASE/p1mnt/etc"
+cat "$CONF" > "$CASE/p1mnt/boot/extlinux/extlinux.conf"
+[ ! -s "$BAK" ] || cat "$BAK" > "$CASE/p1mnt/boot/extlinux/extlinux.conf.bak"
+printf '%s\\n' '@STAMP@' > "$CASE/p1mnt/etc/albox-build"
+if [ "$SCENARIO" = overlay ]; then
+  printf 'UNOWNED-STAGE\\n' > "$CASE/p1mnt/boot/extlinux/extlinux.conf.new"
+  printf 'UPPER-UNCHANGED\\n' > "$CASE/data/upper-marker"
+fi
+
+run_flash() {
+  printf 'FLASH %s\\n' "$*" >> "$CALLS"
+  PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_COMMON_LIB="@COMMON_LIB@" \\
+    ALBOX_SYSFS="$CASE/sys" ALBOX_PROC="$CASE/proc" ALBOX_DEV="$CASE/dev" \\
+    ALBOX_EXTLINUX="$CASE/p1mnt/boot/extlinux/extlinux.conf" \\
+    ALBOX_LAYOUT_FILE="$LAYOUT" ALBOX_TMP="$CASE/work" \\
+    ALBOX_IMAGE_SIZE="@IMAGE_SIZE@" ALBOX_TEST=1 \\
+    /bin/sh "@ALBOX_FLASH@" "$@"
+}
+count() { grep -c "$1" "$2" || true; }
+sha256_device() {
+  dd if="$1" bs=4M status=none 2>/dev/null | sha256sum | awk '{print $1}'
+}
+sha256_path() { sha256sum "$1" | awk '{print $1}'; }
+
+if [ "$SCENARIO" = overlay ]; then
+  /usr/bin/umount "$CASE/p1mnt" || exit 1
+  /usr/bin/mount -t ext4 -o ro,noload,noatime "${LOOP}p1" "$CASE/p1mnt" || exit 1
+  p1_before=$(sha256_device "${LOOP}p1")
+  stage_before=$(sha256_path "$CASE/p1mnt/boot/extlinux/extlinux.conf.new")
+  upper_before=$(sha256_path "$CASE/data/upper-marker")
+  run_flash "$URL" >> "$OUT" 2>&1 || true
+  run_flash "$URL" --test >> "$OUT" 2>&1 || true
+  run_flash "$URL" --now >> "$OUT" 2>&1 || true
+  run_flash --status >> "$OUT" 2>&1 || true
+  run_flash --cancel >> "$OUT" 2>&1 || true
+  printf 'OVERLAY_REFUSALS=%s\\n' "$(count 'overlay root is not supported' "$OUT")"
+  printf 'OVERLAY_WGET=%s\\n' "$(count '^WGET ' "$CALLS")"
+  printf 'OVERLAY_REMOUNT=%s\\n' "$(count '^MOUNT -o remount' "$CALLS")"
+  printf 'OVERLAY_RM=%s\\n' "$(count '^RM ' "$CALLS")"
+  printf 'OVERLAY_P1_UNCHANGED=%s\\n' "$([ "$p1_before" = "$(sha256_device "${LOOP}p1")" ] && echo yes || echo no)"
+  printf 'OVERLAY_STAGE_UNCHANGED=%s\\n' "$([ "$stage_before" = "$(sha256_path "$CASE/p1mnt/boot/extlinux/extlinux.conf.new")" ] && echo yes || echo no)"
+  printf 'OVERLAY_UPPER_UNCHANGED=%s\\n' "$([ "$upper_before" = "$(sha256_path "$CASE/data/upper-marker")" ] && echo yes || echo no)"
+else
+  run_flash "$URL" > "$OUT" 2>&1
+  printf 'ARM_RC=%s\\n' "$?"
+  printf 'ARMED=%s\\n' "$(count '^ARMED url=' "$OUT")"
+  printf 'RW_REMOUNTS=%s\\n' "$(count '^MOUNT -o remount,rw /' "$CALLS")"
+  printf 'RO_REMOUNTS=%s\\n' "$(count '^MOUNT -o remount,ro /' "$CALLS")"
+  /usr/bin/umount "$CASE/p1mnt" || exit 1
+  /usr/bin/mount -t ext4 -o ro,noload,noatime "${LOOP}p1" "$CASE/p1mnt" || exit 1
+  readback="$CASE/p1mnt/boot/extlinux/extlinux.conf"
+  printf 'READBACK_URL=%s\\n' "$(count "flash_url=$URL" "$readback")"
+  printf 'READBACK_BMAP=%s\\n' "$(count "flash_bmap=$CHECKSUM" "$readback")"
+  printf 'READBACK_CID=%s\\n' "$(count "flash_cid=$CID" "$readback")"
+  printf 'READBACK_DEFAULT=%s\\n' "$(awk '$1 == "DEFAULT" { print $2; exit }' "$readback")"
+  /usr/bin/umount "$CASE/p1mnt" || exit 1
+  /usr/bin/mount -t ext4 -o rw,noatime "${LOOP}p1" "$CASE/p1mnt" || exit 1
+  printf 'UNOWNED-STAGE\\n' > "$readback.new"
+  : > "$OUT"
+  run_flash --cancel > "$OUT" 2>&1
+  printf 'CANCEL_UNOWNED_RC=%s\\n' "$?"
+  printf 'STAGE_PRESENT=%s\\n' "$([ -e "$readback.new" ] && echo yes || echo no)"
+  printf 'STILL_ARMED=%s\\n' "$(count '^DEFAULT flash' "$readback")"
+  /bin/rm -f "$readback.new"
+  : > "$CALLS"
+  : > "$OUT"
+  run_flash --cancel > "$OUT" 2>&1
+  printf 'CANCEL_RC=%s\\n' "$?"
+  printf 'CANCELLED=%s\\n' "$(count '^CANCELLED' "$OUT")"
+  printf 'CANCEL_RO_REMOUNTS=%s\\n' "$(count '^MOUNT -o remount,ro /' "$CALLS")"
+  /usr/bin/umount "$CASE/p1mnt" || exit 1
+  /usr/bin/mount -t ext4 -o ro,noload,noatime "${LOOP}p1" "$CASE/p1mnt" || exit 1
+  printf 'RESTORED_UNARMED=%s\\n' "$(count '^DEFAULT bsp' "$readback")"
+  printf 'BAK_PRESENT=%s\\n' "$([ -e "$readback.bak" ] && echo yes || echo no)"
+fi
+/usr/bin/umount "$CASE/p1mnt" >/dev/null 2>&1 || true
+exit 0
+"""
+
 
 def recompute_bmap_checksum(text):
     zeros = "0" * 64
@@ -402,6 +599,35 @@ def make_fixture_artifacts():
     return rootfs, bmap, payload
 
 
+def clean_scratch(path):
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        subprocess.run(
+            ["docker", "run", "--rm", "--user", "0", "-v", "%s:%s" % (ROOT, ROOT),
+             CONTAINER, "/bin/rm", "-rf", str(path)],
+            capture_output=True, check=True,
+        )
+
+
+def attach_loop(disk):
+    attached = set()
+    listing = subprocess.run(["/usr/sbin/losetup", "-a"], capture_output=True, text=True)
+    for line in listing.stdout.splitlines():
+        attached.add(line.split(":", 1)[0])
+    candidates = [
+        path for path in pathlib.Path("/dev").glob("loop[0-9]*")
+        if path.name[4:].isdigit() and str(path) not in attached and os.access(path, os.W_OK)
+    ]
+    for device in sorted(candidates, key=lambda path: int(path.name[4:])):
+        result = subprocess.run(
+            ["/usr/sbin/losetup", "-P", "--show", str(device), str(disk)],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    raise RuntimeError("no writable free loop device for " + str(disk))
+
+
 def runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream_helper, p2_start,
                fill_gaps, ranges_file, rootfs_plain):
     values = {
@@ -436,6 +662,45 @@ def runner_for(case, args, loop, served, url, checksum, label, conf, bak, stream
     for key, value in values.items():
         script = script.replace(key, value)
     path = case / "run.sh"
+    path.write_text(script)
+    path.chmod(0o755)
+    return path
+
+
+def flash_runner_for(case, scenario, loop, url, bmap, checksum, conf, bak, layout):
+    root_line = (
+        "overlay / overlay rw,relatime,lowerdir=/mnt/albox-lower,"
+        "upperdir=/data/overlay/root/single/upper,workdir=/data/overlay/root/single/work 0 0"
+        if scenario == "overlay"
+        else "/dev/mmcblk0p1 / ext4 ro,noatime,errors=remount-ro 0 0"
+    )
+    values = {
+        "@CASE@": str(case),
+        "@SCENARIO@": scenario,
+        "@LOOP@": loop,
+        "@URL@": url,
+        "@BMAP@": str(bmap),
+        "@CHECKSUM@": checksum,
+        "@CID@": CID,
+        "@PARTUUID@": "abcd1234-01",
+        "@LABEL@": "rootfs",
+        "@UUID@": ROOTFS_UUID,
+        "@CONF@": str(conf),
+        "@BAK@": str(bak),
+        "@LAYOUT@": str(layout),
+        "@ROOT_LINE@": root_line,
+        "@IMAGE_SIZE@": str(P1_SIZE),
+        "@STAMP@": FIXTURE_STAMP,
+        "@LIB@": str(LIB),
+        "@COMMON_LIB@": str(COMMON_LIB),
+        "@ALBOX_FLASH@": str(FILES / "albox-flash"),
+        "@OUT@": str(case / "flash.out"),
+        "@CALLS@": str(case / "flash.calls"),
+    }
+    script = FLASH_RUNNER
+    for key, value in values.items():
+        script = script.replace(key, value)
+    path = case / "flash-run.sh"
     path.write_text(script)
     path.chmod(0o755)
     return path
@@ -556,11 +821,7 @@ with open(target, "r+b") as disk:
         conf.write_text(c2.armed_config(cid=CID, checksum=checksum, url=url))
         bak.write_text(c2.UNARMED)
         disk = case / "disk.img"
-        setup = subprocess.run(
-            ["/usr/sbin/losetup", "-fP", "--show", str(disk)],
-            capture_output=True, text=True, check=True,
-        )
-        loop = setup.stdout.strip()
+        loop = attach_loop(disk)
         for _ in range(50):
             if pathlib.Path(loop + "p1").exists() and pathlib.Path(loop + "p2").exists():
                 break
@@ -638,6 +899,88 @@ with open(target, "r+b") as disk:
             print("FAIL %s: %s" % (name, "; ".join(problems)))
         else:
             print("PASS loop %s: rc=%s, MBR/SPL+p2 preserved, loop detached" % (name, values.get("RC")))
+
+    flash_serve = serve_root / "flash"
+    flash_serve.mkdir(parents=True)
+    (flash_serve / rootfs.name).symlink_to(rootfs)
+    (flash_serve / (rootfs.name.replace(".rootfs.gz", ".rootfs.bmap"))).write_text(real_bmap)
+    flash_url = "http://127.0.0.1:%d/flash/%s" % (port, rootfs.name)
+    for scenario in ("overlay", "safe"):
+        case = SCRATCH / ("flash-" + scenario)
+        clean_scratch(case)
+        case.mkdir(parents=True)
+        conf = case / "extlinux.conf"
+        bak = case / "extlinux.conf.bak"
+        layout = case / "albox-rootfs-layout"
+        conf.write_text(c2.armed_config(cid=CID, checksum=real_checksum, url=flash_url)
+                        if scenario == "overlay" else c2.UNARMED)
+        bak.write_text(c2.UNARMED if scenario == "overlay" else "")
+        layout.write_text("single\n")
+        make_disk(case / "disk.img", P1_SIZE, P2_START, DISK_SIZE)
+        loop = attach_loop(case / "disk.img")
+        for _ in range(50):
+            if pathlib.Path(loop + "p1").exists() and pathlib.Path(loop + "p2").exists():
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("loop partitions were not scanned: " + loop)
+        script = flash_runner_for(
+            case, scenario, loop, flash_url,
+            flash_serve / (rootfs.name.replace(".rootfs.gz", ".rootfs.bmap")),
+            real_checksum, conf, bak, layout,
+        )
+        output = ""
+        try:
+            result = subprocess.run(
+                ["docker", "run", "--rm", "--privileged", "--user", "0", "--network", "host",
+                 "--device", loop, "--device", loop + "p1", "--device", loop + "p2",
+                 "-v", "%s:%s" % (ROOT, ROOT),
+                 "-w", str(ROOT), CONTAINER, "/bin/sh", str(script)],
+                capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+        finally:
+            detach = subprocess.run(["/usr/sbin/losetup", "-d", loop], capture_output=True, text=True)
+            if detach.returncode == 0:
+                output += "DETACHED=%s-ok\n" % loop
+            else:
+                output += "DETACH_FAILED=%s:%s\n" % (loop, detach.stderr.strip())
+            (case / "disk.img").unlink(missing_ok=True)
+        print(output, end="")
+        values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        problems = []
+        if result.returncode != 0:
+            problems.append("container exit %d" % result.returncode)
+        if "DETACH_FAILED" in output:
+            problems.append("loop not detached")
+        if scenario == "overlay":
+            for key in ("OVERLAY_P1_UNCHANGED", "OVERLAY_STAGE_UNCHANGED", "OVERLAY_UPPER_UNCHANGED"):
+                if values.get(key) != "yes":
+                    problems.append("%s=%s" % (key, values.get(key)))
+            if values.get("OVERLAY_REFUSALS") != "5":
+                problems.append("refusals=%s expected 5" % values.get("OVERLAY_REFUSALS"))
+            for key in ("OVERLAY_WGET", "OVERLAY_REMOUNT", "OVERLAY_RM"):
+                if values.get(key) not in (None, "0"):
+                    problems.append("%s=%s" % (key, values.get(key)))
+        else:
+            expected = {
+                "ARM_RC": "0", "ARMED": "1", "RW_REMOUNTS": "1", "RO_REMOUNTS": "1",
+                "READBACK_URL": "1", "READBACK_BMAP": "1", "READBACK_CID": "1",
+                "READBACK_DEFAULT": "flash", "CANCEL_UNOWNED_RC": "1", "STAGE_PRESENT": "yes",
+                "STILL_ARMED": "1", "CANCEL_RC": "0", "CANCELLED": "1",
+                "CANCEL_RO_REMOUNTS": "1", "RESTORED_UNARMED": "1", "BAK_PRESENT": "no",
+            }
+            for key, want in expected.items():
+                if values.get(key) != want:
+                    problems.append("%s=%s expected %s" % (key, values.get(key), want))
+        if problems:
+            failed.append(("flash-" + scenario, problems))
+            print("FAIL flash-%s: %s" % (scenario, "; ".join(problems)))
+        else:
+            print("PASS loop flash-%s: physical p1 outcome and loop detached" % scenario)
+    if not any(name.startswith("flash-") for name, _ in failed):
+        print("PASS overlay refusal: preexisting extlinux.conf.new, p1 and upper unchanged for arm/test/status/cancel/now; no fetch/remount")
+        print("PASS safe-mode arm: physical p1 readback before ARMED; cancel preserves unowned stage")
     server.shutdown()
     if failed:
         for name, problems in failed:

@@ -31,6 +31,11 @@ IMAGE_BLOCKS = IMAGE_SIZE // 4096
 FIXTURE_SHA256 = "0148f2c3145c4d6cbd95e08ef01ba579d4b86a5cdd125d1aa08873d76b46f41a"
 FLASH_APPEND = "  APPEND console=ttyS0,115200 console=tty0 panic=30 clk_ignore_unused\n"
 PROMPT = "Reboot now and flash? [y/N]"
+OVERLAY_ROOT_LINE = (
+    "overlay / overlay rw,relatime,lowerdir=/mnt/albox-lower,"
+    "upperdir=/data/overlay/root/single/upper,workdir=/data/overlay/root/single/work 0 0"
+)
+LOWER_ROOT_LINE = "/dev/mmcblk0p1 /mnt/albox-lower ext4 ro,noload 0 0"
 ARMED_HINT = (
     "ARMED: not rebooted",
     "To flash: reboot",
@@ -470,12 +475,16 @@ def make_case(name, **options):
         write(case / "p1/boot/extlinux/extlinux.conf.bak", p1_backup)
 
     root_mode = "ro,noatime,errors=remount-ro" if options.get("mp") else "rw,noatime"
-    mounts = "LABEL=rootfs / ext4 %s 0 0\n" % root_mode
+    root_line = options.get("root_line", "LABEL=rootfs / ext4 %s 0 0" % root_mode)
+    mounts = root_line + "\n"
     mounts += "".join(line + "\n" for line in options.get("mounts", []))
     write(case / "proc/mounts", mounts)
     cmdline = options.get("cmdline")
     if cmdline is None:
-        cmdline = "console=ttyS0,115200 flash_url=%s flash_bmap=%s flash_cid=%s\n" % (URL, BMAP_CHECKSUM, cid)
+        cmdline = "console=ttyS0,115200 root=PARTUUID=abcd1234-01 flash_url=%s flash_bmap=%s flash_cid=%s\n" % (
+            URL, BMAP_CHECKSUM, cid)
+    if options.get("safe"):
+        cmdline = "console=ttyS0,115200 root=PARTUUID=abcd1234-01 albox.mp.safe=1 " + cmdline
     if cmdline:
         write(case / "proc/cmdline", cmdline)
 
@@ -534,7 +543,7 @@ exit $rc
             "T561_UUID": options.get("uuid", "9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90"),
             "T561_PARTUUID": options.get("partuuid", PARTUUID),
             "T561_SIZE": str(options.get("size", IMAGE_SIZE)),
-            "T561_ROOT_SOURCE": options.get("root_source", "/dev/mmcblk0p2"),
+            "T561_ROOT_SOURCE": options.get("root_source", "/dev/mmcblk0p1"),
             "T561_FAIL_RO": "1" if options.get("fail_ro") else "0",
             "T561_FAIL_RW": "1" if options.get("fail_rw") else "0",
             "T561_FAIL_REMOUNT_RW": "1" if options.get("fail_remount_rw") else "0",
@@ -1041,13 +1050,150 @@ class FlashModeTest(unittest.TestCase):
         print("PASS repeated arm and stale backup handling refuse unsafe edits")
 
     def test_arm_binds_root_disk_cid_among_duplicate_identities(self):
-        case = make_case("arm-cid", root_source="/dev/mmcblk1p2")
+        case = make_case("arm-cid", root_source="/dev/mmcblk1p1")
         result = run(case, ALBOX_FLASH, URL)
         self.assertEqual(result.returncode, 0, self.output(result))
         self.assertIn("cid=%s" % OTHER_CID, result.stdout)
         self.assertIn("flash_cid=%s" % OTHER_CID, case["conf"].read_text())
         self.assertIn("/dev/mmcblk1p1", "\n".join(trace(case)))
         print("PASS arming binds the disk holding / by CID, not kernel number")
+
+    def test_overlay_root_refuses_every_mode_before_trap_or_fetch(self):
+        case = make_case(
+            "overlay-gate", root_line=OVERLAY_ROOT_LINE, mounts=[LOWER_ROOT_LINE], armed=True
+        )
+        stage = case["path"] / "boot/extlinux/extlinux.conf.new"
+        write(stage, "UNOWNED-STAGE\n")
+        write(case["p1etc"] / "upper-marker", "UPPER-UNCHANGED\n")
+        before = snapshot(case)
+        for args in ((URL,), (URL, "--test"), (URL, "--now"), ("--status",), ("--cancel",)):
+            with self.subTest(args=args):
+                case["trace"].write_text("")
+                result = run(case, ALBOX_FLASH, *args, stdin="y\n")
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("overlay root is not supported", output, output)
+                self.assertEqual(snapshot(case), before, output)
+                lines = trace(case)
+                for forbidden in ("wget ", "mount ", "findmnt ", "blkid ", "blockdev ", "cp ", "mv ", "sync ", "rm "):
+                    self.assertNotIn(forbidden, "\n".join(lines), lines)
+                self.assertEqual(stage.read_text(), "UNOWNED-STAGE\n")
+        print("PASS overlay root: arm/test/now/status/cancel refuse before fetch, remount or staging")
+
+    def test_plain_root_never_removes_unowned_stage(self):
+        case = make_case("plain-unowned-stage", mp=True, safe=True)
+        stage = case["path"] / "boot/extlinux/extlinux.conf.new"
+        write(stage, "UNOWNED-STAGE\n")
+        before = snapshot(case)
+        for args in ((URL,), (URL, "--test"), ("--cancel",)):
+            with self.subTest(args=args):
+                case["trace"].write_text("")
+                result = run(case, ALBOX_FLASH, *args)
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("unexpected staged file", output, output)
+                self.assertEqual(snapshot(case), before, output)
+                self.assertNotIn("wget ", "\n".join(trace(case)), trace(case))
+                self.assertNotIn("rm ", "\n".join(trace(case)), trace(case))
+        print("PASS plain root: a pre-existing extlinux.conf.new is refused and never deleted")
+
+    def test_safe_mode_arm_readback_and_cancel_preserve_unowned_stage(self):
+        case = make_case("safe-arm-readback", mp=True, safe=True)
+        result = run(case, ALBOX_FLASH, URL)
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("ARMED url=%s bmap=%s cid=%s" % (URL, BMAP_CHECKSUM, CID), output)
+        lines = trace(case)
+        rw = trace_index(lines, "mount -o remount,rw /")
+        ro = trace_index(lines, "mount -o remount,ro /")
+        self.assertGreater(rw, -1, lines)
+        self.assertGreater(ro, rw, lines)
+        self.assertTrue(any(index > ro and line.startswith("awk ") for index, line in enumerate(lines)), lines)
+        self.assertIn("flash_url=%s" % URL, case["conf"].read_text())
+
+        corrupt = make_case("safe-readback-reject", mp=True, safe=True)
+        stub = corrupt["path"] / "bin/awk"
+        write(stub, """#!/bin/sh
+printf 'awk %s\\n' "$*" >> "$ALBOX_TRACE"
+if [ "${T617_CORRUPT_READBACK:-0}" = 1 ] && grep -q '^DEFAULT flash' "$ALBOX_EXTLINUX"; then
+  printf ' flash_url=wrong\\n' >> "$ALBOX_EXTLINUX"
+fi
+exec /bin/awk "$@"
+""")
+        stub.chmod(0o755)
+        corrupt["env"]["T617_CORRUPT_READBACK"] = "1"
+        result = run(corrupt, ALBOX_FLASH, URL)
+        output = self.output(result)
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("physical p1 readback", output, output)
+        self.assertNotIn("ARMED ", output, output)
+
+        stage = case["path"] / "boot/extlinux/extlinux.conf.new"
+        write(stage, "UNOWNED-STAGE\n")
+        armed = case["conf"].read_bytes()
+        result = run(case, ALBOX_FLASH, "--cancel")
+        output = self.output(result)
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("unexpected staged file", output, output)
+        self.assertEqual(case["conf"].read_bytes(), armed)
+        self.assertEqual(stage.read_text(), "UNOWNED-STAGE\n")
+        self.assertEqual(case["bak"].read_bytes(), UNARMED.encode())
+
+        stage.unlink()
+        case["trace"].write_text("")
+        result = run(case, ALBOX_FLASH, "--cancel")
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("CANCELLED", output)
+        self.assertEqual(case["conf"].read_bytes(), UNARMED.encode())
+        self.assertFalse(case["bak"].exists())
+        lines = trace(case)
+        ro = trace_index(lines, "mount -o remount,ro /")
+        self.assertGreater(ro, -1, lines)
+        self.assertTrue(any(index > ro and line.startswith("awk ") for index, line in enumerate(lines)), lines)
+        print("PASS safe-mode arm: physical p1 readback before ARMED; cancel preserves unowned stage")
+
+    def test_safe_mode_cancel_restores_physical_p1_selector(self):
+        case = make_case("cancel-safe-valid", mp=True, safe=True, armed=True)
+        self.assertEqual(case["conf"].read_bytes(), case["path"].joinpath("expected-armed").read_bytes())
+        result = run(case, ALBOX_FLASH, "--cancel")
+        output = self.output(result)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("CANCELLED", output)
+        self.assertEqual(case["conf"].read_bytes(), UNARMED.encode())
+        self.assertFalse(case["bak"].exists())
+        lines = trace(case)
+        rw = trace_index(lines, "mount -o remount,rw /")
+        ro = trace_index(lines, "mount -o remount,ro /")
+        self.assertGreater(rw, -1, lines)
+        self.assertGreater(ro, rw, lines)
+        self.assertTrue(any(index > ro and line.startswith("awk ") for index, line in enumerate(lines)), lines)
+        print("PASS safe-mode cancel: physical p1 selector restored and read back unarmed")
+
+    def test_cancel_refuses_wrong_or_unresolved_p1_without_selector_write(self):
+        scenarios = (
+            ("non-p1-root", {"root_source": "/dev/mmcblk0p2"}, "root is not physical single p1"),
+            ("wrong-partuuid", {"partuuid": "deadbeef-01"}, "p1 PARTUUID mismatch"),
+            ("wrong-label", {"label": "data"}, "p1 LABEL mismatch"),
+            ("old-geometry", {"size": OLD_IMAGE_SIZE}, "p1 geometry is not 2 GiB"),
+            ("no-cid", {"cid": ""}, "root disk has no bound mmc CID"),
+        )
+        for name, options, message in scenarios:
+            with self.subTest(name=name):
+                case = make_case("cancel-refuse-" + name, mp=True, safe=True, armed=True, **options)
+                before = snapshot(case)
+                result = run(case, ALBOX_FLASH, "--cancel")
+                output = self.output(result)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(message, output, output)
+                self.assertEqual(snapshot(case), before, output)
+                self.assertEqual(case["conf"].read_bytes(), case["path"].joinpath("expected-armed").read_bytes())
+                self.assertEqual(case["bak"].read_bytes(), UNARMED.encode())
+                lines = trace(case)
+                self.assert_no_writes(lines)
+                for forbidden in ("mount -o remount,rw /", "cp ", "mv ", "sync ", "rm "):
+                    self.assertNotIn(forbidden, "\n".join(lines), lines)
+        print("PASS cancel p1 gate: wrong/unresolved p1 refuses with armed selector byte-identical")
 
     def test_writer_success_reboots_and_verifies_p1(self):
         case, checksum = self.writer_case("writer-success", writer_options={"gap": True})

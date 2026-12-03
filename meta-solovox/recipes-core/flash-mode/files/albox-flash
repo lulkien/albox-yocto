@@ -4,8 +4,34 @@ set -u
 LIB=${ALBOX_LIB:-$(dirname "$0")/albox-flash-lib.sh}
 . "$LIB"
 
-SYSFS=${ALBOX_SYSFS:-/sys}
 PROC=${ALBOX_PROC:-/proc}
+MOUNTS=${ALBOX_MOUNTS:-$PROC/mounts}
+
+USAGE="usage: albox-flash <http-url> [--test] [--now] | --status | --cancel"
+
+die() {
+	echo "albox-flash: $*" >&2
+	exit 1
+}
+
+check_root_type() {
+	[ -r "$MOUNTS" ] || die "cannot read mounts: $MOUNTS"
+	root_line=$(awk '$2 == "/" { count++; source=$1; type=$3; options=$4 }
+		END { if (count == 1) print source, type, options; else exit 1 }' "$MOUNTS") ||
+		die "cannot identify one root mount in $MOUNTS"
+	set -- $root_line
+	[ "$#" -eq 3 ] || die "cannot identify one root mount in $MOUNTS"
+	case "$2" in
+		overlay)
+			die "overlay root is not supported; use single safe mode (plain ext4,ro p1)" ;;
+		ext4) ;;
+		*) die "unsupported root filesystem: $2" ;;
+	esac
+}
+
+check_root_type
+
+SYSFS=${ALBOX_SYSFS:-/sys}
 DEV=${ALBOX_DEV:-/dev}
 CONF=${ALBOX_EXTLINUX:-/boot/extlinux/extlinux.conf}
 BAK="${CONF}.bak"
@@ -14,22 +40,21 @@ WORK=${ALBOX_TMP:-/tmp}
 LAYOUT_FILE=${ALBOX_LAYOUT_FILE:-/etc/albox-rootfs-layout}
 SINGLE_P1_BYTES=2147483648
 
-USAGE="usage: albox-flash <http-url> [--test] [--now] | --status | --cancel"
-
 DISK=
 CID=
 P1=
 bm=
+NEW_OWNED=0
+BMAP_OWNED=0
 RW_HELD=0
 
-die() {
-	echo "albox-flash: $*" >&2
-	exit 1
-}
-
 cleanup() {
-	[ -z "$NEW" ] || [ ! -e "$NEW" ] || rm -f "$NEW"
-	[ -z "$bm" ] || [ ! -e "$bm" ] || rm -f "$bm" "$bm.zero"
+	if [ "$NEW_OWNED" = 1 ] && [ -n "$NEW" ] && [ -e "$NEW" ]; then
+		rm -f "$NEW"
+	fi
+	if [ "$BMAP_OWNED" = 1 ] && [ -n "$bm" ] && [ -e "$bm" ]; then
+		rm -f "$bm" "$bm.zero"
+	fi
 	if [ "$RW_HELD" = 1 ]; then
 		mount -o remount,ro / || echo "albox-flash: failed to restore read-only root" >&2
 	fi
@@ -75,6 +100,7 @@ resolve_root_disk() {
 		[ -d "$dir" ] || continue
 		candidate=${dir##*/}
 		[ -e "$dir/$root_part" ] || continue
+		[ "$root_part" = "${candidate}p1" ] || die "root is not physical single p1: $root_src"
 		cid=$(tr -d '[:space:]' < "$dir/device/cid" 2>/dev/null) || cid=
 		[ -n "$cid" ] || continue
 		DISK=$candidate
@@ -95,8 +121,24 @@ fetch_bmap() {
 	url=$1
 	bmap_url=$(bmap_url_for "$url")
 	bm="$WORK/albox-flash-bmap.$$"
+	[ ! -e "$bm" ] || die "unexpected bmap stage: $bm"
+	BMAP_OWNED=1
 	wget -q -O "$bm" "$bmap_url" || die "bmap fetch failed: $bmap_url"
 	checksum=$(bmap_validate "$bm" "$bm.zero") || die "invalid bmap: $bmap_url"
+}
+
+refuse_staged_file() {
+	[ ! -e "$NEW" ] || die "unexpected staged file: $NEW"
+}
+
+verify_physical_p1_arm() {
+	config_is_armed "$CONF" "$1" "$2" "$CID" ||
+		die "physical p1 readback does not match the armed URL, bmap and CID"
+}
+
+verify_physical_p1_unarmed() {
+	config_is_unarmed "$CONF" || die "physical p1 readback is not an unarmed baseline"
+	[ ! -e "$BAK" ] || die "physical p1 readback still has a backup"
 }
 
 arm() {
@@ -105,21 +147,25 @@ arm() {
 	url_ok "$url" || die "unsafe or unstamped URL: $url"
 	resolve_root_disk
 	mkdir -p "$WORK" || die "cannot create work directory: $WORK"
+	refuse_staged_file
 	fetch_bmap "$url"
 	config_is_unarmed "$CONF" || die "extlinux.conf is not in the clean unarmed state"
 	[ ! -e "$BAK" ] || die "unexpected backup: $BAK"
-	[ ! -e "$NEW" ] || die "unexpected staged file: $NEW"
 	if [ "$test_only" = 1 ]; then
 		echo "TEST url=$url bmap=$checksum cid=$CID"
 		return 0
 	fi
 	begin_mutation
 	cp "$CONF" "$BAK" || die "cannot save extlinux.conf.bak"
+	NEW_OWNED=1
 	write_armed_config "$CONF" "$NEW" "$url" "$checksum" "$CID" || die "cannot stage armed config"
 	sync || die "sync before rename failed"
 	mv "$NEW" "$CONF" || die "rename of armed config failed"
+	NEW_OWNED=0
 	NEW=
 	sync || die "sync after rename failed"
+	remount_ro_for_readback
+	verify_physical_p1_arm "$url" "$checksum"
 	echo "ARMED url=$url bmap=$checksum cid=$CID"
 }
 
@@ -141,21 +187,29 @@ status() {
 }
 
 cancel() {
+	resolve_root_disk
+	refuse_staged_file
 	if config_is_armed "$CONF"; then
 		[ -f "$BAK" ] && [ -r "$BAK" ] || die "armed state has no readable backup"
 		config_is_unarmed "$BAK" || die "backup is not an unarmed baseline"
 		begin_mutation
+		NEW_OWNED=1
 		cp "$BAK" "$NEW" || die "cannot stage restored config"
 		sync || die "sync before restore rename failed"
 		mv "$NEW" "$CONF" || die "restore rename failed"
+		NEW_OWNED=0
 		NEW=
 		sync || die "sync after restore rename failed"
 		rm -f "$BAK" || die "cannot remove backup"
+		remount_ro_for_readback
+		verify_physical_p1_unarmed
 		echo "CANCELLED"
 	elif [ -e "$BAK" ]; then
 		cmp -s "$BAK" "$CONF" || die "stale backup differs from extlinux.conf; manual recovery required"
 		begin_mutation
 		rm -f "$BAK" || die "cannot remove stale backup"
+		remount_ro_for_readback
+		verify_physical_p1_unarmed
 		echo "STALE-BACKUP-REMOVED"
 	else
 		die "not armed and no backup present"
@@ -177,6 +231,16 @@ release_root_ro() {
 	echo "albox-flash: failed to restore read-only root" >&2
 	armed_hint
 	return 1
+}
+
+remount_ro_for_readback() {
+	if [ "$RW_HELD" = 1 ]; then
+		release_root_ro || die "cannot read back physical p1 while root is read-write"
+	elif ! mount -o remount,ro /; then
+		echo "albox-flash: failed to restore read-only root" >&2
+		armed_hint
+		die "cannot read back physical p1 while root is read-write"
+	fi
 }
 
 prompt_and_reboot() {

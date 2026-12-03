@@ -31,6 +31,7 @@ COMMON_LIB = COMMON / "albox-writer-lib.sh"
 WRITER = FILES / "albox-flash-writer.sh"
 STREAM_SRC = COMMON / "albox-flash-stream.c"
 INIT = FILES / "init"
+ALBOX_FLASH = FILES / "albox-flash"
 INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T575-target-test")
 
@@ -466,6 +467,43 @@ class TargetBusyBoxTest(unittest.TestCase):
         print("TARGET head -c (rejected as expected): rc=%s %s" % (
             head_c.returncode, head_c.stderr.splitlines()[0] if head_c.stderr else "no diagnostic"))
         self.assertNotEqual(head_c.returncode, 0)
+
+    def test_target_overlay_root_gate(self):
+        case = SCRATCH / "overlay-gate"
+        shutil.rmtree(case, ignore_errors=True)
+        case.mkdir()
+        self.addCleanup(shutil.rmtree, case, True)
+        case.joinpath("mounts").write_text(
+            "overlay / overlay rw,relatime,lowerdir=/mnt/albox-lower,"
+            "upperdir=/data/overlay/root/single/upper 0 0\n"
+        )
+        conf = case / "extlinux.conf"
+        conf.write_text(c2.UNARMED)
+        stage = case / "extlinux.conf.new"
+        stage.write_text("UNOWNED-STAGE\n")
+        env = os.environ.copy()
+        env.update({
+            "PATH": "%s:%s" % (self.wrappers, os.environ.get("PATH", "")),
+            "ALBOX_LIB": str(LIB),
+            "ALBOX_COMMON_LIB": str(COMMON_LIB),
+            "ALBOX_PROC": str(case),
+            "ALBOX_EXTLINUX": str(conf),
+            "ALBOX_TMP": str(case / "work"),
+        })
+        for args in (("--status",), (self.urls["full"],)):
+            result = subprocess.run(
+                [self.qemu, "-L", str(self.root), str(self.root / "bin/busybox.nosuid"),
+                 "sh", str(ALBOX_FLASH), *args],
+                cwd=self.root, env=env, capture_output=True, text=True, timeout=30,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("overlay root is not supported", output, output)
+        self.assertEqual(conf.read_text(), c2.UNARMED)
+        self.assertEqual(stage.read_text(), "UNOWNED-STAGE\n")
+        self.assertFalse((case / "work").exists())
+        self.assertFalse((case / "extlinux.conf.bak").exists())
+        print("PASS target overlay gate: qemu BusyBox refuses before work, backup or stage")
 
     def test_static_option_guard_rejects_target_unsupported_forms(self):
         for name, text in (

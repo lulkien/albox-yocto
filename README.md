@@ -198,6 +198,20 @@ read-only root it briefly remounts read-write for the extlinux edit and restores
 read-only. A missing or different layout stamp, or a 1 GiB p1, is refused before
 any fetch or extlinux edit.
 
+On an MP image with an active full-root overlay, every `albox-flash` mode refuses
+before reading the selector, fetching the bmap, remounting or staging anything:
+the `/boot` path in the merged root belongs to the upper, so even `--status`
+would be misleading. To arm a single-layout update, boot the plain read-only
+lower in safe mode by adding `albox.mp.safe=1` to the `APPEND` of the `bsp`
+label in the physical p1 `extlinux.conf`. That boots ext4 `ro` with no overlay
+upper; installed overlay packages are temporarily absent. `albox-flash` then
+requires the root to be physical p1 on the disk bearing the selected CID, with
+PARTUUID `abcd1234-01`, LABEL `rootfs` and the fixed 2 GiB geometry. It remounts
+p1 read-write only for the selector edit, restores read-only and reads the
+physical p1 `extlinux.conf` back before printing `ARMED`; the URL, bmap checksum
+and CID must match. `--cancel` uses the same p1 gate and readback. A
+pre-existing `extlinux.conf.new` is refused and never deleted by cleanup.
+
 With `--now`, arming completes before the console asks `Reboot now and flash?
 [y/N]`. Only an interactive `y` syncs and reboots into flash mode. An empty
 answer, `n`, EOF, non-interactive stdin, a failed arm, or a failed reboot leaves
