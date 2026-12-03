@@ -426,7 +426,7 @@ exit 0
         'mount_data "$dev"': 'mount_data "%s"' % data_image,
         '[ "$data_src" != "$dev" ]': '[ "$data_src" != "%s" ]' % data_image,
         "/proc/mounts": str(case / "proc/mounts"),
-        '$2 == "/mnt/data"': '$2 == "%s"' % (case / "mnt"),
+        '-v mountpoint="$DATA_MOUNT"': '-v mountpoint="%s"' % (case / "mnt"),
         "/mnt/data": str(case / "mnt"),
         "/etc/albox-rootfs-layout": str(etc / "albox-rootfs-layout"),
         "/etc/albox-slot-size-bytes": str(etc / "albox-slot-size-bytes"),
