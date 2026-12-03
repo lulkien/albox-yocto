@@ -18,10 +18,13 @@ for poky_path in ("poky/bitbake/lib", "poky/meta/lib"):
 
 from oe.package_manager.ipk import OpkgPM
 from oe.rootfs import Rootfs
+from test_mp_app_feed import make_ipk, publisher
 
 ARCHS = ("all", "cortexa53", "solovox_z8pro")
 DEFAULT_URI = "http://10.21.50.2:8081"
 OVERRIDE_URI = "http://feed.example.test:9999"
+MP_URI = DEFAULT_URI + "/mp-apps"
+MP_OVERRIDE_URI = OVERRIDE_URI + "/mp-apps"
 ARCH_PRIORITIES = {
     "all": 1,
     "any": 6,
@@ -67,7 +70,9 @@ def check_static_files():
     require("## Serve opkg package feeds" in readme, "README feed section missing")
     for text in ("scripts/yocto-ipk.service", "bitbake package-index", "ALBOX_OPKG_FEED_URI", "unsigned", "same checkout state"):
         require(text in readme, f"README omits {text}")
-    require('IMAGE_FEATURES:remove = "package-management"' in mp_image, "MP image still has package management")
+    require(f'ALBOX_MP_APP_FEED_URI ??= "{MP_URI}"' in mp_image, "MP app feed URI default missing")
+    require('PACKAGE_FEED_URIS = "${ALBOX_MP_APP_FEED_URI}"' in mp_image, "MP image does not select the app feed")
+    require("package-management" in mp_image, "MP image lost package management")
     require("package-management" in headless_image, "headless image lost package management")
     print("static files: :8080 server untouched, :8081 unit, README and MP recipe checked")
 
@@ -119,23 +124,26 @@ def check_poky_feed_generation(feed_archs):
 
         mp_lines = generated_config(
             base / "mp",
-            FakeData(DEFAULT_URI, feed_archs, image_features="read-only-rootfs overlayfs-etc"),
+            FakeData(MP_URI, feed_archs, image_features="read-only-rootfs package-management"),
             feed_archs,
         )
-        require(mp_lines == [], f"MP image got feed config: {mp_lines!r}")
-        print("MP config: base-feeds.conf absent without package-management")
+        require(mp_lines == expected_lines(MP_URI, archs), f"MP app feed config wrong: {mp_lines!r}")
+        for line in mp_lines:
+            print(f"MP config: {line}")
 
 
-def bitbake_environment(override_uri=None):
+def bitbake_environment(target="albox-image-graphics", assignments=None):
     init = shlex.quote(str(ROOT / "poky/oe-init-build-env"))
     build_dir = shlex.quote(str(ROOT))
-    if override_uri is None:
-        bitbake_command = "bitbake -e albox-image-graphics"
+    target = shlex.quote(target)
+    if not assignments:
+        bitbake_command = f"bitbake -e {target}"
     else:
+        lines = "".join(f'{name} = "{value}"\n' for name, value in assignments.items())
         bitbake_command = (
             'f=/dev/shm/albox-feed-override.conf; '
-            f'printf \'ALBOX_OPKG_FEED_URI = "%s"\\n\' {shlex.quote(override_uri)} > "$f"; '
-            'bitbake -R "$f" -e albox-image-graphics; status=$?; rm -f "$f"; exit $status'
+            f"printf '%s' {shlex.quote(lines)} > \"$f\"; "
+            f'bitbake -R "$f" -e {target}; status=$?; rm -f "$f"; exit $status'
         )
     inner = f"set +u; . {init} {build_dir} >/dev/null; set -u; {bitbake_command}"
     result = subprocess.run(
@@ -168,12 +176,27 @@ def check_bitbake_env():
         require(value == expected[name], f"{name}={value!r}, expected {expected[name]!r}")
         print(f'bitbake -e: {name}="{value}"')
 
-    override_output = bitbake_environment(OVERRIDE_URI)
+    override_output = bitbake_environment(assignments={"ALBOX_OPKG_FEED_URI": OVERRIDE_URI})
     override_uri = env_var(override_output, "ALBOX_OPKG_FEED_URI")
     override_uris = env_var(override_output, "PACKAGE_FEED_URIS")
     require(override_uri == OVERRIDE_URI, f"override ALBOX_OPKG_FEED_URI={override_uri!r}")
     require(override_uris == OVERRIDE_URI, f"override PACKAGE_FEED_URIS={override_uris!r}")
     print(f'bitbake -e override: PACKAGE_FEED_URIS="{override_uris}"')
+
+    mp_output = bitbake_environment("albox-image-graphics-mp")
+    mp_uri = env_var(mp_output, "ALBOX_MP_APP_FEED_URI")
+    mp_uris = env_var(mp_output, "PACKAGE_FEED_URIS")
+    require(mp_uri == MP_URI, f"MP feed URI default={mp_uri!r}")
+    require(mp_uris == MP_URI, f"MP PACKAGE_FEED_URIS={mp_uris!r}")
+    print(f'bitbake -e MP: PACKAGE_FEED_URIS="{mp_uris}"')
+
+    mp_override_output = bitbake_environment(
+        "albox-image-graphics-mp",
+        assignments={"ALBOX_MP_APP_FEED_URI": MP_OVERRIDE_URI},
+    )
+    mp_override_uris = env_var(mp_override_output, "PACKAGE_FEED_URIS")
+    require(mp_override_uris == MP_OVERRIDE_URI, f"MP feed override={mp_override_uris!r}")
+    print(f'bitbake -e MP override: PACKAGE_FEED_URIS="{mp_override_uris}"')
     return values["PACKAGE_FEED_ARCHS"]
 
 
@@ -199,6 +222,27 @@ def check_loopback_opkg_update(feed_archs):
             (arch_dir / "Packages").write_text(index)
             (arch_dir / "Packages.gz").write_bytes(gzip.compress(index.encode()))
 
+        source = base / "source"
+        for arch in archs:
+            (source / arch).mkdir(parents=True)
+        make_ipk(source / "all" / "mp-feed-app_1.0_all.ipk", "mp-feed-app", "1.0", "all")
+        make_ipk(source / "all" / "busybox_1.0_all.ipk", "busybox", "1.0", "all")
+        allowlist = base / "apps.txt"
+        allowlist.write_text("mp-feed-app\n")
+        manifest = base / "manifest"
+        manifest.write_text("mp-app-helper 1.0\n")
+        publisher.publish(source, feed / "mp-apps", allowlist, manifest)
+        prior_index = (feed / "mp-apps/all/Packages").read_bytes()
+        protected = base / "protected.txt"
+        protected.write_text("busybox\n")
+        try:
+            publisher.publish(source, feed / "mp-apps", protected, manifest)
+        except publisher.PublisherError:
+            pass
+        else:
+            raise AssertionError("protected base package was accepted by the MP publisher")
+        require((feed / "mp-apps/all/Packages").read_bytes() == prior_index, "failed publish changed prior index")
+
         class QuietHandler(http.server.SimpleHTTPRequestHandler):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, directory=str(feed), **kwargs)
@@ -212,25 +256,6 @@ def check_loopback_opkg_update(feed_archs):
         try:
             port = server.server_address[1]
             base_uri = f"http://127.0.0.1:{port}"
-            rootfs = base / "rootfs"
-            feed_lines = generated_config(rootfs, FakeData(base_uri, feed_archs), feed_archs)
-            require(feed_lines == expected_lines(base_uri, archs), f"loopback config wrong: {feed_lines!r}")
-
-            lists = base / "lists"
-            lists.mkdir()
-            conf = base / "opkg.conf"
-            conf.write_text(
-                "\n".join(
-                    [
-                        f"option lists_dir {lists}",
-                        f"option status_file {base / 'status'}",
-                        f"option info_dir {base / 'info'}",
-                    ]
-                    + [f"arch {arch} {priority}" for arch, priority in ARCH_PRIORITIES.items()]
-                    + feed_lines
-                )
-                + "\n"
-            )
             env = os.environ.copy()
             library_paths = [
                 str(libs / "libsolv-native/usr/lib"),
@@ -239,21 +264,49 @@ def check_loopback_opkg_update(feed_archs):
             if env.get("LD_LIBRARY_PATH"):
                 library_paths.append(env["LD_LIBRARY_PATH"])
             env["LD_LIBRARY_PATH"] = ":".join(library_paths)
-            command = [str(opkg), "-f", str(conf), "-o", str(rootfs), "--volatile-cache"]
 
-            update = subprocess.run(command + ["update"], capture_output=True, text=True, env=env, timeout=120)
-            require(update.returncode == 0, f"opkg update failed: {update.stdout}\n{update.stderr}")
-            updated = [line for line in update.stdout.splitlines() if line.startswith("Updated source")]
-            require(len(updated) == len(archs), f"opkg updated {updated!r}, expected {len(archs)} feeds")
-            print(f"opkg update -> {updated[-1]}")
+            def update_and_list(uri, label):
+                rootfs = base / f"{label}-rootfs"
+                lists = base / f"{label}-lists"
+                lists.mkdir()
+                feed_lines = generated_config(rootfs, FakeData(uri, feed_archs), feed_archs)
+                require(feed_lines == expected_lines(uri, archs), f"{label} config wrong: {feed_lines!r}")
+                conf = base / f"{label}-opkg.conf"
+                conf.write_text(
+                    "\n".join(
+                        [
+                            f"option lists_dir {lists}",
+                            f"option status_file {base / (label + '-status')}",
+                            f"option info_dir {base / (label + '-info')}",
+                        ]
+                        + [f"arch {arch} {priority}" for arch, priority in ARCH_PRIORITIES.items()]
+                        + feed_lines
+                    )
+                    + "\n"
+                )
+                command = [str(opkg), "-f", str(conf), "-o", str(rootfs), "--volatile-cache"]
+                update = subprocess.run(command + ["update"], capture_output=True, text=True, env=env, timeout=120)
+                require(update.returncode == 0, f"{label} opkg update failed: {update.stdout}\n{update.stderr}")
+                updated = [line for line in update.stdout.splitlines() if line.startswith("Updated source")]
+                require(len(updated) == len(archs), f"{label} opkg updated {updated!r}, expected {len(archs)} feeds")
+                print(f"{label} opkg update -> {updated[-1]}")
+                listing = subprocess.run(command + ["list"], capture_output=True, text=True, env=env, timeout=120)
+                require(listing.returncode == 0, f"{label} opkg list failed: {listing.stdout}\n{listing.stderr}")
+                return listing.stdout
 
-            listing = subprocess.run(command + ["list"], capture_output=True, text=True, env=env, timeout=120)
-            require(listing.returncode == 0, f"opkg list failed: {listing.stdout}\n{listing.stderr}")
+            plain_listing = update_and_list(base_uri, "plain")
             for arch in archs:
                 package = f"feed-test-{arch}"
-                matches = [line for line in listing.stdout.splitlines() if line.startswith(package + " ")]
-                require(bool(matches), f"{package} missing from opkg list")
+                matches = [line for line in plain_listing.splitlines() if line.startswith(package + " ")]
+                require(bool(matches), f"{package} missing from plain opkg list")
                 print(f"opkg list -> {matches[0]}")
+
+            mp_listing = update_and_list(base_uri + "/mp-apps", "mp")
+            app = [line for line in mp_listing.splitlines() if line.startswith("mp-feed-app ")]
+            require(bool(app), "allowed app missing from MP opkg list")
+            require(not [line for line in mp_listing.splitlines() if line.startswith("busybox ")], "protected base in MP list")
+            print(f"MP opkg list -> {app[0]}")
+            print("PASS MP app feed: three app URLs, override, allowed app visible, protected base absent; failed publish retains prior index", flush=True)
         finally:
             server.shutdown()
             server.server_close()

@@ -131,15 +131,39 @@ Build the image and its feed from the same checkout state. Installing packages
 built from a different state can replace Yocto's musl, BusyBox or OpenSSL with
 incompatible builds and break the board. The feed is unsigned, so serve it only
 on a trusted network; Yocto `PACKAGE_FEED_SIGN` / `sign_ipk` can add signing
-later. The MP graphics image removes `package-management`, so it gets no
-`base-feeds.conf`; installing into its read-only root needs the MP overlay
-instead.
+later.
+
+The MP graphics image keeps `package-management`, but its three `src/gz` URLs
+point at `${ALBOX_MP_APP_FEED_URI}` (default
+`http://10.21.50.2:8081/mp-apps`) instead of the general feed. Override that
+variable in `conf/local.conf` before building to move all three MP URLs. Use
+the application-only publisher after rebuilding packages:
+
+```sh
+python3 scripts/publish-mp-app-feed.py
+```
+
+The publisher copies only packages named in
+`scripts/mp-app-feed-allowlist.txt` from `tmp/deploy/ipk/` into
+`tmp/deploy/ipk/mp-apps/{all,cortexa53,solovox_z8pro}/` and indexes them with
+`opkg-make-index`. It refuses kernel, bootloader and base ABI names, and any
+allowlisted application whose dependencies are neither installed in the MP
+image nor themselves allowed. Publication is atomic: a refused publish leaves
+the last good `Packages` index in place.
+
+On an MP overlay root, `/usr/bin/opkg` is a guard around the packaged binary at
+`/usr/libexec/albox-mp/opkg`. `opkg install` requires a writable overlay root
+with a read-only ext4 lower mount and at least 16 MiB and 128 free inodes on
+`/`; other subcommands pass through. This is an advisory preflight, not a
+quota: root can bypass it and a postinstall can still exhaust the data
+partition.
 
 The config and a loopback feed can be checked without a board or an image
 build:
 
 ```sh
 python3 meta-solovox/tests/test_opkg_feed.py
+python3 meta-solovox/tests/test_mp_app_feed.py
 ```
 
 Use the timestamped artifact names (for example

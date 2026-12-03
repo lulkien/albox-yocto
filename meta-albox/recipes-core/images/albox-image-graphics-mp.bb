@@ -6,14 +6,16 @@ require recipes-core/images/albox-image-graphics-common.inc
 IMAGE_INSTALL:append:solovox-z8pro = " sgc-examples update-rc.d base-passwd shadow ${VIRTUAL-RUNTIME_update-alternatives}"
 IMAGE_FEATURES += "read-only-rootfs package-management"
 ROOTFS_RO_UNNEEDED = ""
+ALBOX_MP_APP_FEED_URI ??= "http://10.21.50.2:8081/mp-apps"
+PACKAGE_FEED_URIS = "${ALBOX_MP_APP_FEED_URI}"
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 ALBOX_MP_SOURCE_DIR := "${THISDIR}/files"
 ALBOX_MP_ID_SLOT = "${@'A' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo' else 'single'}"
-SRC_URI:append = " file://albox-root-mount-policy file://albox-mp-lower-id.py file://albox-mp-reset"
+SRC_URI:append = " file://albox-root-mount-policy file://albox-mp-lower-id.py file://albox-mp-reset file://albox-mp-opkg"
 
 # Append after read_only_rootfs_hook, which rewrites BusyBox's root remount.
-ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_read_only_rootfs;"
+ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_read_only_rootfs; albox_mp_install_opkg_guard;"
 
 # image.bbclass appends reproducible_final_image_task during inherit, so this
 # helper runs after the final mtime pass; mtime is excluded from the ID digest.
@@ -46,4 +48,14 @@ albox_mp_read_only_rootfs() {
 	install -m 0755 "${ALBOX_MP_SOURCE_DIR}/albox-mp-reset" "$root/sbin/albox-mp-reset"
 	[ ! -f "$root/etc/default/rcS" ] || sed -i 's/^ROOTFS_READ_ONLY=.*/ROOTFS_READ_ONLY=yes/' "$root/etc/default/rcS"
 	[ -e "$root/dev/console" ] || mknod -m 600 "$root/dev/console" c 5 1
+}
+
+albox_mp_install_opkg_guard() {
+	root=${IMAGE_ROOTFS}
+	wrapper="$root/usr/bin/opkg"
+	real="$root/usr/libexec/albox-mp/opkg"
+	[ -f "$wrapper" ] || bbfatal "MP opkg binary missing"
+	install -d "$root/usr/libexec/albox-mp"
+	mv "$wrapper" "$real"
+	install -m 0755 "${ALBOX_MP_SOURCE_DIR}/albox-mp-opkg" "$wrapper"
 }

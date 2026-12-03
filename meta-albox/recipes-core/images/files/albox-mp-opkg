@@ -1,0 +1,37 @@
+#!/bin/sh
+set -u
+
+real=${ALBOX_MP_OPKG_REAL:-/usr/libexec/albox-mp/opkg}
+mounts=${ALBOX_MP_OPKG_MOUNTS:-/proc/mounts}
+
+fail() {
+	echo "opkg install refused: $1" >&2
+	exit 1
+}
+
+if [ "$#" -lt 1 ] || [ "$1" != install ]; then
+	exec "$real" "$@"
+fi
+
+root_fs=$(awk '$2 == "/" { print $3; exit }' "$mounts")
+root_opts=$(awk '$2 == "/" { print $4; exit }' "$mounts")
+[ "$root_fs" = overlay ] || fail "root is not a verified writable overlay"
+case ",$root_opts," in
+	*,rw,*) ;;
+	*) fail "overlay root is not writable" ;;
+esac
+awk '$2 == "/mnt/albox-lower" && $3 == "ext4" && $4 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }' "$mounts" || fail "MP ext4 lower is not mounted read-only"
+
+blocks=$(df -P / 2>/dev/null | awk 'NR == 2 { print $4; exit }')
+inodes=$(stat -f -c %f / 2>/dev/null)
+case "$blocks" in
+	''|*[!0-9]*) fail "cannot read free bytes on /" ;;
+esac
+bytes=$((blocks * 1024))
+case "$inodes" in
+	''|*[!0-9]*) fail "cannot read free inodes on /" ;;
+esac
+[ "$bytes" -ge 16777216 ] || fail "only $bytes free bytes on / (need 16777216)"
+[ "$inodes" -ge 128 ] || fail "only $inodes free inodes on / (need 128)"
+
+exec "$real" "$@"
