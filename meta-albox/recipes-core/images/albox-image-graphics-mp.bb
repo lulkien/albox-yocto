@@ -3,9 +3,9 @@ LICENSE = "MIT"
 require recipes-core/images/albox-image-common.inc
 require recipes-core/images/albox-image-graphics-common.inc
 
-IMAGE_INSTALL:append:solovox-z8pro = " sgc-examples"
-IMAGE_FEATURES += "read-only-rootfs"
-IMAGE_FEATURES:remove = "package-management"
+IMAGE_INSTALL:append:solovox-z8pro = " sgc-examples update-rc.d base-passwd shadow ${VIRTUAL-RUNTIME_update-alternatives}"
+IMAGE_FEATURES += "read-only-rootfs package-management"
+ROOTFS_RO_UNNEEDED = ""
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 ALBOX_MP_SOURCE_DIR := "${THISDIR}/files"
