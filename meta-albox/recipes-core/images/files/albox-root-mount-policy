@@ -1,0 +1,19 @@
+#!/bin/sh
+# Run twice: before and after BusyBox mount -a. The lower stays read-only.
+fail() {
+	echo "albox-root-mount-policy: $*" >/dev/console
+	while :; do sleep 60; done
+}
+root=$(awk '$2 == "/" { print $3, $4; exit }' /proc/mounts)
+set -- $root
+case "$1" in
+	overlay)
+		case ",$2," in *,rw,*) ;; *) fail "overlay root is not rw" ;; esac
+		awk '$2 == "/mnt/albox-lower" && $3 == "ext4" && $4 ~ /(^|,)ro(,|$)/ { ok=1 } END { exit !ok }' /proc/mounts || fail "overlay lower is not ext4,ro"
+		;;
+	ext4)
+		case ",$2," in *,ro,*) ;; *) mount -o remount,ro / || fail "cannot remount plain root ro" ;; esac
+		awk '$2 == "/" && $3 == "ext4" && $4 ~ /(^|,)ro(,|$)/ { ok=1 } END { exit !ok }' /proc/mounts || fail "plain root is not ro"
+		;;
+	*) fail "unexpected root filesystem ${1:-none}" ;;
+esac

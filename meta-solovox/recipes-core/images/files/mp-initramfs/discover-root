@@ -1,0 +1,45 @@
+#!/bin/sh
+# Source after /proc and /sys are mounted. Return ROOT_DEV DATA_DEV SLOT.
+discover_root() {
+	selection=
+	for word in $(cat /proc/cmdline); do
+		case "$word" in root=PARTUUID=*) [ -z "$selection" ] || return 1; selection=${word#root=PARTUUID=} ;; esac
+	done
+	case "$selection" in
+		abcd1234-01) slot=single; expected_data=2; expected_root=1 ;;
+		abcd1234-02) slot=A; expected_data=4; expected_root=2 ;;
+		abcd1234-03) slot=B; expected_data=4; expected_root=3 ;;
+		*) return 1 ;;
+	esac
+	rootdev=$(blkid -t "PARTUUID=$selection" -o device 2>/dev/null) || return 1
+	set -- $rootdev
+	[ "$#" -eq 1 ] && [ -b "$1" ] || return 1
+	rootdev=$1
+	part=${rootdev##*/}
+	[ "$(cat "/sys/class/block/$part/partition" 2>/dev/null)" = "$expected_root" ] || return 1
+	diskpath=$(readlink -f "/sys/class/block/$part/..") || return 1
+	disk=${diskpath##*/}
+	[ -b "/dev/$disk" ] || return 1
+	ROOT_DEV=$rootdev
+	SLOT=$slot
+	DATA_DEV=
+	DATA_REASON="missing LABEL=data on selected disk"
+	expected_device=
+	data_count=0
+	for entry in /sys/class/block/$disk/*/partition; do
+		[ -f "$entry" ] || continue
+		candidate=${entry%/partition}
+		candidate=${candidate##*/}
+		[ "$(cat "$entry")" != "$expected_data" ] || expected_device="/dev/$candidate"
+		[ "$(blkid -p -s LABEL -o value "/dev/$candidate" 2>/dev/null)" = data ] || continue
+		data_count=$((data_count + 1))
+		[ "$(cat "$entry")" = "$expected_data" ] && DATA_DEV="/dev/$candidate"
+	done
+	if [ "$data_count" -gt 1 ]; then DATA_DEV=; DATA_REASON="duplicate LABEL=data on selected disk"; fi
+	if [ "$data_count" -eq 1 ] && [ -z "$DATA_DEV" ]; then DATA_REASON="LABEL=data is on wrong partition"; fi
+	if [ "$data_count" -eq 0 ] && [ -n "$expected_device" ] && [ -z "$(blkid -p -s TYPE -o value "$expected_device" 2>/dev/null)" ]; then
+		DATA_REASON="data partition is unformatted"
+	fi
+	export ROOT_DEV DATA_DEV DATA_REASON SLOT
+	return 0
+}

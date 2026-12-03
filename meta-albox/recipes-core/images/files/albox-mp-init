@@ -1,0 +1,47 @@
+#!/bin/sh
+# MP early boot. No mount below /oldroot is ever writable.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+reason() { echo "albox-mp-init: $*" >/dev/console; }
+halt_boot() { reason "$*; halting"; while :; do sleep 60; done; }
+plain_boot() {
+	reason "$*; booting plain ext4,ro"
+	umount /data 2>/dev/null || true
+	mkdir -p /oldroot/proc /oldroot/sys /oldroot/dev
+	mount --move /proc /oldroot/proc || halt_boot "cannot move proc"
+	mount --move /sys /oldroot/sys || halt_boot "cannot move sys"
+	mount --move /dev /oldroot/dev || halt_boot "cannot move dev"
+	exec switch_root /oldroot /sbin/init
+}
+mount_present() {
+	awk -v target="$1" -v type="$2" '$2 == target && $3 == type { found=1 } END { exit !found }' /proc/mounts
+}
+mount_present /proc proc || mount -t proc proc /proc || halt_boot "proc mount failed"
+mount_present /sys sysfs || mount -t sysfs sysfs /sys || halt_boot "sys mount failed"
+mount -t devtmpfs devtmpfs /dev || halt_boot "dev mount failed"
+mdev -s
+. /sbin/discover-root
+if ! discover_root; then halt_boot "root selector invalid"; fi
+mount -t ext4 -o ro,noload "$ROOT_DEV" /oldroot || halt_boot "lower mount failed: $ROOT_DEV"
+[ -n "$DATA_DEV" ] || plain_boot "$DATA_REASON"
+[ "$(blkid -p -s TYPE -o value "$DATA_DEV" 2>/dev/null)" = ext4 ] || plain_boot "data is not formatted ext4"
+# Geometry changes and resize run before data can become an overlay upper.
+if ! /sbin/grow-data --mp-initramfs "$DATA_DEV" /oldroot; then plain_boot "data growth preflight failed"; fi
+mount -t ext4 -o rw,nodev,nosuid "$DATA_DEV" /data || plain_boot "data mount failed"
+dd if=/dev/zero of=/data/.albox-write-probe bs=4096 count=1 conv=fsync >/dev/null 2>&1 || plain_boot "data is unwritable or full"
+rm -f /data/.albox-write-probe || plain_boot "data write probe cleanup failed"
+state="/data/overlay/root/$SLOT"
+mkdir -p "$state/upper" "$state/work" /merged || plain_boot "upper/work creation failed or data full"
+[ ! -e /data/overlay/etc ] || reason "old /etc overlay retained at /mnt/data/overlay/etc"
+mount -t overlay overlay -o "lowerdir=/oldroot,upperdir=$state/upper,workdir=$state/work" /merged || plain_boot "overlay mount failed"
+mkdir -p /merged/mnt/albox-lower /merged/mnt/data /merged/proc /merged/sys /merged/dev /merged/home /merged/root || halt_boot "merged mountpoints unavailable"
+mount --move /oldroot /merged/mnt/albox-lower || halt_boot "cannot move lower"
+mount --move /data /merged/mnt/data || halt_boot "cannot move data"
+mount --move /proc /merged/proc || halt_boot "cannot move proc"
+mount --move /sys /merged/sys || halt_boot "cannot move sys"
+mount --move /dev /merged/dev || halt_boot "cannot move dev"
+for tree in home root; do
+	[ -d "/merged/mnt/data/$tree" ] || cp -a "/merged/mnt/albox-lower/$tree" "/merged/mnt/data/$tree" || halt_boot "$tree seed failed"
+	mount --bind "/merged/mnt/data/$tree" "/merged/$tree" || halt_boot "$tree bind failed"
+done
+exec switch_root /merged /sbin/init

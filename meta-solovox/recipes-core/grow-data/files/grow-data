@@ -10,6 +10,21 @@
 ### END INIT INFO
 
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
+MP_INITRAMFS=0
+DATA_MOUNT=/mnt/data
+STAMP_ROOT=
+if [ "${1:-}" = --mp-initramfs ]; then
+	MP_INITRAMFS=1
+	dev=$2
+	STAMP_ROOT=$3
+	DATA_MOUNT=/data
+else
+	# A root overlay must never be active while changing its upper partition.
+	if awk '$2 == "/" && $3 == "overlay" { found=1 } END { exit !found }' /proc/mounts; then
+		echo 'grow-data: refusing active overlay root' >&2
+		exit 1
+	fi
+fi
 
 log() {
 	echo "grow-data: $*" >&2
@@ -17,19 +32,21 @@ log() {
 
 mount_data() {
 	target=$1
-	if busybox mount -t ext4 -o rw,nodev,nosuid "$target" /mnt/data 2>/dev/null; then
+	if busybox mount -t ext4 -o rw,nodev,nosuid "$target" "$DATA_MOUNT" 2>/dev/null; then
 		return 0
 	fi
-	if busybox mount -o remount,rw,nodev,nosuid /mnt/data 2>/dev/null; then
+	if busybox mount -o remount,rw,nodev,nosuid "$DATA_MOUNT" 2>/dev/null; then
 		return 0
 	fi
-	log "cannot mount $target on /mnt/data"
+	log "cannot mount $target on $DATA_MOUNT"
 	return 1
 }
 
 fail() {
 	log "$*"
-	if [ -n "$dev" ]; then
+	if [ "$MP_INITRAMFS" = 1 ]; then
+		exit 1
+	elif [ -n "$dev" ]; then
 		mount_data "$dev" || true
 	else
 		mount_data LABEL=data || true
@@ -39,7 +56,9 @@ fail() {
 
 mdev -s
 
-dev=$(busybox blkid | sed -n 's/^\([^:]*\):.*LABEL="data".*/\1/p' | head -n 1)
+if [ "$MP_INITRAMFS" != 1 ]; then
+	dev=$(busybox blkid | sed -n 's/^\([^:]*\):.*LABEL="data".*/\1/p' | head -n 1)
+fi
 if [ -z "$dev" ]; then
 	fail "no device with LABEL=data found"
 fi
@@ -62,8 +81,8 @@ if [ ! -r "/sys/class/block/$part/start" ] || [ ! -r "/sys/class/block/$part/siz
 fi
 
 start=$(cat "/sys/class/block/$part/start")
-layout=$(cat /etc/albox-rootfs-layout 2>/dev/null || true)
-slot_bytes=$(cat /etc/albox-slot-size-bytes 2>/dev/null || true)
+layout=$(cat "$STAMP_ROOT/etc/albox-rootfs-layout" 2>/dev/null || true)
+slot_bytes=$(cat "$STAMP_ROOT/etc/albox-slot-size-bytes" 2>/dev/null || true)
 case "$slot_bytes" in
 	''|*[!0-9]*) fail "invalid or missing rootfs slot size stamp" ;;
 esac
@@ -140,7 +159,7 @@ fi
 
 if [ "$table_end" -lt "$last" ]; then
 	log "growing $part from $table_end to $last sectors"
-	if grep -q ' /mnt/data ' /proc/mounts && ! umount /mnt/data; then
+	if grep -q " $DATA_MOUNT " /proc/mounts && ! umount "$DATA_MOUNT"; then
 		fail "cannot unmount /mnt/data before growing the partition table"
 	fi
 	fdisk_rc=0
@@ -160,7 +179,7 @@ if [ "$table_end" -lt "$last" ]; then
 	wd=
 	if { exec 3>/dev/watchdog; } 2>/dev/null; then wd=1; else log "no /dev/watchdog; rebooting without backstop"; fi
 	disarm() { if [ -n "$wd" ]; then printf V >&3; exec 3>&-; wd=; fi; }
-	if ! busybox mount -o remount,ro /; then
+	if [ "$MP_INITRAMFS" != 1 ] && ! busybox mount -o remount,ro /; then
 		disarm
 		fail "cannot remount / read-only; not rebooting; table grown, next boot resizes"
 	fi
@@ -168,7 +187,7 @@ if [ "$table_end" -lt "$last" ]; then
 	reboot -f
 	rc=$?
 	# Only reached if the restart call failed.
-	if busybox mount -o remount,rw /; then
+	if [ "$MP_INITRAMFS" != 1 ] && busybox mount -o remount,rw /; then
 		disarm
 		fail "reboot -f returned $rc; table grown, next boot resizes"
 	fi
@@ -193,9 +212,9 @@ pbytes=$(( psize * 512 ))
 if [ "$fsbytes" -lt "$((pbytes - 1048576))" ]; then
 	log "resizing $dev filesystem from $fsbytes to $pbytes bytes online"
 	mount_data "$dev" || fail "cannot mount $dev for online resize"
-	data_src=$(busybox awk '$2 == "/mnt/data" { print $1; exit }' /proc/mounts)
+	data_src=$(busybox awk -v mountpoint="$DATA_MOUNT" '$2 == mountpoint { print $1; exit }' /proc/mounts)
 	if [ "$data_src" != "$dev" ]; then
-		fail "/mnt/data is mounted from ${data_src:-nothing}, not $dev; not resizing"
+		fail "$DATA_MOUNT is mounted from ${data_src:-nothing}, not $dev; not resizing"
 	fi
 	if ! resize2fs "$dev"; then
 		fail "resize2fs failed on $dev"
@@ -206,6 +225,9 @@ else
 fi
 
 mount_data "$dev" || exit 1
+if [ "$MP_INITRAMFS" = 1 ]; then
+	umount "$DATA_MOUNT" || fail "cannot unmount data after resize"
+fi
 
 log "data ready on $dev"
 exit 0
