@@ -2,13 +2,15 @@ SUMMARY = "Ophub Allwinner BSP kernel and H618 Z8Pro device trees"
 LICENSE = "CLOSED"
 inherit deploy
 COMPATIBLE_MACHINE = "^solovox-z8pro$"
+# The project ethfix .dtso is superseded by the pinned x98h-100mb DTB below;
+# it stays in the layer so this change can be reverted with one recipe edit.
 SRC_URI = "https://github.com/ophub/kernel/releases/download/kernel_stable/6.18.53.tar.gz;downloadfilename=6.18.53.tar.gz \
-           file://sun50i-h618-z8pro-ethfix.dtso \
+           https://raw.githubusercontent.com/ophub/amlogic-s9xxx-armbian/92b3255e030d19bb1c21f50f3b5a0794ab1155b5/build-armbian/armbian-files/platform-files/allwinner/bootfs/dtb/allwinner/sun50i-h618-x98h-100mb.dtb;downloadfilename=sun50i-h618-x98h-100mb.dtb;name=x98h100mb \
            file://extlinux.conf"
 SRC_URI[sha256sum] = "269dd8ded019f829723968a236bac40335dc9488aac8f22cf1afd5b9f3a20bb7"
+SRC_URI[x98h100mb.sha256sum] = "9d75d44c390b9b114a779bfffe741f662d9fd116d3014c988daa7e03181ec5ed"
 
 S = "${WORKDIR}"
-DEPENDS += "dtc-native"
 PROVIDES += "virtual/kernel"
 PACKAGES = "${PN}"
 RPROVIDES:${PN} += "kernel kernel-base kernel-image kernel-modules"
@@ -26,19 +28,13 @@ do_compile() {
 	tar -xzf ${WORKDIR}/6.18.53/boot-6.18.53-ophub.tar.gz -C ${WORKDIR}/bsp/boot
 	tar -xzf ${WORKDIR}/6.18.53/dtb-allwinner-6.18.53-ophub.tar.gz -C ${WORKDIR}/bsp/dtbs
 	tar -xzf ${WORKDIR}/6.18.53/modules-6.18.53-ophub.tar.gz -C ${WORKDIR}/bsp/modules
-	${STAGING_BINDIR_NATIVE}/dtc -@ -I dts -O dtb -o ${WORKDIR}/sun50i-h618-z8pro-ethfix.dtbo ${WORKDIR}/sun50i-h618-z8pro-ethfix.dtso
-	base=$(find ${WORKDIR}/bsp/dtbs -name sun50i-h618-x98h.dtb -print -quit)
-	[ -n "$base" ] || bbfatal "Vendor H618 X98H DTB missing from BSP archive"
-	${STAGING_BINDIR_NATIVE}/fdtoverlay -i "$base" -o ${WORKDIR}/sun50i-h618-z8pro-ethfix.dtb ${WORKDIR}/sun50i-h618-z8pro-ethfix.dtbo
-	${STAGING_BINDIR_NATIVE}/dtc -I dtb -O dts ${WORKDIR}/sun50i-h618-z8pro-ethfix.dtb -o ${WORKDIR}/merged.dts
-	grep -A4 'ethernet-phy@1' ${WORKDIR}/merged.dts | grep -q 'reg = <0x00>' || bbfatal "Z8Pro Ethernet PHY overlay did not set MDIO address 0"
 }
 
 do_install() {
 	install -d ${D}/boot/dtbs/allwinner ${D}/boot/extlinux ${D}/lib/modules
 	install -m 0755 ${WORKDIR}/bsp/boot/vmlinuz-6.18.53-ophub ${D}/boot/vmlinuz-6.18.53-ophub
 	cp -r --no-preserve=ownership ${WORKDIR}/bsp/dtbs/. ${D}/boot/dtbs/allwinner/
-	install -m 0644 ${WORKDIR}/sun50i-h618-z8pro-ethfix.dtb ${D}/boot/dtbs/allwinner/
+	install -m 0644 ${WORKDIR}/sun50i-h618-x98h-100mb.dtb ${D}/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
 	install -m 0644 ${WORKDIR}/extlinux.conf ${D}/boot/extlinux/extlinux.conf
 	cp -r --no-preserve=ownership ${WORKDIR}/bsp/modules/6.18.53-ophub ${D}/lib/modules/
 	for link in build source; do
