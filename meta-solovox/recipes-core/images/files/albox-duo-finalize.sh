@@ -126,11 +126,21 @@ build_slot_payloads() {
 	a_label=${10}
 	b_label=${11}
 	slot_bytes=${12}
+	mp_mode=${13:-}
+	hash_helper=${14:-}
 
 	[ -f "$a_image" ] || fail "missing A payload: $a_image"
 	[ "$(stat -c %s "$a_image")" -eq "$slot_bytes" ] || fail "A payload is not ${slot_bytes} bytes"
 	[ "$(fs_value "$a_image" 'Filesystem volume name')" = "$a_label" ] || fail "A label mismatch"
 	[ "$(fs_value "$a_image" 'Filesystem UUID')" = "$a_uuid" ] || fail "A UUID mismatch"
+
+	a_id=
+	if [ "$mp_mode" = mp ]; then
+		[ -f "$hash_helper" ] || fail "missing MP lower-ID helper: $hash_helper"
+		a_id=$(debugfs -R 'cat /etc/albox-mp-lower-id' "$a_image" 2>/dev/null)
+		printf '%s\n' "$a_id" | grep -Eq '^A-[0-9a-f]{64}$' ||
+			fail "MP A payload has no valid A-<digest> lower ID: ${a_id:-missing}"
+	fi
 
 	a_copy="$work/rootfs-A.img"
 	b_copy="$work/rootfs-B.img"
@@ -144,7 +154,6 @@ build_slot_payloads() {
 	printf 'rm /etc/fstab\nwrite %s /etc/fstab\n' "$work/fstab-B" > "$work/debugfs-B"
 	debugfs -w -f "$work/debugfs-B" "$b_copy" >/dev/null 2>&1 || fail "cannot rewrite B fstab"
 	tune2fs -f -L "$b_label" -U "$b_uuid" "$b_copy" >/dev/null 2>&1 || fail "cannot set B filesystem identity"
-	e2fsck -fy "$b_copy" >/dev/null 2>&1 || fail "B filesystem check failed"
 
 	[ "$(fs_value "$b_copy" 'Filesystem volume name')" = "$b_label" ] || fail "B label mismatch"
 	[ "$(fs_value "$b_copy" 'Filesystem UUID')" = "$b_uuid" ] || fail "B UUID mismatch"
@@ -159,6 +168,22 @@ build_slot_payloads() {
 	case "$b_fstab" in
 		*abcd1234-02*) fail "B fstab still points at A: $b_fstab" ;;
 	esac
+
+	b_id=
+	if [ "$mp_mode" = mp ]; then
+		b_tree="$work/rootfs-B-tree"
+		rm -rf "$b_tree"
+		mkdir -p "$b_tree" || fail "cannot create B tree staging"
+		debugfs -R "rdump / $b_tree" "$b_copy" >/dev/null 2>&1 || fail "cannot export B tree before ID generation"
+		rm -f "$b_tree/etc/albox-mp-lower-id"
+		b_id=$(python3 "$hash_helper" "$b_tree" B) || fail "B lower-ID hash failed"
+		printf '%s\n' "$b_id" | grep -Eq '^B-[0-9a-f]{64}$' || fail "invalid generated B lower ID: ${b_id:-missing}"
+		[ "$b_id" != "$a_id" ] || fail "A/B lower IDs are identical"
+		printf '%s\n' "$b_id" > "$work/lower-id-B"
+		printf 'rm /etc/albox-mp-lower-id\nwrite %s /etc/albox-mp-lower-id\n' "$work/lower-id-B" > "$work/debugfs-id-B"
+		debugfs -w -f "$work/debugfs-id-B" "$b_copy" >/dev/null 2>&1 || fail "cannot write B lower ID"
+	fi
+	e2fsck -fy "$b_copy" >/dev/null 2>&1 || fail "B filesystem check failed"
 
 	for slot in A B; do
 		if [ "$slot" = A ]; then
@@ -192,6 +217,14 @@ if int(root.findtext("BlocksCount")) != expected // 4096:
     raise SystemExit("duo-finalize: %s BlocksCount mismatch" % bmap)
 PY
 	done
+	if [ "$mp_mode" = mp ]; then
+		final_a=$(debugfs -R 'cat /etc/albox-mp-lower-id' "$a_copy" 2>/dev/null)
+		final_b=$(debugfs -R 'cat /etc/albox-mp-lower-id' "$b_copy" 2>/dev/null)
+		[ "$final_a" = "$a_id" ] || fail "final A lower ID changed"
+		[ "$final_b" = "$b_id" ] || fail "final B lower ID changed"
+		[ "$final_a" != "$final_b" ] || fail "final A/B lower IDs are identical"
+		printf 'duo-finalize: MP lower IDs A=%s B=%s\n' "$final_a" "$final_b"
+	fi
 	printf 'duo-finalize: A/B payloads %d bytes, bmap+gzip pairs deployed\n' "$slot_bytes"
 }
 
@@ -203,7 +236,7 @@ case ${1:-} in
 		build_boot_partition "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}"
 		;;
 	payloads)
-		build_slot_payloads "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}"
+		build_slot_payloads "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" "${14:-}" "${15:-}"
 		;;
 	*)
 		fail "usage: $0 check-wic|p1|payloads ..."

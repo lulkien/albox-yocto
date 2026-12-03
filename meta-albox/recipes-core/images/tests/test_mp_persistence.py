@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """MP boot-policy and image wiring checks without a BitBake image build."""
 from pathlib import Path
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -9,6 +11,10 @@ ROOT = Path(__file__).resolve().parents[4]
 RECIPE = ROOT / 'meta-albox/recipes-core/images/albox-image-graphics-mp.bb'
 POLICY = ROOT / 'meta-albox/recipes-core/images/files/albox-root-mount-policy'
 INIT = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-init'
+STATE = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-overlay-state'
+RESET = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-reset'
+HASH = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-lower-id.py'
+MP_INIT_RECIPE = ROOT / 'meta-albox/recipes-core/mp-init/albox-mp-init_1.0.bb'
 DISCOVER = ROOT / 'meta-solovox/recipes-core/images/files/mp-initramfs/discover-root'
 APPEND = ROOT / 'meta-solovox/recipes-core/images/albox-image-%.bbappend'
 SINGLE_CONF = ROOT / 'meta-solovox/recipes-kernel/linux/files/extlinux.conf'
@@ -54,7 +60,12 @@ def check_fallback(case, reason, mutation=None):
             assert before in source
             source = source.replace(before, after, 1)
         source = source.replace('PATH=/sbin:/bin:/usr/sbin:/usr/bin', f'PATH={fakebin}:/usr/bin:/bin')
+        (path / 'cmdline').write_text('console=ttyS0 root=PARTUUID=abcd1234-01 ro\n')
+        source = source.replace('/proc/cmdline', str(path / 'cmdline'))
         source = source.replace('. /sbin/discover-root', ':')
+        source = source.replace('. /sbin/albox-mp-overlay-state',
+                                'mp_read_lower_id() { MP_ID=single-0123456789abcdef; }; '
+                                'mp_read_request() { MP_REQUEST_OP=; }')
         source = source.replace('if ! discover_root; then halt_boot "root selector invalid"; fi',
                                 f'ROOT_DEV=/dev/fake-root; SLOT=single; DATA_DEV={"/dev/fake-data" if case in ("unformatted", "full") else ""}; DATA_REASON="{reason}"')
         source = source.replace('/sbin/grow-data --mp-initramfs', '/bin/true')
@@ -134,6 +145,390 @@ def check_discovery(slot, case, mutation=None):
             assert 'unformatted' in fields[2], fields
 
 
+def state_script(path, body, mutation=None):
+    source = STATE.read_text().replace('>/dev/console', f'>>{path}/console')
+    if mutation:
+        before, after = mutation
+        assert before in source
+        source = source.replace(before, after, 1)
+    (path / 'state').write_text(source)
+    runner = path / 'runner'
+    runner.write_text(body + '\n')
+    return subprocess.run(['/bin/sh', str(runner)], capture_output=True, text=True, timeout=10, cwd=path)
+
+
+def check_state():
+    id_a = 'single-' + 'a' * 64
+    id_b = 'single-' + 'b' * 64
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        (lower / 'etc').mkdir(parents=True)
+        data.mkdir()
+        (lower / 'etc/albox-mp-lower-id').write_text(id_a + '\n')
+        prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
+        first = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_select_upper; ' +
+                            'printf installed >"$MP_UPPER/opkg-marker"; printf "%s\\n" "$MP_UPPER"')
+        assert first.returncode == 0 and (data / f'overlay/root/single/ids/{id_a}/upper/opkg-marker').read_text() == 'installed', first
+        assert (data / 'overlay/root/single/active-id').read_text().strip() == id_a
+        second = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_select_upper; '
+                              'cat "$MP_UPPER/opkg-marker"')
+        assert second.returncode == 0 and second.stdout.strip() == 'installed', second
+        (lower / 'etc/albox-mp-lower-id').write_text(id_b + '\n')
+        changed = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_select_upper; '
+                               'test ! -e "$MP_UPPER/opkg-marker"; cat "$MP_DATA/overlay/root/single/active-id"')
+        assert changed.returncode == 0 and changed.stdout.strip() == id_b, changed
+        assert (data / f'overlay/root/single/retired/{id_a}').read_text().strip() == id_a
+        assert (data / f'overlay/root/single/ids/{id_a}/upper/opkg-marker').read_text() == 'installed'
+        (lower / 'etc/albox-mp-lower-id').write_text(id_a + '\n')
+        rollback = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_select_upper; '
+                                'cat "$MP_UPPER/opkg-marker"')
+        assert rollback.returncode == 0 and rollback.stdout.strip() == 'installed', rollback
+    print('PASS MP state: changed ID clean; same ID persistent; A rollback exact; old pair dormant')
+
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        (lower / 'etc').mkdir(parents=True)
+        data.mkdir()
+        (lower / 'etc/albox-mp-lower-id').write_text(id_a + '\n')
+        legacy = data / 'overlay/root/single'
+        (legacy / 'upper').mkdir(parents=True)
+        (legacy / 'work').mkdir()
+        (legacy / 'upper/legacy-marker').write_text('kept\n')
+        (legacy / 'ids').mkdir(parents=True)
+        (legacy / 'ids/.stage.left/upper').mkdir(parents=True)
+        (legacy / f'ids/{id_a}/upper').mkdir(parents=True)
+        prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
+        recovered = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_select_upper; '
+                                 'test ! -e "$MP_UPPER/legacy-marker"')
+        assert recovered.returncode == 0, recovered
+        assert any((legacy / 'legacy').glob('pair.*/upper/legacy-marker'))
+        assert not (legacy / 'ids/.stage.left').exists()
+        assert (legacy / 'incomplete' / id_a).exists()
+        assert (legacy / 'active-id').read_text().strip() == id_a
+    print('PASS MP state: legacy pair quarantined; interrupted staging recovered before upper use')
+
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        (lower / 'etc').mkdir(parents=True)
+        pair = data / 'overlay/root/single/ids' / id_a
+        pair.parent.mkdir(parents=True)
+        target = data / 'outside-pair'
+        (target / 'upper').mkdir(parents=True)
+        (target / 'work').mkdir()
+        (target / 'upper/marker').write_text('untouched\n')
+        pair.symlink_to(target, target_is_directory=True)
+        (lower / 'etc/albox-mp-lower-id').write_text(id_a + '\n')
+        prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
+        rejected = state_script(path, prefix + '. ./state; if mp_select_upper; then exit 77; fi; '
+                                'test -z "${MP_UPPER:-}"')
+        assert rejected.returncode == 0, rejected
+        assert 'ID pair is a symlink' in (path / 'console').read_text()
+        assert pair.is_symlink() and (target / 'upper/marker').read_text() == 'untouched\n'
+    print('PASS MP state: symlinked ID pair rejected before upper selection')
+
+
+def check_slot_symlink(mutation=None):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        outside = path / 'outside'
+        (lower / 'etc').mkdir(parents=True)
+        (data / 'overlay/root').mkdir(parents=True)
+        outside.mkdir()
+        (data / 'overlay/root/single').symlink_to(outside, target_is_directory=True)
+        (lower / 'etc/albox-mp-lower-id').write_text('single-' + 'a' * 64 + '\n')
+        prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
+        result = state_script(path, prefix + '. ./state; mp_select_upper', mutation)
+        assert result.returncode != 0, result
+        assert not list(outside.iterdir()), 'state was created outside the data filesystem'
+        assert 'overlay state ancestor is unsafe' in (path / 'console').read_text()
+    print('PASS MP state: symlinked slot directory rejected before upper selection')
+
+
+def check_lower_id_symlink(mutation=None):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        (lower / 'etc').mkdir(parents=True)
+        target = path / 'forged-id'
+        target.write_text('single-' + 'a' * 64 + '\n')
+        (lower / 'etc/albox-mp-lower-id').symlink_to(target)
+        result = state_script(path, f'MP_LOWER={lower}; MP_SLOT=single\n. ./state; mp_read_lower_id', mutation)
+        assert result.returncode != 0, result
+        assert 'lower ID is missing or not a regular file' in (path / 'console').read_text()
+    print('PASS MP state: symlinked lower ID rejected')
+
+
+def check_unconfirmed_factory(mutation=None):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        data = path / 'data'
+        data.mkdir()
+        (data / 'user-marker').write_text('keep\n')
+        result = state_script(path, f'MP_DATA={data}; MP_ID=single-' + 'a' * 64 +
+                              '\nMP_SLOT=single\n. ./state; mp_process_reset factory no-confirm ""', mutation)
+        assert result.returncode != 0, result
+        assert (data / 'user-marker').read_text() == 'keep\n'
+        assert 'factory reset needs confirm=ERASE-DATA' in (path / 'console').read_text()
+    print('PASS MP reset: unconfirmed factory request preserves data')
+
+
+def check_packaged_init():
+    recipe = MP_INIT_RECIPE.read_text()
+    body = recipe.split('do_install() {\n', 1)[1].split('\n}', 1)[0]
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        result = subprocess.run(['/bin/sh', '-ec', body], capture_output=True, text=True,
+                                env=dict(os.environ, D=str(path), WORKDIR=str(INIT.parent)))
+        assert result.returncode == 0, result
+        installed_init = (path / 'init').read_text()
+        assert '. /sbin/albox-mp-overlay-state' in installed_init
+        assert (path / 'sbin/albox-mp-overlay-state').is_file()
+        assert 'FILES:${PN} = "/init /sbin/albox-mp-overlay-state"' in recipe
+    print('PASS MP package: /init sources the helper at its installed /sbin path')
+
+
+def check_reset():
+    nonce_soft = 'soft1'
+    nonce_factory = 'factory2'
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        (lower / 'etc').mkdir(parents=True)
+        data.mkdir()
+        (lower / 'etc/albox-mp-lower-id').write_text('single-' + 'a' * 64 + '\n')
+        prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
+        setup = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_select_upper; '
+                             'printf installed >"$MP_UPPER/opkg-marker"; printf user >"$MP_DATA/user-marker"')
+        assert setup.returncode == 0, setup
+        soft = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_write_request soft ' + nonce_soft +
+                            '; mp_read_request; mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"')
+        assert soft.returncode == 0, soft
+        assert (data / 'user-marker').read_text() == 'user'
+        assert not (data / ('overlay/root/single/ids/single-' + 'a' * 64 + '/upper/opkg-marker')).exists()
+        assert list((data / f'overlay/root/single/reset/single-{"a" * 64}-{nonce_soft}/upper').glob('opkg-marker'))
+        assert (data / f'.mp-control/consumed/{nonce_soft}').exists()
+        assert not (data / '.mp-control/reset-request').exists()
+
+        (data / 'another-file').write_text('old')
+        factory = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_write_request factory ' +
+                               nonce_factory + ' ERASE-DATA; mp_read_request; '
+                               'mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"')
+        assert factory.returncode == 0, factory
+        assert not (data / 'user-marker').exists() and not (data / 'another-file').exists()
+        assert not (data / 'overlay').exists()
+        assert (data / f'.mp-control/consumed/{nonce_factory}').exists()
+
+        (data / 'after-factory').write_text('new')
+        replay = state_script(path, prefix + '. ./state; mp_write_request factory ' + nonce_factory +
+                              ' ERASE-DATA; mp_read_request; '
+                              'mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"')
+        assert replay.returncode == 0 and 'already consumed' in (path / 'console').read_text(), replay
+        assert (data / 'after-factory').read_text() == 'new', 'a completed nonce repeated the factory wipe'
+        assert not (data / '.mp-control/reset-request').exists()
+
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        (lower / 'etc').mkdir(parents=True)
+        data.mkdir()
+        (lower / 'etc/albox-mp-lower-id').write_text('single-' + 'a' * 64 + '\n')
+        prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
+        (data / 'user-marker').write_text('old')
+        interrupted = state_script(
+            path, prefix + '. ./state; mp_read_lower_id; mp_write_request factory interrupt ERASE-DATA; '
+            'mp_read_request; mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"; '
+            'exit 0',
+            mutation=('mp_reset_factory || return 1',
+                      'find "$MP_DATA" -xdev -mindepth 1 -maxdepth 1 ! -name .mp-control -print | '
+                      'head -n 1 | while IFS= read -r entry; do rm -rf "$entry"; done\nexit 3'))
+        assert interrupted.returncode == 3, interrupted
+        assert (data / '.mp-control/reset-request').exists(), 'durable intent vanished during a partial wipe'
+        resumed = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_read_request; '
+                               'mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"; '
+                               'test ! -e "$MP_DATA/user-marker"')
+        assert resumed.returncode == 0 and (data / '.mp-control/consumed/interrupt').exists(), resumed
+    print('PASS MP reset: soft preserves user marker; factory removes it; interruption resumes before upper mount')
+
+
+def check_factory_control(mutation=None):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        data = path / 'data'
+        data.mkdir()
+        outside = path / 'outside'
+        outside.write_text('untouched\n')
+        prefix = f'MP_DATA={data}; MP_SLOT=single\n'
+        queued = state_script(path, prefix + '. ./state; mp_write_request factory cleanup ERASE-DATA')
+        assert queued.returncode == 0, queued
+        control = data / '.mp-control'
+        (control / 'stale').write_text('old\n')
+        (control / '.hidden').write_text('old\n')
+        (control / 'old-dir').mkdir()
+        (control / 'old-dir/child').write_text('old\n')
+        (control / 'old-link').symlink_to(outside)
+        (control / 'consumed/prior-valid').write_text('prior-valid\n')
+        (control / 'consumed/stale-consumed').write_text('old\n')
+        (control / 'consumed/.hidden').write_text('old\n')
+        (control / 'consumed/old-dir').mkdir()
+        (control / 'consumed/old-link').symlink_to(outside)
+        (data / 'user-marker').write_text('old\n')
+        body = prefix + '. ./state; mp_read_request || exit 1; '
+        body += 'mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"'
+        wiped = state_script(path, body, mutation)
+        assert wiped.returncode == 0, wiped
+        assert not (data / 'user-marker').exists()
+        assert outside.read_text() == 'untouched\n'
+        assert set(p.name for p in control.iterdir()) == {'consumed'}
+        assert (control / 'consumed/cleanup').is_file()
+        assert {p.name for p in (control / 'consumed').iterdir()} == {'prior-valid', 'cleanup'}
+        (data / 'after-wipe').write_text('new\n')
+        replay = state_script(path, prefix + '. ./state; mp_write_request factory cleanup ERASE-DATA; '
+                              'mp_read_request; mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"')
+        assert replay.returncode == 0 and (data / 'after-wipe').read_text() == 'new\n', replay
+    print('PASS MP reset: command factory clears stale control and invalid consumed entries; nonce cannot replay')
+
+
+def check_factory_find_failure(after_entry):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        data = path / 'data'
+        data.mkdir()
+        (data / 'user-marker').write_text('old\n')
+        (data / 'other-marker').write_text('old\n')
+        (path / 'bin').mkdir()
+        fake = path / 'bin/find'
+        if after_entry:
+            fake.write_text(f'#!/bin/sh\n/bin/rm -f {data}/user-marker\nprintf "%s\\n" {data}/user-marker\nexit 7\n')
+        else:
+            fake.write_text('#!/bin/sh\nexit 7\n')
+        fake.chmod(0o755)
+        prefix = f'MP_DATA={data}; MP_SLOT=single\n'
+        queued = state_script(path, prefix + '. ./state; mp_write_request factory retry ERASE-DATA')
+        assert queued.returncode == 0, queued
+        body = f'PATH={path}/bin:$PATH; export PATH\n' + prefix
+        body += '. ./state; mp_read_request || exit 1; mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"'
+        failed = state_script(path, body)
+        assert failed.returncode != 0, failed
+        assert (data / '.mp-control/reset-request').is_file()
+        assert not (data / '.mp-control/consumed/retry').exists()
+        assert (data / 'other-marker').is_file()
+        assert 'scan or deletion failed' in (path / 'console').read_text()
+        resumed = state_script(path, prefix + '. ./state; mp_read_request || exit 1; '
+                               'mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"')
+        assert resumed.returncode == 0, resumed
+        assert not (data / 'other-marker').exists()
+        assert (data / '.mp-control/consumed/retry').is_file()
+    print('PASS MP reset: failed find scan retains request and resumes' + (' after partial deletion' if after_entry else ''))
+
+
+def check_factory_delete_failure():
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        data = path / 'data'
+        data.mkdir()
+        (data / 'user-marker').write_text('old\n')
+        (path / 'bin').mkdir()
+        fake = path / 'bin/rm'
+        fake.write_text('#!/bin/sh\nexit 7\n')
+        fake.chmod(0o755)
+        prefix = f'MP_DATA={data}; MP_SLOT=single\n'
+        queued = state_script(path, prefix + '. ./state; mp_write_request factory retry-delete ERASE-DATA')
+        assert queued.returncode == 0, queued
+        body = f'PATH={path}/bin:$PATH; export PATH\n' + prefix
+        body += '. ./state; mp_read_request || exit 1; mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"'
+        failed = state_script(path, body)
+        assert failed.returncode != 0, failed
+        assert (data / 'user-marker').is_file()
+        assert (data / '.mp-control/reset-request').is_file()
+        assert not (data / '.mp-control/consumed/retry-delete').exists()
+        resumed = state_script(path, prefix + '. ./state; mp_read_request || exit 1; '
+                               'mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"')
+        assert resumed.returncode == 0 and not (data / 'user-marker').exists(), resumed
+    print('PASS MP reset: failed deletion retains request and resumes')
+
+
+def check_reset_command():
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        (path / 'bin').mkdir()
+        (path / 'data').mkdir()
+        mounts = ('overlay / overlay rw,relatime 0 0\n'
+                  '/dev/loop0 /mnt/albox-lower ext4 ro,relatime 0 0\n'
+                  f'/dev/loop1 {path / "data"} ext4 rw,nodev,nosuid 0 0\n')
+        (path / 'mounts').write_text(mounts)
+        (path / 'data/user-marker').write_text('keep\n')
+        (path / 'bin/reboot').write_text('#!/bin/sh\necho REBOOT-CALLED\n')
+        (path / 'bin/reboot').chmod(0o755)
+        source = RESET.read_text().replace('/mnt/data', str(path / 'data'))
+        source = source.replace('/proc/mounts', str(path / 'mounts'))
+        source = source.replace('PATH=/sbin:/bin:/usr/sbin:/usr/bin', f'PATH={path}/bin:/usr/bin:/bin')
+        script = path / 'albox-mp-reset'
+        script.write_text(source)
+        script.chmod(0o755)
+        env = dict(os.environ, PATH=f'{path}/bin:/usr/bin:/bin')
+        result = subprocess.run([str(script), '--soft'], capture_output=True, text=True, env=env, timeout=5)
+        assert result.returncode == 0 and 'REBOOT-CALLED' in result.stdout, result
+        request = (path / 'data/.mp-control/reset-request').read_text()
+        assert 'op=soft' in request and 'nonce=' in request
+        assert (path / 'data/user-marker').read_text() == 'keep\n'
+        assert not list((path / 'data/.mp-control/consumed').iterdir())
+
+        unconfirmed = subprocess.run([str(script), '--factory'], capture_output=True, text=True, env=env, timeout=5)
+        assert unconfirmed.returncode != 0 and '--confirm-erase-data' in unconfirmed.stderr, unconfirmed
+        assert (path / 'data/user-marker').read_text() == 'keep\n'
+        shutil.rmtree(path / 'data/.mp-control')
+        outside = path / 'outside-control'
+        outside.mkdir()
+        (path / 'data/.mp-control').symlink_to(outside, target_is_directory=True)
+        refused = subprocess.run([str(script), '--soft'], capture_output=True, text=True, env=env, timeout=5)
+        assert refused.returncode != 0 and 'reset control path is unsafe' in refused.stderr, refused
+        assert not list(outside.iterdir())
+        state_prefix = f'MP_DATA={path / "data"}; MP_SLOT=single\n'
+        for operation in ('mp_read_request', 'mp_write_request soft blocked'):
+            result = state_script(path, state_prefix + '. ./state; ' + operation)
+            assert result.returncode != 0, result
+        assert not list(outside.iterdir())
+    print('PASS MP reset command: queues a synced request and reboots; never deletes a live upper')
+    print('PASS MP reset: symlinked control refused without outside writes')
+
+
+def check_boot_modes():
+    text = INIT.read_text()
+    function = text.split('parse_boot_mode() {\n', 1)[1].split('\n}\nmount_present /proc proc', 1)[0]
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        for cmdline, expected in (
+            ('console=ttyS0 root=PARTUUID=abcd1234-01 ro albox.mp.safe=1', 'safe=1 op= nonce= confirm= reason='),
+            ('root=PARTUUID=abcd1234-01 albox.mp.reset=soft:n1', 'safe=0 op=soft nonce=n1 confirm= reason='),
+            ('root=PARTUUID=abcd1234-01 albox.mp.reset=factory:f1 albox.mp.confirm=ERASE-DATA',
+             'safe=0 op=factory nonce=f1 confirm=ERASE-DATA reason='),
+            ('root=PARTUUID=abcd1234-01 albox.mp.reset=factory:f1', 'reason=factory reset needs confirm=ERASE-DATA'),
+            ('root=PARTUUID=abcd1234-01 albox.mp.safe=1 albox.mp.reset=soft:n1', 'reason=safe and reset boot'),
+            ('root=PARTUUID=abcd1234-01 albox.mp.safe=1 albox.mp.safe=1', 'reason=duplicate safe boot argument'),
+            ('root=PARTUUID=abcd1234-01 albox.mp.reset=soft:bad!', 'reason=invalid reset nonce'),
+        ):
+            (path / 'cmdline').write_text(cmdline + '\n')
+            source = ('parse_boot_mode() {\n' + function + '\n}\n'
+                      'parse_boot_mode\n'
+                      'printf "safe=%s op=%s nonce=%s confirm=%s reason=%s\\n" '
+                      '"$MP_SAFE" "$MP_RESET_OP" "$MP_RESET_NONCE" "$MP_RESET_CONFIRM" "$MP_MODE_REASON"\n')
+            source = source.replace('/proc/cmdline', str(path / 'cmdline'))
+            result = subprocess.run(['/bin/sh', '-c', source], capture_output=True, text=True, timeout=5)
+            assert result.returncode == 0 and expected in result.stdout, (cmdline, result)
+    assert '"${MP_SAFE:-0}" = 1' in DISCOVER.read_text(), 'safe mode did not skip data discovery'
+    print('PASS MP boot modes: exact safe, one-shot soft/factory nonces; conflicts and unconfirmed factory plain ro')
+
+
 def mutation_killed(label, check):
     try:
         check()
@@ -211,6 +606,38 @@ def main():
     mutated_awk = awk.group(1).replace('gsub(/ rw /, " ro ")', 'gsub(/ rw /, " rw ")')
     assert mutated_awk != awk.group(1)
     mutation_killed('selector ro', lambda: assert_selector_ro(mutated_awk, SINGLE_CONF))
+
+    assert 'albox_mp_write_lower_id' in recipe and 'albox-mp-lower-id.py' in recipe
+    assert 'do_image[file-checksums] += "${ALBOX_MP_SOURCE_DIR}/albox-mp-lower-id.py:True"' in recipe
+    assert 'albox-mp-reset' in recipe and '/sbin/albox-mp-overlay-state' in init
+    assert 'mp_select_upper || plain_boot' in init and 'mp_process_reset' in init
+    assert 'lowerdir=/oldroot,upperdir=$MP_UPPER,workdir=$MP_WORK' in init
+    check_packaged_init()
+    check_state()
+    check_slot_symlink()
+    check_lower_id_symlink()
+    check_unconfirmed_factory()
+    mutation_killed('symlinked slot directory', lambda: check_slot_symlink((
+        '[ -d "$1" ] && [ ! -L "$1" ] || return 1',
+        '[ -d "$1" ] || return 1')))
+    mutation_killed('symlinked lower ID', lambda: check_lower_id_symlink((
+        'mp_file_ok() { [ -f "$1" ] && [ ! -L "$1" ]; }',
+        'mp_file_ok() { [ -f "$1" ]; }')))
+    mutation_killed('unconfirmed factory reset', lambda: check_unconfirmed_factory((
+        '[ "$confirm" = ERASE-DATA ] || { mp_fail "factory reset needs confirm=ERASE-DATA"; return 1; }',
+        ':')))
+    check_reset()
+    check_factory_control()
+    check_factory_find_failure(False)
+    check_factory_find_failure(True)
+    check_factory_delete_failure()
+    mutation_killed('stale factory control cleanup', lambda: check_factory_control((
+        'find "$control" -xdev -mindepth 1 -maxdepth 1 ! -name reset-request ! -name consumed ! -name factory-in-progress -exec rm -rf -- {} +',
+        ':')))
+    mutation_killed('invalid consumed ledger cleanup', lambda: check_factory_control((
+        'mp_prune_consumed || return 1', ':')))
+    check_reset_command()
+    check_boot_modes()
 
 
 def assert_selector_ro(program, conf):

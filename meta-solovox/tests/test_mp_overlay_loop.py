@@ -18,45 +18,87 @@ def run(*args, **kwargs):
 
 def inside():
     work = Path('/work')
-    for name in ('lower', 'data', 'merged'):
+    for name in ('lower', 'lower-b', 'data', 'merged'):
         (work / name).mkdir(exist_ok=True)
     lower_img = work / 'lower.ext4'
+    lower_b_img = work / 'lower-b.ext4'
     data_img = work / 'data.ext4'
     run('truncate', '-s', '64M', str(lower_img))
     run('truncate', '-s', '64M', str(data_img))
     run('mkfs.ext4', '-q', '-F', '-L', 'rootfs', str(lower_img))
     run('mkfs.ext4', '-q', '-F', '-L', 'data', str(data_img))
     lower_dev = subprocess.check_output(['losetup', '--find', '--show', str(lower_img)], text=True).strip()
+    run('mount', '-t', 'ext4', '-o', 'rw', lower_dev, str(work / 'lower'))
+    (work / 'lower/etc').mkdir()
+    (work / 'lower/etc/albox-mp-lower-id').write_text('single-' + 'a' * 64 + '\n')
+    run('umount', str(work / 'lower'))
+    shutil.copyfile(lower_img, lower_b_img)
+    lower_b_dev = subprocess.check_output(['losetup', '--find', '--show', str(lower_b_img)], text=True).strip()
+    run('mount', '-t', 'ext4', '-o', 'rw', lower_b_dev, str(work / 'lower-b'))
+    (work / 'lower-b/etc/albox-mp-lower-id').write_text('single-' + 'b' * 64 + '\n')
+    run('umount', str(work / 'lower-b'))
     data_dev = subprocess.check_output(['losetup', '--find', '--show', str(data_img)], text=True).strip()
-    lower_mounted = data_mounted = overlay_mounted = False
+    lower_mounted = lower_b_mounted = data_mounted = overlay_mounted = False
     try:
         before = hashlib.sha256(lower_img.read_bytes()).hexdigest()
+        before_b = hashlib.sha256(lower_b_img.read_bytes()).hexdigest()
         run('mount', '-t', 'ext4', '-o', 'ro,noload', lower_dev, str(work / 'lower'))
         lower_mounted = True
+        run('mount', '-t', 'ext4', '-o', 'ro,noload', lower_b_dev, str(work / 'lower-b'))
+        lower_b_mounted = True
         run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', data_dev, str(work / 'data'))
         data_mounted = True
-        for slot in ('single', 'A', 'B'):
-            state = work / 'data/overlay/root' / slot
-            (state / 'upper').mkdir(parents=True)
-            (state / 'work').mkdir()
-            options = f'lowerdir={work}/lower,upperdir={state}/upper,workdir={state}/work'
-            run('mount', '-t', 'overlay', 'overlay', '-o', options, str(work / 'merged'))
-            overlay_mounted = True
-            assert 'rw' in subprocess.check_output(['findmnt', '-no', 'OPTIONS', str(work / 'merged')], text=True)
-            marker = work / 'merged/var/lib/opkg/status'
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(f'{slot}-installed\n')
-            run('umount', str(work / 'merged'))
-            overlay_mounted = False
-            run('mount', '-t', 'overlay', 'overlay', '-o', options, str(work / 'merged'))
-            overlay_mounted = True
-            assert marker.read_text() == f'{slot}-installed\n'
-            run('umount', str(work / 'merged'))
-            overlay_mounted = False
-        state = work / 'data/overlay/root/single'
-        options = f'lowerdir={work}/lower,upperdir={state}/upper,workdir={state}/work'
+        helper = '/repo/meta-albox/recipes-core/images/files/albox-mp-overlay-state'
+
+        def select(lower, expect_success=True):
+            command = (f'MP_DATA={work / "data"}; MP_LOWER={lower}; MP_SLOT=single; '
+                       f'. {helper}; mp_select_upper || exit 1; printf "%s|%s\\n" "$MP_UPPER" "$MP_WORK"')
+            result = subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True)
+            if not expect_success:
+                assert result.returncode != 0 and not result.stdout, result
+                return None
+            assert result.returncode == 0, result
+            selected = result.stdout.strip().split('|')
+            assert len(selected) == 2, selected
+            return Path(selected[0]), Path(selected[1])
+
+        a_upper, a_work = select(work / 'lower')
+        assert a_upper == work / 'data/overlay/root/single/ids' / ('single-' + 'a' * 64) / 'upper'
+        for unsafe in (work / 'data/overlay', work / 'data/overlay/root',
+                       a_upper.parents[2], a_upper.parents[1], a_upper.parent, a_upper, a_work):
+            os.chown(unsafe, 1000, 1000)
+            try:
+                select(work / 'lower', expect_success=False)
+            finally:
+                os.chown(unsafe, 0, 0)
+            assert select(work / 'lower') == (a_upper, a_work)
+        print('PASS MP loop: unowned state path and upper/work refused; root-owned exact-ID pair reused')
+        options = f'lowerdir={work}/lower,upperdir={a_upper},workdir={a_work}'
         run('mount', '-t', 'overlay', 'overlay', '-o', options, str(work / 'merged'))
         overlay_mounted = True
+        assert 'rw' in subprocess.check_output(['findmnt', '-no', 'OPTIONS', str(work / 'merged')], text=True)
+        marker = work / 'merged/var/lib/opkg/status'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('A-installed\n')
+        run('umount', str(work / 'merged'))
+        overlay_mounted = False
+
+        b_upper, b_work = select(work / 'lower-b')
+        assert b_upper != a_upper
+        b_options = f'lowerdir={work}/lower-b,upperdir={b_upper},workdir={b_work}'
+        run('mount', '-t', 'overlay', 'overlay', '-o', b_options, str(work / 'merged'))
+        overlay_mounted = True
+        assert not marker.exists(), 'changed ID reused old upper'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('B-installed\n')
+        run('umount', str(work / 'merged'))
+        overlay_mounted = False
+
+        rolled_upper, rolled_work = select(work / 'lower')
+        assert rolled_upper == a_upper and rolled_work == a_work
+        run('mount', '-t', 'overlay', 'overlay', '-o', options, str(work / 'merged'))
+        overlay_mounted = True
+        assert marker.read_text() == 'A-installed\n', 'rollback did not restore exact A upper'
         (work / 'merged/mnt/albox-lower').mkdir(parents=True, exist_ok=True)
         (work / 'merged/mnt/data').mkdir(parents=True, exist_ok=True)
         run('mount', '--move', str(work / 'lower'), str(work / 'merged/mnt/albox-lower'))
@@ -71,8 +113,8 @@ def inside():
         run('umount', str(work / 'lower'))
         lower_mounted = False
         after = hashlib.sha256(lower_img.read_bytes()).hexdigest()
-        assert before == after, 'lower image changed'
-        print('PASS MP loop: single/duo lower ro,noload; overlay rw; opkg marker persisted; fallback lower unchanged')
+        assert before == after and before_b == hashlib.sha256(lower_b_img.read_bytes()).hexdigest(), 'lower image changed'
+        print('PASS MP loop: per-ID upper isolation, exact-ID rollback, lower ro,noload and unchanged')
     finally:
         if overlay_mounted:
             subprocess.run(['umount', str(work / 'merged')])
@@ -80,8 +122,11 @@ def inside():
             subprocess.run(['umount', str(work / 'data')])
         if lower_mounted:
             subprocess.run(['umount', str(work / 'lower')])
+        if lower_b_mounted:
+            subprocess.run(['umount', str(work / 'lower-b')])
         subprocess.run(['losetup', '-d', data_dev])
         subprocess.run(['losetup', '-d', lower_dev])
+        subprocess.run(['losetup', '-d', lower_b_dev])
 
 
 def main():

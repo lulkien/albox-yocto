@@ -70,6 +70,9 @@ def make_disk(layout, slot):
     nodes = device_nodes(disk)
     if layout == 'single':
         run('mkfs.ext4', '-q', '-F', '-L', 'data', str(Path(f'{disk}p2')))
+    elif slot == 'A':
+        # A and B are distinct immutable lowers before any boot starts.
+        run('dd', f'if={disk}p2', f'of={disk}p3', 'bs=4M', 'conv=notrunc,sparse', 'status=none')
     elif slot == 'B':
         with artifact('albox-image-graphics-solovox-z8pro-duo-rootfs-B-*.rootfs.gz').open('rb') as source:
             decompressed = subprocess.Popen(['gzip', '-dc'], stdin=source, stdout=subprocess.PIPE)
@@ -108,6 +111,9 @@ def prepare_root(root_device, layout):
                 fields[3] = 'defaults,noauto,nodev,nosuid'
                 lines[i] = ' '.join(fields)
         fstab.write_text('\n'.join(lines) + '\n')
+        slot_id = 'single' if layout == 'single' else ('B' if str(root_device).endswith('p3') else 'A')
+        (mountpoint / 'etc/albox-mp-lower-id').write_text(
+            slot_id + '-' + ('b' if slot_id == 'B' else 'a') * 64 + '\n')
         (mountpoint / 'etc/rcS.d/S06grow-data').unlink(missing_ok=True)
         for entry in ('mnt/albox-lower', 'mnt/data', 'proof', 'var/lib/opkg', 'home', 'root'):
             (mountpoint / entry).mkdir(parents=True, exist_ok=True)
@@ -122,6 +128,9 @@ def prepare_root(root_device, layout):
                        '  mkdir -p /var/lib/opkg\n'
                        '  [ -f /var/lib/opkg/mp-marker ] || echo installed >/var/lib/opkg/mp-marker\n'
                        '  cat /var/lib/opkg/mp-marker >>/proc/1/fd/1\n'
+                       '  if [ -f /var/lib/opkg/rollback-marker ]; then\n'
+                       '    echo MP_ROLLBACK_MARKER:$(cat /var/lib/opkg/rollback-marker) >>/proc/1/fd/1\n'
+                       '  fi\n'
                        'fi\necho MP_RCS_END >>/proc/1/fd/1\n')
     finally:
         run('umount', str(mountpoint))
@@ -141,8 +150,12 @@ def prepare_runtime():
     init = init.replace('PATH=/sbin:/bin:/usr/sbin:/usr/bin',
                         'PATH=/work/runtime:/sbin:/bin:/usr/sbin:/usr/bin')
     init = init.replace('. /sbin/discover-root', '. /work/runtime/discover-root')
+    init = init.replace('. /sbin/albox-mp-overlay-state', '. /work/runtime/albox-mp-overlay-state')
     init = init.replace('/sbin/grow-data --mp-initramfs', '/work/runtime/grow-data --mp-initramfs')
+    init = init.replace('/proc/cmdline', '/work/cmdline')
     init = init.replace('>/dev/console', '>&2')
+    (runtime / 'albox-mp-overlay-state').write_text(
+        Path('/repo/meta-albox/recipes-core/images/files/albox-mp-overlay-state').read_text().replace('>/dev/console', '>&2'))
     (runtime / 'init').write_text(init)
     discover = Path('/repo/meta-solovox/recipes-core/images/files/mp-initramfs/discover-root').read_text()
     (runtime / 'discover-root').write_text(discover.replace('/proc/cmdline', '/work/cmdline'))
@@ -168,10 +181,10 @@ def prepare_runtime():
         entry.chmod(0o755)
 
 
-def boot(layout, slot, expected_type, lower_device, reason=None):
+def boot(layout, slot, expected_type, lower_device, reason=None, bootargs=''):
     cmdline = Path('/work/cmdline')
     number = {'single': 1, 'A': 2, 'B': 3}[slot]
-    cmdline.write_text(f'console=ttyS0 root=PARTUUID=abcd1234-0{number} ro\n')
+    cmdline.write_text(f'console=ttyS0 root=PARTUUID=abcd1234-0{number} ro {bootargs}\n')
     log = Path(f'/work/boot-{layout}-{slot}-{expected_type}.log')
     with log.open('w') as output:
         process = subprocess.Popen(['unshare', '--mount', '--pid', '--fork', '--kill-child',
@@ -181,7 +194,8 @@ def boot(layout, slot, expected_type, lower_device, reason=None):
             if 'MP_RCS_END' in log.read_text() or process.poll() is not None:
                 break
             time.sleep(0.1)
-        os.killpg(process.pid, signal.SIGTERM)
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -191,7 +205,7 @@ def boot(layout, slot, expected_type, lower_device, reason=None):
     assert 'MP_SWITCH_ROOT' in text and 'MP_RCS_BEGIN' in text and 'MP_RCS_END' in text, (layout, slot, text[:4000], text[-4000:])
     if expected_type == 'overlay':
         assert 'overlay / overlay rw,' in text and '/mnt/albox-lower ext4 ro,' in text, text[-4000:]
-        assert 'installed' in text, text[-4000:]
+        assert 'installed' in text or 'old-install' in text, text[-4000:]
     else:
         assert f'{lower_device} / ext4 ro,' in text and 'overlay / overlay' not in text, text[-4000:]
         assert '/mnt/data ext4' not in text, text[-4000:]
@@ -207,9 +221,9 @@ def fallback_cases(layout, root, data, disk):
         assert digest(root) == before, f'{layout} {case}: lower changed'
         print(f'PASS MP fallback: {layout} {case}; no data mount; lower unchanged', flush=True)
 
-    run('tune2fs', '-L', 'missing', str(data), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run('tune2fs', '-L', 'missing', str(data))
     verify('missing', 'missing LABEL=data')
-    run('tune2fs', '-L', 'data', str(data), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run('tune2fs', '-L', 'data', str(data))
 
     duplicate = root if layout == 'single' else Path(f'{disk}p1')
     original_label = subprocess.check_output(['blkid', '-s', 'LABEL', '-o', 'value', str(duplicate)], text=True).strip()
@@ -244,11 +258,46 @@ def fallback_cases(layout, root, data, disk):
     finally:
         run('umount', str(mountpoint))
     verify('full', 'data is unwritable or full')
+    boot(layout, slot, 'overlay', root,
+         bootargs='albox.mp.reset=factory:full-data albox.mp.confirm=ERASE-DATA')
     run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
     try:
-        (mountpoint / 'fill').unlink()
+        assert not (mountpoint / 'fill').exists(), 'factory reset left full-data marker'
     finally:
         run('umount', str(mountpoint))
+    print(f'PASS MP qemu: {layout} factory reset recovers from full data', flush=True)
+
+    run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
+    try:
+        (mountpoint / 'queued-user-marker').write_text('old\n')
+        helper = '/repo/meta-albox/recipes-core/images/files/albox-mp-overlay-state'
+        run('/bin/sh', '-c', f'MP_DATA={mountpoint}; MP_SLOT={slot}; . {helper}; '
+                             'mp_write_request factory queued-full ERASE-DATA')
+        (mountpoint / '.mp-control/stale-control').write_text('old\n')
+        with (mountpoint / 'fill').open('wb') as output:
+            block = bytes(1024 * 1024)
+            while True:
+                try:
+                    output.write(block)
+                    output.flush()
+                except OSError as exc:
+                    assert exc.errno == 28, exc
+                    break
+    finally:
+        run('umount', str(mountpoint))
+    lower_before = digest(root)
+    boot(layout, slot, 'overlay', root)
+    assert digest(root) == lower_before
+    run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
+    try:
+        assert not (mountpoint / 'queued-user-marker').exists()
+        assert not (mountpoint / 'fill').exists()
+        assert not (mountpoint / '.mp-control/stale-control').exists()
+        assert (mountpoint / '.mp-control/consumed/queued-full').is_file()
+        assert not (mountpoint / '.mp-control/reset-request').exists()
+    finally:
+        run('umount', str(mountpoint))
+    print('PASS MP qemu: queued command factory reset completes after data fills', flush=True)
 
 
 def inside(layout, slot, fallback_only=False):
@@ -260,6 +309,9 @@ def inside(layout, slot, fallback_only=False):
         data = Path(f'{disk}p{2 if layout == "single" else 4}')
         root = Path(f'{disk}p{1 if slot == "single" else 2 if slot == "A" else 3}')
         prepare_root(root, layout)
+        if layout == 'duo' and slot == 'A':
+            other_root = Path(f'{disk}p3')
+            prepare_root(other_root, layout)
         if not fallback_only:
             lower_hash = digest(root)
             boot(layout, slot, 'overlay', root)
@@ -270,9 +322,66 @@ def inside(layout, slot, fallback_only=False):
             mountpoint.mkdir()
             run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
             try:
-                assert (mountpoint / f'overlay/root/{slot}/upper/var/lib/opkg/mp-marker').read_text() == 'installed\n'
+                lower_id = ('single' if slot == 'single' else slot) + '-' + ('b' if slot == 'B' else 'a') * 64
+                assert (mountpoint / f'overlay/root/{slot}/ids/{lower_id}/upper/var/lib/opkg/mp-marker').read_text() == 'installed\n'
+                if layout == 'duo' and slot == 'A':
+                    (mountpoint / f'overlay/root/A/ids/{lower_id}/upper/var/lib/opkg/rollback-marker').write_text('A-only\n')
             finally:
                 run('umount', str(mountpoint))
+            if layout == 'duo' and slot == 'A':
+                other_hash = digest(other_root)
+                switched = boot(layout, 'B', 'overlay', other_root)
+                assert 'MP_ROLLBACK_MARKER:' not in switched, 'B reused A upper'
+                assert digest(other_root) == other_hash and digest(root) == lower_hash
+                run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
+                try:
+                    b_id = 'B-' + 'b' * 64
+                    assert (mountpoint / f'overlay/root/B/ids/{b_id}/upper/var/lib/opkg/mp-marker').read_text() == 'installed\n'
+                finally:
+                    run('umount', str(mountpoint))
+                returned = boot(layout, 'A', 'overlay', root)
+                assert 'MP_ROLLBACK_MARKER:A-only' in returned, 'A rollback lost its exact upper'
+                print('PASS MP qemu: A to changed-ID B starts clean; A rollback restores exact upper', flush=True)
+            if slot == 'single':
+                run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
+                upper = mountpoint / f'overlay/root/{slot}/ids/{lower_id}/upper'
+                try:
+                    os.chown(upper, 1000, 1000)
+                finally:
+                    run('umount', str(mountpoint))
+                unowned_lower_hash = digest(root)
+                boot(layout, slot, 'ext4', root, 'overlay state is unusable')
+                assert digest(root) == unowned_lower_hash
+                run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
+                try:
+                    os.chown(upper, 0, 0)
+                finally:
+                    run('umount', str(mountpoint))
+                print('PASS MP qemu: unowned upper falls back to plain ext4 ro; lower unchanged', flush=True)
+                boot(layout, slot, 'ext4', root, 'safe mode', 'albox.mp.safe=1')
+                run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
+                try:
+                    (mountpoint / 'user-marker').write_text('kept\n')
+                    marker = mountpoint / f'overlay/root/{slot}/ids/{lower_id}/upper/var/lib/opkg/mp-marker'
+                    marker.write_text('old-install\n')
+                finally:
+                    run('umount', str(mountpoint))
+                boot(layout, slot, 'overlay', root, bootargs='albox.mp.reset=soft:qemu-soft')
+                run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
+                try:
+                    assert (mountpoint / 'user-marker').read_text() == 'kept\n'
+                    assert marker.read_text() == 'installed\n'
+                finally:
+                    run('umount', str(mountpoint))
+                boot(layout, slot, 'overlay', root,
+                     bootargs='albox.mp.reset=factory:qemu-factory albox.mp.confirm=ERASE-DATA')
+                run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
+                try:
+                    assert not (mountpoint / 'user-marker').exists()
+                    assert marker.read_text() == 'installed\n'
+                finally:
+                    run('umount', str(mountpoint))
+                print('PASS MP qemu: safe mode ro; soft reset preserves user marker; factory reset removes it', flush=True)
             print(f'PASS MP qemu: {layout} {slot} /init, grow-data, BusyBox sysinit+rcS preserve overlay rw and opkg marker', flush=True)
         if slot != 'B':
             fallback_cases(layout, root, data, disk)

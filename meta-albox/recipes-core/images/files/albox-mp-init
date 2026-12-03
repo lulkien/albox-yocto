@@ -16,24 +16,97 @@ plain_boot() {
 mount_present() {
 	awk -v target="$1" -v type="$2" '$2 == target && $3 == type { found=1 } END { exit !found }' /proc/mounts
 }
+parse_boot_mode() {
+	local word safe_args=0 reset_args=0 confirm_args=0 nonce
+	MP_SAFE=0
+	MP_RESET_OP=
+	MP_RESET_NONCE=
+	MP_RESET_CONFIRM=
+	MP_MODE_REASON=
+	for word in $(cat /proc/cmdline); do
+		case "$word" in
+			albox.mp.safe=*)
+				safe_args=$((safe_args + 1))
+				MP_SAFE=1
+				[ "$word" = albox.mp.safe=1 ] || MP_MODE_REASON="unsupported safe argument $word"
+				;;
+			albox.mp.reset=soft:*)
+				reset_args=$((reset_args + 1))
+				MP_RESET_OP=soft
+				nonce=${word#albox.mp.reset=soft:}
+				case "$nonce" in '' | *[!A-Za-z0-9._-]*) MP_MODE_REASON="invalid reset nonce" ;; esac
+				[ "${#nonce}" -le 64 ] || MP_MODE_REASON="reset nonce is too long"
+				MP_RESET_NONCE=$nonce
+				;;
+			albox.mp.reset=factory:*)
+				reset_args=$((reset_args + 1))
+				MP_RESET_OP=factory
+				nonce=${word#albox.mp.reset=factory:}
+				case "$nonce" in '' | *[!A-Za-z0-9._-]*) MP_MODE_REASON="invalid reset nonce" ;; esac
+				[ "${#nonce}" -le 64 ] || MP_MODE_REASON="reset nonce is too long"
+				MP_RESET_NONCE=$nonce
+				;;
+			albox.mp.confirm=ERASE-DATA)
+				confirm_args=$((confirm_args + 1))
+				MP_RESET_CONFIRM=ERASE-DATA
+				;;
+			albox.mp.*) MP_MODE_REASON="unsupported MP boot argument $word" ;;
+		esac
+	done
+	[ "$safe_args" -le 1 ] || MP_MODE_REASON="duplicate safe boot argument"
+	[ "$reset_args" -le 1 ] || MP_MODE_REASON="duplicate reset boot argument"
+	[ "$confirm_args" -le 1 ] || MP_MODE_REASON="duplicate confirmation boot argument"
+	if [ "$safe_args" -gt 0 ] && [ $((reset_args + confirm_args)) -gt 0 ]; then
+		MP_MODE_REASON="safe and reset boot arguments conflict"
+	fi
+	if [ "$MP_RESET_OP" = factory ] && [ "$MP_RESET_CONFIRM" != ERASE-DATA ]; then
+		MP_MODE_REASON="factory reset needs confirm=ERASE-DATA"
+	fi
+	if [ "$MP_RESET_OP" = soft ] && [ "$confirm_args" -gt 0 ]; then
+		MP_MODE_REASON="confirmation is only valid with factory reset"
+	fi
+	export MP_SAFE
+}
 mount_present /proc proc || mount -t proc proc /proc || halt_boot "proc mount failed"
 mount_present /sys sysfs || mount -t sysfs sysfs /sys || halt_boot "sys mount failed"
 mount -t devtmpfs devtmpfs /dev || halt_boot "dev mount failed"
 mdev -s
+parse_boot_mode
 . /sbin/discover-root
 if ! discover_root; then halt_boot "root selector invalid"; fi
 mount -t ext4 -o ro,noload "$ROOT_DEV" /oldroot || halt_boot "lower mount failed: $ROOT_DEV"
+[ -z "$MP_MODE_REASON" ] || plain_boot "$MP_MODE_REASON"
+MP_LOWER=/oldroot
+MP_SLOT=$SLOT
+. /sbin/albox-mp-overlay-state
+mp_read_lower_id || plain_boot "lower ID is unusable"
 [ -n "$DATA_DEV" ] || plain_boot "$DATA_REASON"
 [ "$(blkid -p -s TYPE -o value "$DATA_DEV" 2>/dev/null)" = ext4 ] || plain_boot "data is not formatted ext4"
 # Geometry changes and resize run before data can become an overlay upper.
 if ! /sbin/grow-data --mp-initramfs "$DATA_DEV" /oldroot; then plain_boot "data growth preflight failed"; fi
 mount -t ext4 -o rw,nodev,nosuid "$DATA_DEV" /data || plain_boot "data mount failed"
+MP_DATA=/data
+if [ "$MP_RESET_OP" = factory ]; then
+	# The confirmed boot selector remains the intent even when data is full.
+	MP_FACTORY_BOOTARG=1
+	MP_REQUEST_OP=factory
+	MP_REQUEST_NONCE=$MP_RESET_NONCE
+	MP_REQUEST_CONFIRM=$MP_RESET_CONFIRM
+elif [ -n "$MP_RESET_OP" ]; then
+	mp_write_request "$MP_RESET_OP" "$MP_RESET_NONCE" "$MP_RESET_CONFIRM" || plain_boot "cannot queue reset"
+    mp_read_request || plain_boot "reset request is invalid"
+else
+    mp_read_request || plain_boot "reset request is invalid"
+fi
+if [ -n "$MP_REQUEST_OP" ]; then
+	mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM" || plain_boot "reset failed"
+fi
 dd if=/dev/zero of=/data/.albox-write-probe bs=4096 count=1 conv=fsync >/dev/null 2>&1 || plain_boot "data is unwritable or full"
 rm -f /data/.albox-write-probe || plain_boot "data write probe cleanup failed"
-state="/data/overlay/root/$SLOT"
-mkdir -p "$state/upper" "$state/work" /merged || plain_boot "upper/work creation failed or data full"
+mp_select_upper || plain_boot "overlay state is unusable"
+mkdir -p /merged || halt_boot "merged mountpoint unavailable"
 [ ! -e /data/overlay/etc ] || reason "old /etc overlay retained at /mnt/data/overlay/etc"
-mount -t overlay overlay -o "lowerdir=/oldroot,upperdir=$state/upper,workdir=$state/work" /merged || plain_boot "overlay mount failed"
+mount -t overlay overlay -o "lowerdir=/oldroot,upperdir=$MP_UPPER,workdir=$MP_WORK" /merged || plain_boot "overlay mount failed"
 mkdir -p /merged/mnt/albox-lower /merged/mnt/data /merged/proc /merged/sys /merged/dev /merged/home /merged/root || halt_boot "merged mountpoints unavailable"
 mount --move /oldroot /merged/mnt/albox-lower || halt_boot "cannot move lower"
 mount --move /data /merged/mnt/data || halt_boot "cannot move data"

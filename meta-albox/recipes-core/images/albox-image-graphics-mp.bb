@@ -9,10 +9,26 @@ IMAGE_FEATURES:remove = "package-management"
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 ALBOX_MP_SOURCE_DIR := "${THISDIR}/files"
-SRC_URI:append = " file://albox-root-mount-policy"
+ALBOX_MP_ID_SLOT = "${@'A' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo' else 'single'}"
+SRC_URI:append = " file://albox-root-mount-policy file://albox-mp-lower-id.py file://albox-mp-reset"
 
 # Append after read_only_rootfs_hook, which rewrites BusyBox's root remount.
 ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_read_only_rootfs;"
+
+# image.bbclass appends reproducible_final_image_task during inherit, so this
+# helper runs after the final mtime pass; mtime is excluded from the ID digest.
+IMAGE_PREPROCESS_COMMAND:append = " albox_mp_write_lower_id;"
+do_image[file-checksums] += "${ALBOX_MP_SOURCE_DIR}/albox-mp-lower-id.py:True"
+do_image[vardeps] += "ALBOX_MP_ID_SLOT"
+
+albox_mp_write_lower_id() {
+	helper="${ALBOX_MP_SOURCE_DIR}/albox-mp-lower-id.py"
+	id=$(python3 "$helper" "${IMAGE_ROOTFS}" "${ALBOX_MP_ID_SLOT}") || bbfatal "MP lower ID hash failed"
+	printf '%s\n' "$id" > "${IMAGE_ROOTFS}/etc/albox-mp-lower-id" || bbfatal "Cannot write MP lower ID"
+	if [ -n "$REPRODUCIBLE_TIMESTAMP_ROOTFS" ]; then
+		touch -h --date=@"$REPRODUCIBLE_TIMESTAMP_ROOTFS" "${IMAGE_ROOTFS}/etc/albox-mp-lower-id"
+	fi
+}
 
 albox_mp_read_only_rootfs() {
 	root=${IMAGE_ROOTFS}
@@ -27,6 +43,7 @@ albox_mp_read_only_rootfs() {
 	mv "$fstab.mp" "$fstab"
 	install -d "$root/sbin" "$root/mnt/data" "$root/mnt/albox-lower" "$root/home" "$root/root" "$root/proc" "$root/sys" "$root/dev/pts"
 	install -m 0755 "${ALBOX_MP_SOURCE_DIR}/albox-root-mount-policy" "$root/sbin/albox-root-mount-policy"
+	install -m 0755 "${ALBOX_MP_SOURCE_DIR}/albox-mp-reset" "$root/sbin/albox-mp-reset"
 	[ ! -f "$root/etc/default/rcS" ] || sed -i 's/^ROOTFS_READ_ONLY=.*/ROOTFS_READ_ONLY=yes/' "$root/etc/default/rcS"
 	[ -e "$root/dev/console" ] || mknod -m 600 "$root/dev/console" c 5 1
 }

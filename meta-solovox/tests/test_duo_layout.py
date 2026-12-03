@@ -25,6 +25,8 @@ HELPER = ROOT / "meta-solovox/recipes-core/images/files/albox-duo-finalize.sh"
 SELECTOR = ROOT / "meta-solovox/recipes-core/images/files/extlinux-duo.conf"
 GROW = ROOT / "meta-solovox/recipes-core/grow-data/files/grow-data"
 MP_RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
+MP_ID_HELPER = ROOT / "meta-albox/recipes-core/images/files/albox-mp-lower-id.py"
+MP_ID_PREFIX = "A-" + "0" * 64
 
 MIB = 1024 * 1024
 BOOT_MIB = 512
@@ -54,7 +56,10 @@ def container(script, bmaptool=False):
         ]
     else:
         command = [str(DOCKER), "sh", "-c", script]
-    return subprocess.run(command, text=True, capture_output=True, check=True)
+    result = subprocess.run(command, text=True, capture_output=True)
+    if result.returncode:
+        raise AssertionError("%s\n%s" % (result.stdout, result.stderr))
+    return result
 
 
 def helper(mode, *args, bmaptool=False):
@@ -187,7 +192,7 @@ def check_boot_partition():
     print("PASS p1 boot bytes, A selector, four partition identities and SPL marker preserved")
 
 
-def check_slot_payloads():
+def check_slot_payloads(mp=False):
     source = SCRATCH / "rootfs-source"
     shutil.rmtree(source, ignore_errors=True)
     (source / "etc").mkdir(parents=True)
@@ -198,6 +203,11 @@ def check_slot_payloads():
     (source / "etc/albox-rootfs-layout").write_text("duo\n")
     (source / "etc/albox-slot-size-bytes").write_text("%d\n" % SLOT_BYTES)
     (source / "etc/albox-slot-marker").write_text("slot-A\n")
+    if mp:
+        a_id = subprocess.check_output(
+            [sys.executable, str(MP_ID_HELPER), str(source), "A"], text=True).strip()
+        assert re.fullmatch(r"A-[0-9a-f]{64}", a_id), a_id
+        (source / "etc/albox-mp-lower-id").write_text(a_id + "\n")
     a_image = SCRATCH / "rootfs-A.img"
     ext4_file(a_image, SLOT_BYTES, "rootfs-A", A_UUID, source)
     a_hash = sha256(a_image)
@@ -213,7 +223,8 @@ def check_slot_payloads():
     a_link = "albox-image-graphics-solovox-z8pro-duo-rootfs-A"
     b_link = "albox-image-graphics-solovox-z8pro-duo-rootfs-B"
     helper("payloads", a_image, deploy, work, a_base, b_base, a_link, b_link,
-           A_UUID, B_UUID, "rootfs-A", "rootfs-B", SLOT_BYTES, bmaptool=True)
+           A_UUID, B_UUID, "rootfs-A", "rootfs-B", SLOT_BYTES,
+           "mp" if mp else "", MP_ID_HELPER if mp else "", bmaptool=True)
 
     assert sha256(a_image) == a_hash, "A slice was mutated"
     b_image = work / "rootfs-B.img"
@@ -243,6 +254,15 @@ def check_slot_payloads():
     link = deploy / (a_link + ".rootfs.gz")
     assert link.is_symlink() and link.resolve().name == a_base + ".rootfs.gz"
     assert sha256(deploy / (a_base + ".rootfs.gz")) != sha256(deploy / (b_base + ".rootfs.gz"))
+    if mp:
+        final_a = ext4_cat(a_image, "etc/albox-mp-lower-id").strip()
+        final_b = ext4_cat(b_image, "etc/albox-mp-lower-id").strip()
+        assert final_a == a_id and re.fullmatch(r"A-[0-9a-f]{64}", final_a), final_a
+        assert re.fullmatch(r"B-[0-9a-f]{64}", final_b), final_b
+        assert final_a != final_b
+        print("PASS A/B lower IDs: slot-unique B ID after fstab/UUID edits; A payload untouched; non-MP unchanged")
+    else:
+        assert ext4_cat(b_image, "etc/albox-mp-lower-id") == ""
     print("PASS A/B payloads: 2147483648-byte bmaps, bmaptool copy match, B fstab and boot bytes")
 
 
@@ -335,7 +355,6 @@ exit 0
         'mount_data "$dev"': 'mount_data "%s"' % data,
         '[ "$data_src" != "$dev" ]': '[ "$data_src" != "%s" ]' % data,
         "/proc/mounts": str(case / "proc/mounts"),
-        '$2 == "/mnt/data"': '$2 == "%s"' % (case / "mnt"),
         "/mnt/data": str(case / "mnt"),
         "/etc/albox-rootfs-layout": str(etc / "albox-rootfs-layout"),
         "/etc/albox-slot-size-bytes": str(etc / "albox-slot-size-bytes"),
@@ -402,18 +421,78 @@ def check_grow_data():
 
 
 def check_mp_fstab():
-    expression = re.search(r"sed -i '([^']+)' \$\{IMAGE_ROOTFS\}", MP_RECIPE.read_text()).group(1)
+    recipe = MP_RECIPE.read_text()
+    expression = re.search(r"\n\tawk '(.*?)' \"\$fstab\" > \"\$fstab.mp\"", recipe, re.S).group(1)
+    assert 'IMAGE_PREPROCESS_COMMAND:append = " albox_mp_write_lower_id;"' in recipe
+    assert "reproducible_final_image_task" in (ROOT / "poky/meta/classes-recipe/image.bbclass").read_text()
     cases = {
-        "single": "LABEL=rootfs / ext4 noatime,errors=remount-ro 0 1",
-        "duo-A": "PARTUUID=abcd1234-02 / ext4 noatime,errors=remount-ro 0 1",
-        "duo-B": "PARTUUID=abcd1234-03 / ext4 noatime,errors=remount-ro 0 1",
+        "single": "LABEL=rootfs / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n",
+        "duo-A": "PARTUUID=abcd1234-02 / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n",
+        "duo-B": "PARTUUID=abcd1234-03 / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n",
     }
-    for name, line in cases.items():
-        result = subprocess.run(["sed", "-e", expression], input=line + "\n", text=True,
-                                capture_output=True, check=True).stdout.strip()
-        assert result == line.replace("noatime,errors=remount-ro 0 1",
-                                      "ro,noatime,errors=remount-ro 0 0"), (name, result)
-    print("PASS MP fstab keeps slot source and sets ro for single, A and B")
+    for name, source in cases.items():
+        result = subprocess.run(["awk", expression], input=source, text=True,
+                                 capture_output=True, check=True).stdout
+        root_line, data_line = result.splitlines()[:2]
+        assert root_line.endswith(" / ext4 noauto,ro 0 0"), (name, root_line)
+        assert data_line.endswith(" /mnt/data ext4 defaults,noauto,nodev,nosuid 0 2"), (name, data_line)
+    print("PASS MP fstab keeps slot source, sets noauto,ro and derives the lower ID after mtimes")
+
+
+def check_lower_id_hash():
+    tree = SCRATCH / "lower-id-tree"
+    shutil.rmtree(tree, ignore_errors=True)
+    (tree / "etc").mkdir(parents=True)
+    (tree / "bin").mkdir()
+    (tree / "etc/albox-release").write_text("release-1\n")
+    (tree / "bin/app").write_text("first\n")
+    outside = SCRATCH / "outside-target"
+    outside.write_text("outside-1\n")
+    (tree / "bin/link").symlink_to(outside)
+
+    def derive(slot="A"):
+        return subprocess.check_output([sys.executable, str(MP_ID_HELPER), str(tree), slot], text=True).strip()
+
+    first = derive()
+    assert re.fullmatch(r"A-[0-9a-f]{64}", first), first
+    (tree / "etc/albox-mp-lower-id").write_text(MP_ID_PREFIX + "\n")
+    for path in tree.rglob("*"):
+        path.touch(exist_ok=True)
+    assert derive() == first, "mtimes or the ID file changed the digest"
+    (tree / "bin/app").write_text("second\n")
+    second = derive()
+    assert second != first and (tree / "etc/albox-release").read_text() == "release-1\n"
+    outside.write_text("outside-2\n")
+    assert derive() == second, "the hash followed a symlink"
+    bad = subprocess.run([sys.executable, str(MP_ID_HELPER), str(tree), "bad slot"],
+                         text=True, capture_output=True)
+    assert bad.returncode != 0 and "invalid slot" in bad.stderr, bad
+    print("PASS lower ID: changed content changes ID with a fixed release token; no symlink traversal or mtime input")
+
+
+def check_mp_fixture_rejection():
+    source = SCRATCH / "rootfs-A.img"
+    a_image = SCRATCH / "rootfs-A-no-id.img"
+    shutil.copyfile(source, a_image)
+    container("debugfs -w -R 'rm /etc/albox-mp-lower-id' %s >/dev/null 2>&1 || true" % a_image)
+    assert ext4_cat(a_image, "etc/albox-mp-lower-id") == ""
+    deploy = SCRATCH / "deploy"
+    work = SCRATCH / "payload-reject"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    args = [str(HELPER), "payloads", str(a_image), str(deploy), str(work),
+            "reject-A", "reject-B", "reject-A", "reject-B", A_UUID, B_UUID,
+            "rootfs-A", "rootfs-B", str(SLOT_BYTES), "mp", str(MP_ID_HELPER)]
+    quoted = " ".join("'" + str(arg).replace("'", "'\\''") + "'" for arg in args)
+    result = subprocess.run([str(DOCKER), "sh", "-c", "sh " + quoted],
+                            text=True, capture_output=True)
+    assert result.returncode != 0 and "no valid A-<digest> lower ID" in result.stderr, result
+    container("printf 'bad\\n' > %s/id-bad; printf 'rm /etc/albox-mp-lower-id\\nwrite %s/id-bad /etc/albox-mp-lower-id\\n' > %s/debugfs-bad; debugfs -w -f %s/debugfs-bad %s >/dev/null 2>&1" %
+              (work, work, work, work, a_image))
+    result = subprocess.run([str(DOCKER), "sh", "-c", "sh " + quoted],
+                            text=True, capture_output=True)
+    assert result.returncode != 0 and "no valid A-<digest> lower ID" in result.stderr, result
+    print("PASS MP finalizer rejects a missing or malformed A lower ID before publishing")
 
 
 def main():
@@ -421,8 +500,11 @@ def main():
     check_geometry()
     check_boot_partition()
     check_slot_payloads()
+    check_slot_payloads(mp=True)
+    check_mp_fixture_rejection()
     check_grow_data()
     check_mp_fstab()
+    check_lower_id_hash()
     return 0
 
 

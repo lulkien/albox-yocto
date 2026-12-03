@@ -22,6 +22,12 @@ discover_root() {
 	[ -b "/dev/$disk" ] || return 1
 	ROOT_DEV=$rootdev
 	SLOT=$slot
+	if [ "${MP_SAFE:-0}" = 1 ]; then
+		DATA_DEV=
+		DATA_REASON="safe mode: data discovery skipped"
+		export ROOT_DEV DATA_DEV DATA_REASON SLOT
+		return 0
+	fi
 	DATA_DEV=
 	DATA_REASON="missing LABEL=data on selected disk"
 	expected_device=

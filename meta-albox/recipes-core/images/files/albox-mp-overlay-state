@@ -1,0 +1,297 @@
+#!/bin/sh
+# Generic MP overlay state. Source from the early init after /data is mounted.
+# Inputs: MP_DATA (verified data mount), MP_LOWER (mounted ro lower), MP_SLOT.
+mp_log() { echo "albox-mp: $*" >/dev/console; }
+mp_fail() { mp_log "$*"; return 1; }
+mp_sync() { sync >/dev/null 2>&1 || true; }
+mp_token_ok() {
+	case "$1" in
+		'' | *[!A-Za-z0-9._-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 128 ]
+}
+mp_file_ok() { [ -f "$1" ] && [ ! -L "$1" ]; }
+mp_dir_ok() {
+	[ -d "$1" ] && [ ! -L "$1" ] || return 1
+	[ "$(stat -c %u "$1" 2>/dev/null)" = "$(id -u)" ] || return 1
+	[ "$(stat -c %d "$1" 2>/dev/null)" = "$(stat -c %d "$MP_DATA" 2>/dev/null)" ]
+}
+mp_control_validate() {
+	local control="$MP_DATA/.mp-control" entry
+	mp_dir_ok "$MP_DATA" || { mp_fail "data mount owner or device is invalid"; return 1; }
+	for entry in "$control" "$control/consumed"; do
+		if [ -e "$entry" ] || [ -L "$entry" ]; then
+			mp_dir_ok "$entry" || { mp_fail "reset control path is unsafe: $entry"; return 1; }
+		fi
+	done
+	[ ! -L "$control/reset-request" ] || { mp_fail "reset request is a symlink"; return 1; }
+}
+
+mp_read_lower_id() {
+	local file="$MP_LOWER/etc/albox-mp-lower-id"
+	MP_ID=
+	mp_file_ok "$file" || { mp_fail "lower ID is missing or not a regular file"; return 1; }
+	MP_ID=$(cat "$file" 2>/dev/null) || { mp_fail "lower ID is unreadable"; return 1; }
+	[ "$(printf '%s\n' "$MP_ID" | wc -l)" -eq 1 ] || { mp_fail "lower ID is not one line"; return 1; }
+	mp_token_ok "$MP_ID" || { mp_fail "lower ID has an invalid token"; return 1; }
+	mp_token_ok "$MP_SLOT" || { mp_fail "slot has an invalid token"; return 1; }
+	return 0
+}
+
+mp_quarantine_path() {
+	local source="$1" dest="$2" n=0 target="$2"
+	[ -e "$source" ] || [ -L "$source" ] || return 0
+	while [ -e "$target" ] || [ -L "$target" ]; do
+		n=$((n + 1))
+		target="$dest.$n"
+	done
+	mv "$source" "$target" || { mp_fail "cannot quarantine $source"; return 1; }
+	mp_sync
+}
+
+mp_write_active() {
+	local id="$1" tmp="$2"
+	mp_token_ok "$id" || { mp_fail "invalid active ID"; return 1; }
+	tmp="$MP_DATA/overlay/root/$MP_SLOT/.active-id.$$"
+	[ ! -e "$tmp" ] && [ ! -L "$tmp" ] || { mp_fail "active ID staging path is unsafe"; return 1; }
+	printf '%s\n' "$id" > "$tmp" || { mp_fail "cannot write active ID"; return 1; }
+	mp_sync
+	mv -f "$tmp" "$MP_DATA/overlay/root/$MP_SLOT/active-id" || { mp_fail "cannot publish active ID"; return 1; }
+	mp_sync
+}
+
+mp_pair_complete() {
+	[ -d "$1" ] && [ ! -L "$1" ] && [ -d "$1/upper" ] && [ ! -L "$1/upper" ] && [ -d "$1/work" ] && [ ! -L "$1/work" ]
+}
+
+mp_stage_pair() {
+	local id="$1" ids="$MP_DATA/overlay/root/$MP_SLOT/ids" tmp n=0
+	mp_token_ok "$id" || { mp_fail "invalid staged ID"; return 1; }
+	[ ! -L "$ids" ] || { mp_fail "overlay ids path is a symlink"; return 1; }
+	while [ -e "$tmp.$n" ] || [ -L "$tmp.$n" ]; do n=$((n + 1)); done
+	tmp="$ids/.stage.$$.$n"
+	mkdir -p "$tmp/upper" "$tmp/work" || { mp_fail "cannot stage a clean pair"; return 1; }
+	mp_sync
+	mv "$tmp" "$ids/$id" || { mp_fail "cannot publish a clean pair"; return 1; }
+	mp_sync
+}
+
+mp_recover_state() {
+	local slot_dir="$MP_DATA/overlay/root/$MP_SLOT" marker n=0 entry active
+	mp_token_ok "$MP_SLOT" || { mp_fail "slot has an invalid token"; return 1; }
+	mp_dir_ok "$MP_DATA" || { mp_fail "data mount owner or device is invalid"; return 1; }
+	for entry in "$MP_DATA/overlay" "$MP_DATA/overlay/root" "$slot_dir" "$slot_dir/ids"; do
+		if [ -e "$entry" ] || [ -L "$entry" ]; then
+			mp_dir_ok "$entry" || { mp_fail "overlay state ancestor is unsafe: $entry"; return 1; }
+		fi
+	done
+	mkdir -p "$slot_dir/ids" || { mp_fail "cannot create overlay state"; return 1; }
+	for entry in "$MP_DATA/overlay" "$MP_DATA/overlay/root" "$slot_dir" "$slot_dir/ids"; do
+		mp_dir_ok "$entry" || { mp_fail "overlay state ancestor is unsafe: $entry"; return 1; }
+	done
+	[ ! -L "$slot_dir/ids/$MP_ID" ] || { mp_fail "ID pair is a symlink"; return 1; }
+	for entry in "$slot_dir/ids/$MP_ID" "$slot_dir/ids/$MP_ID/upper" "$slot_dir/ids/$MP_ID/work"; do
+		if [ -e "$entry" ] || [ -L "$entry" ]; then
+			mp_dir_ok "$entry" || { mp_fail "overlay pair path is unsafe: $entry"; return 1; }
+		fi
+	done
+	if [ -e "$slot_dir/upper" ] || [ -e "$slot_dir/work" ]; then
+		mkdir -p "$slot_dir/legacy" || { mp_fail "cannot create legacy quarantine"; return 1; }
+		while [ -e "$slot_dir/legacy/pair.$n" ]; do n=$((n + 1)); done
+		mkdir -p "$slot_dir/legacy/pair.$n" || { mp_fail "cannot create legacy pair"; return 1; }
+		mp_quarantine_path "$slot_dir/upper" "$slot_dir/legacy/pair.$n/upper" || return 1
+		mp_quarantine_path "$slot_dir/work" "$slot_dir/legacy/pair.$n/work" || return 1
+		mp_log "untagged overlay pair quarantined as legacy"
+	fi
+	for entry in "$slot_dir"/ids/.stage.*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		rm -rf "$entry" || { mp_fail "cannot remove interrupted staging"; return 1; }
+	done
+	if [ -e "$slot_dir/ids/$MP_ID" ] && ! mp_pair_complete "$slot_dir/ids/$MP_ID"; then
+		mkdir -p "$slot_dir/incomplete" || { mp_fail "cannot create incomplete quarantine"; return 1; }
+		mp_quarantine_path "$slot_dir/ids/$MP_ID" "$slot_dir/incomplete/$MP_ID" || return 1
+	fi
+	marker="$slot_dir/active-id"
+	if [ -e "$marker" ]; then
+		active=$(cat "$marker" 2>/dev/null) || active=
+		if [ -L "$marker" ] || ! mp_token_ok "$active"; then
+			mkdir -p "$slot_dir/incomplete" || { mp_fail "cannot create incomplete quarantine"; return 1; }
+			mp_quarantine_path "$marker" "$slot_dir/incomplete/active-marker" || return 1
+		fi
+	fi
+	[ -e "$marker" ] || mp_write_active "$MP_ID" || return 1
+	return 0
+}
+
+mp_select_upper() {
+	local slot_dir active
+	mp_read_lower_id || return 1
+	slot_dir="$MP_DATA/overlay/root/$MP_SLOT"
+	mp_recover_state || return 1
+	active=$(cat "$slot_dir/active-id" 2>/dev/null) || active=
+	if [ "$active" != "$MP_ID" ]; then
+		if mp_token_ok "$active"; then
+			mkdir -p "$slot_dir/retired" || { mp_fail "cannot create retired quarantine"; return 1; }
+			[ ! -e "$slot_dir/.retired.$$" ] && [ ! -L "$slot_dir/.retired.$$" ] || { mp_fail "retired ID staging path is unsafe"; return 1; }
+			printf '%s\n' "$active" > "$slot_dir/.retired.$$" || { mp_fail "cannot record retired ID"; return 1; }
+			mp_sync
+			mv -f "$slot_dir/.retired.$$" "$slot_dir/retired/$active" || { mp_fail "cannot publish retired ID"; return 1; }
+			mp_log "lower ID changed from $active to $MP_ID; old upper is dormant"
+		fi
+		mp_write_active "$MP_ID" || return 1
+	fi
+	mp_pair_complete "$slot_dir/ids/$MP_ID" || mp_stage_pair "$MP_ID" || return 1
+	for entry in "$slot_dir/ids/$MP_ID" "$slot_dir/ids/$MP_ID/upper" "$slot_dir/ids/$MP_ID/work"; do
+		mp_dir_ok "$entry" || { mp_fail "overlay pair path is unsafe: $entry"; return 1; }
+	done
+	[ "$(cat "$slot_dir/active-id" 2>/dev/null)" = "$MP_ID" ] || mp_write_active "$MP_ID" || return 1
+	MP_UPPER="$slot_dir/ids/$MP_ID/upper"
+	MP_WORK="$slot_dir/ids/$MP_ID/work"
+	return 0
+}
+
+mp_write_request() {
+	local op="$1" nonce="$2" confirm="${3:-}" control="$MP_DATA/.mp-control" tmp
+	mp_token_ok "$nonce" || { mp_fail "invalid reset nonce"; return 1; }
+	case "$op" in soft | factory) ;; *) { mp_fail "invalid reset operation"; return 1; } ;; esac
+	mp_control_validate || return 1
+	mkdir -p "$control/consumed" || { mp_fail "cannot create reset control"; return 1; }
+	mp_control_validate || return 1
+	tmp="$control/.request.$$"
+	[ ! -e "$tmp" ] && [ ! -L "$tmp" ] || { mp_fail "reset request staging path is unsafe"; return 1; }
+	{
+		printf 'op=%s\n' "$op"
+		printf 'nonce=%s\n' "$nonce"
+		[ -z "$confirm" ] || printf 'confirm=%s\n' "$confirm"
+	} > "$tmp" || { mp_fail "cannot write reset request"; return 1; }
+	mp_sync
+	mv -f "$tmp" "$control/reset-request" || { mp_fail "cannot publish reset request"; return 1; }
+	mp_sync
+}
+
+mp_read_request() {
+	local control="$MP_DATA/.mp-control/reset-request" line
+	MP_REQUEST_OP=
+	MP_REQUEST_NONCE=
+	MP_REQUEST_CONFIRM=
+	mp_control_validate || return 1
+	[ -e "$control" ] || return 0
+	mp_file_ok "$control" || { mp_fail "reset request is missing or unsafe"; return 1; }
+	while IFS= read -r line; do
+		case "$line" in
+			op=*) MP_REQUEST_OP=${line#op=} ;;
+			nonce=*) MP_REQUEST_NONCE=${line#nonce=} ;;
+			confirm=*) MP_REQUEST_CONFIRM=${line#confirm=} ;;
+			*) { mp_fail "reset request has an unknown line"; return 1; } ;;
+		esac
+	done < "$control"
+	case "$MP_REQUEST_OP" in soft | factory) ;; *) { mp_fail "reset request has an invalid operation"; return 1; } ;; esac
+	mp_token_ok "$MP_REQUEST_NONCE" || { mp_fail "reset request has an invalid nonce"; return 1; }
+	return 0
+}
+
+mp_consume_nonce() {
+	local nonce="$1" control="$MP_DATA/.mp-control" tmp
+	mp_control_validate || return 1
+	mkdir -p "$control/consumed" || { mp_fail "cannot create consumed nonce directory"; return 1; }
+	mp_control_validate || return 1
+	tmp="$control/consumed/.$$"
+	[ ! -e "$tmp" ] && [ ! -L "$tmp" ] || { mp_fail "consumed nonce staging path is unsafe"; return 1; }
+	printf '%s\n' "$nonce" > "$tmp" || { mp_fail "cannot record consumed nonce"; return 1; }
+	mp_sync
+	mv -f "$tmp" "$control/consumed/$nonce" || { mp_fail "cannot publish consumed nonce"; return 1; }
+	rm -f "$control/reset-request" || { mp_fail "cannot clear reset request"; return 1; }
+	mp_sync
+}
+
+mp_reset_soft() {
+	local nonce="$1" slot_dir pair dest
+	slot_dir="$MP_DATA/overlay/root/$MP_SLOT"
+	pair="$slot_dir/ids/$MP_ID"
+	mkdir -p "$slot_dir/reset" || { mp_fail "cannot create reset quarantine"; return 1; }
+	dest="$slot_dir/reset/$MP_ID-$nonce"
+	if mp_pair_complete "$pair"; then
+		mp_quarantine_path "$pair" "$dest" || return 1
+	fi
+	mp_stage_pair "$MP_ID" || return 1
+	mp_write_active "$MP_ID" || return 1
+	mp_log "soft reset: $MP_ID upper moved to reset quarantine"
+}
+
+mp_prune_consumed() {
+	local ledger="$MP_DATA/.mp-control/consumed"
+	[ -d "$ledger" ] || return 0
+	find "$ledger" -xdev -mindepth 1 -maxdepth 1 -exec sh -c '
+		owner=$1; device=$2; shift 2
+		for entry do
+			nonce=${entry##*/}
+			case "$nonce" in
+				"" | *[!A-Za-z0-9._-]*) valid=0 ;;
+				*) valid=1 ;;
+			esac
+			[ "${#nonce}" -le 128 ] || valid=0
+			if [ "$valid" = 1 ] && [ -f "$entry" ] && [ ! -L "$entry" ] &&
+			   [ "$(stat -c %u "$entry" 2>/dev/null)" = "$owner" ] &&
+			   [ "$(stat -c %d "$entry" 2>/dev/null)" = "$device" ] &&
+			   [ "$(wc -l < "$entry")" -eq 1 ] &&
+			   [ "$(cat "$entry")" = "$nonce" ]; then
+				continue
+			fi
+			rm -rf -- "$entry" || exit 1
+		done
+	' sh "$(id -u)" "$(stat -c %d "$MP_DATA")" {} + || { mp_fail "consumed nonce cleanup failed"; return 1; }
+}
+
+mp_reset_factory() {
+	local control="$MP_DATA/.mp-control"
+	mp_control_validate || return 1
+	if awk -v prefix="$MP_DATA/" 'index($2, prefix) == 1 { found=1 } END { exit !found }' /proc/mounts; then
+		mp_fail "factory wipe refused: a filesystem is mounted below data"
+		return 1
+	fi
+	if [ "${MP_FACTORY_BOOTARG:-0}" = 1 ]; then
+		find "$MP_DATA" -xdev -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || { mp_fail "factory wipe scan or deletion failed"; return 1; }
+	else
+		mp_file_ok "$control/reset-request" || { mp_fail "factory reset has no durable request"; return 1; }
+		find "$MP_DATA" -xdev -mindepth 1 -maxdepth 1 ! -path "$control" -exec rm -rf -- {} + || { mp_fail "factory wipe scan or deletion failed"; return 1; }
+		find "$control" -xdev -mindepth 1 -maxdepth 1 ! -name reset-request ! -name consumed ! -name factory-in-progress -exec rm -rf -- {} + || { mp_fail "factory control cleanup failed"; return 1; }
+		mp_prune_consumed || return 1
+	fi
+	mp_sync
+	if [ "${MP_FACTORY_BOOTARG:-0}" != 1 ]; then
+		rm -f "$control/factory-in-progress" || { mp_fail "cannot clear factory intent"; return 1; }
+	fi
+	mp_log "factory reset: all prior data files removed"
+}
+
+mp_process_reset() {
+	local op="$1" nonce="$2" confirm="${3:-}" control="$MP_DATA/.mp-control"
+	[ -n "$op" ] || return 0
+	mp_token_ok "$nonce" || { mp_fail "invalid reset nonce"; return 1; }
+	mp_control_validate || return 1
+	if [ -e "$control/reset-request" ]; then
+		mp_file_ok "$control/reset-request" || { mp_fail "reset request is missing or unsafe"; return 1; }
+	fi
+	if [ "$op" = soft ]; then
+		mkdir -p "$control/consumed" || { mp_fail "cannot create reset control"; return 1; }
+		mp_control_validate || return 1
+	fi
+	if [ -e "$control/consumed/$nonce" ] || [ -L "$control/consumed/$nonce" ]; then
+		mp_file_ok "$control/consumed/$nonce" || { mp_fail "consumed nonce record is unsafe"; return 1; }
+		mp_log "reset nonce $nonce was already consumed"
+		[ ! -e "$control/factory-in-progress" ] || { mp_fail "factory reset is still in progress"; return 1; }
+		rm -f "$control/reset-request"
+		return 0
+	fi
+	case "$op" in
+		soft)
+			mp_reset_soft "$nonce" || return 1
+			;;
+		factory)
+			[ "$confirm" = ERASE-DATA ] || { mp_fail "factory reset needs confirm=ERASE-DATA"; return 1; }
+			mp_reset_factory || return 1
+			;;
+		*) { mp_fail "unknown reset operation $op"; return 1; } ;;
+	esac
+	mp_consume_nonce "$nonce" || return 1
+}
