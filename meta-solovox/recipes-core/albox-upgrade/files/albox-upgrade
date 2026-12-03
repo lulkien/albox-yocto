@@ -8,8 +8,12 @@ SYSFS=${ALBOX_SYSFS:-/sys}
 PROC=${ALBOX_PROC:-/proc}
 DEV=${ALBOX_DEV:-/dev}
 MOUNTS=${ALBOX_MOUNTS:-$PROC/mounts}
+MOUNTINFO=${ALBOX_MOUNTINFO:-$PROC/self/mountinfo}
 ACTIVE_ETC=${ALBOX_ACTIVE_ETC:-/etc}
 LAYOUT_FILE=${ALBOX_LAYOUT_FILE:-$ACTIVE_ETC/albox-rootfs-layout}
+LOWER_MNT=${ALBOX_LOWER_MNT:-/mnt/albox-lower}
+INIT_LOWER_MNT=/oldroot
+LOWER_ID_FILE=${ALBOX_LOWER_ID_FILE:-$LOWER_MNT/etc/albox-mp-lower-id}
 INACTIVE_MNT=${ALBOX_INACTIVE_MNT:-/run/albox-upgrade/inactive}
 P1_MNT=${ALBOX_P1_MNT:-/run/albox-upgrade/boot}
 WORK=${ALBOX_TMP:-/run/albox-upgrade}
@@ -47,6 +51,7 @@ BMAP_ZERO=
 RANGES=
 NEW_CONF=
 SELECTED=0
+ROOT_IS_OVERLAY=0
 P1_MOUNTED=0
 INACTIVE_MOUNTED=0
 STAGE_TMP=
@@ -112,17 +117,141 @@ cid_disk_count() {
 	printf '%s\n' "$count"
 }
 
+overlay_mount_source_ok() {
+	path=$1
+	source=$2
+	awk -v target="$path" -v source="$source" '
+		$5 == target {
+			separator = 0
+			for (i = 6; i <= NF; i++) if ($i == "-") { separator = i; break }
+			if (!separator || $(separator + 1) != "ext4") next
+			if ($(separator + 2) != source) next
+			mount_options = $6
+			super_options = $(separator + 3)
+			if (mount_options !~ /(^|,)ro(,|$)/ || super_options !~ /(^|,)ro(,|$)/) next
+			found = 1
+		}
+		END { exit !found }
+	' "$MOUNTINFO"
+}
+
+overlay_root_ok() {
+	verified_source=$1
+	[ -r "$MOUNTINFO" ] || die "cannot read mountinfo: $MOUNTINFO"
+	lowerdirs=$(awk -v target=/ '
+		$5 == target {
+			separator = 0
+			for (i = 6; i <= NF; i++) if ($i == "-") { separator = i; break }
+			if (!separator || $(separator + 1) != "overlay") next
+			if ($6 !~ /(^|,)rw(,|$)/) next
+			value = ""
+			lower_count = 0
+			total = split($(separator + 3), option, ",")
+			for (i = 1; i <= total; i++) {
+				if (option[i] !~ /^lowerdir=/) continue
+				lower_count++
+				value = substr(option[i], 10)
+			}
+			if (lower_count == 1 && value != "") print value
+			else print "invalid-lowerdir"
+		}
+	' "$MOUNTINFO") || lowerdirs=
+	set -- $lowerdirs
+	[ "$#" -gt 0 ] || die "MP overlay root is not a writable overlay"
+	[ "$#" -eq 1 ] || die "MP overlay root has multiple writable overlays"
+	case "$1" in
+		invalid-lowerdir)
+			die "MP overlay root has no unique lowerdir" ;;
+		"$LOWER_MNT")
+			return 0 ;;
+		"$INIT_LOWER_MNT")
+			overlay_mount_source_ok "$LOWER_MNT" "$verified_source" ||
+				die "MP overlay root lowerdir does not bind the verified lower device: $verified_source"
+			return 0 ;;
+		*)
+			overlay_mount_source_ok "$1" "$verified_source" ||
+				die "MP overlay root is not bound to the verified lower mount: $LOWER_MNT"
+			return 0 ;;
+	esac
+}
+
+overlay_lower_source() {
+	[ -r "$MOUNTINFO" ] || die "cannot read mountinfo: $MOUNTINFO"
+	sources=$(awk -v target="$LOWER_MNT" '
+		$5 == target {
+			separator = 0
+			for (i = 6; i <= NF; i++) if ($i == "-") { separator = i; break }
+			if (!separator || $(separator + 1) != "ext4") next
+			mount_options = $6
+			super_options = $(separator + 3)
+			if (mount_options !~ /(^|,)ro(,|$)/ || super_options !~ /(^|,)ro(,|$)/) next
+			if (mount_options ~ /(^|,)rw(,|$)/ || super_options ~ /(^|,)rw(,|$)/) next
+			print $(separator + 2)
+		}
+	' "$MOUNTINFO") || sources=
+	set -- $sources
+	[ "$#" -gt 0 ] || die "MP overlay has no read-only ext4 lower mount: $LOWER_MNT"
+	[ "$#" -eq 1 ] || die "MP overlay has $# read-only ext4 lower mounts: $LOWER_MNT"
+	case "$1" in
+		/dev/*) ;;
+		*) die "MP lower source is not a device: $1" ;;
+	esac
+	printf '%s\n' "$1"
+}
+
+check_overlay_lower() {
+	part=$1
+	case "$part" in
+		mmcblk*p2) expected_slot=A; expected_partuuid=abcd1234-02 ;;
+		mmcblk*p3) expected_slot=B; expected_partuuid=abcd1234-03 ;;
+		*) die "root is not a duo slot: /dev/$part" ;;
+	esac
+	[ -r "$PROC/cmdline" ] || die "cannot read kernel cmdline: $PROC/cmdline"
+	selections=0
+	selection=
+	for word in $(cat "$PROC/cmdline"); do
+		case "$word" in
+			root=PARTUUID=*)
+				selections=$((selections + 1))
+				selection=${word#root=PARTUUID=}
+				;;
+		esac
+	done
+	[ "$selections" -eq 1 ] || die "kernel cmdline has $selections root PARTUUID selectors"
+	[ "$selection" = "$expected_partuuid" ] ||
+		die "root selector PARTUUID does not match MP lower: actual=${selection:-none} expected=$expected_partuuid"
+	[ -d "$LOWER_MNT" ] && [ ! -L "$LOWER_MNT" ] || die "MP lower mount is not a directory: $LOWER_MNT"
+	[ -d "$LOWER_MNT/etc" ] && [ ! -L "$LOWER_MNT/etc" ] || die "MP lower etc is not a directory"
+	[ -f "$LOWER_ID_FILE" ] && [ ! -L "$LOWER_ID_FILE" ] ||
+		die "MP lower ID is missing or not a regular file: $LOWER_ID_FILE"
+	lower_root=$(canonical_path "$LOWER_MNT") || die "cannot resolve MP lower mount: $LOWER_MNT"
+	lower_id_path=$(canonical_path "$LOWER_ID_FILE") || die "cannot resolve MP lower ID: $LOWER_ID_FILE"
+	case "$lower_id_path" in
+		"$lower_root"/*) ;;
+		*) die "MP lower ID is outside the lower mount: $LOWER_ID_FILE" ;;
+	esac
+	lower_id=$(cat "$LOWER_ID_FILE") || die "cannot read MP lower ID: $LOWER_ID_FILE"
+	printf '%s\n' "$lower_id" | grep -Eq "^${expected_slot}-[0-9a-f]{64}$" ||
+		die "MP lower ID does not match slot $expected_slot: actual=${lower_id:-none}"
+}
+
 resolve_root_slot() {
 	root_src=$(findmnt -no SOURCE / 2>/dev/null) || die "findmnt failed"
 	[ -n "$root_src" ] || die "no root device"
 	case "$root_src" in
 		/dev/root) root_src=$(readlink -f "$root_src" 2>/dev/null || printf '%s\n' "$root_src") ;;
+		overlay)
+			root_src=$(overlay_lower_source) || exit 1
+			overlay_root_ok "$root_src"
+			ROOT_IS_OVERLAY=1
+			;;
 	esac
 	case "$root_src" in
 		/dev/*) ;;
 		*) die "unexpected root source: $root_src" ;;
 	esac
 	root_part=${root_src##*/}
+	[ "$ROOT_IS_OVERLAY" = 0 ] || check_overlay_lower "$root_part"
 	case "$root_part" in
 		mmcblk*p2)
 			ACTIVE_SLOT=A

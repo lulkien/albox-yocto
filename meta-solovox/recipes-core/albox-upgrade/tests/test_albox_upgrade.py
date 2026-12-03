@@ -155,7 +155,11 @@ esac
     "findmnt": """#!/bin/sh
 printf 'findmnt %s\\n' "$*" >> "$ALBOX_TRACE"
 [ "$*" = "-no SOURCE /" ] || exit 1
-printf '/dev/mmcblk0p%s\\n' "${T586_ROOT_PART:-2}"
+if [ "${T586_ROOT_OVERLAY:-0}" = 1 ]; then
+  printf 'overlay\\n'
+else
+  printf '/dev/mmcblk0p%s\\n' "${T586_ROOT_PART:-2}"
+fi
 """,
     "wget": """#!/bin/sh
 printf 'wget %s\\n' "$*" >> "$ALBOX_TRACE"
@@ -173,6 +177,9 @@ case "$url" in
   *.rootfs.bmap) body=$T586_BMAP ;;
   *) body= ;;
 esac
+if [ -n "${T586_FLIP_LOWER_MOUNTINFO:-}" ]; then
+  printf '37 25 0:32 / %s ro,noload - ext4 /dev/mmcblk0p4 ro\\n' "$ALBOX_LOWER_MNT" >> "$T586_FLIP_LOWER_MOUNTINFO"
+fi
 if [ -n "$output" ] && [ "$output" != - ]; then
   if [ -n "$body" ]; then cat "$body" > "$output"; else printf 'payload-stub\\n' > "$output"; fi
 elif [ -n "$body" ]; then
@@ -464,6 +471,39 @@ class UpgradeTest(unittest.TestCase):
         root_part = "3" if active == "B" else "2"
         inactive_slot = "A" if active == "B" else "B"
         inactive_part = "2" if inactive_slot == "A" else "3"
+        lower = case / "lower"
+        if options.get("overlay"):
+            lower.mkdir(parents=True, exist_ok=True)
+            (lower / "etc").mkdir(parents=True, exist_ok=True)
+            lower_id = options.get("lower_id", active + "-" + ("a" if active == "A" else "b") * 64)
+            if not options.get("lower_id_missing"):
+                if options.get("lower_id_symlink"):
+                    outside = case / "outside-lower-id"
+                    write(outside, lower_id + "\n")
+                    (lower / "etc/albox-mp-lower-id").symlink_to(str(outside))
+                else:
+                    write(lower / "etc/albox-mp-lower-id", lower_id + "\n")
+            selection = options.get("cmdline_partuuid", "abcd1234-0" + root_part)
+            write(case / "proc/cmdline", "root=PARTUUID=%s rw console=ttyS0,115200\n" % selection)
+            root_opts = options.get("overlay_root_opts", "rw,relatime")
+            root_lowerdir = options.get("root_lowerdir", "/oldroot")
+            lower_source = options.get("lower_part", root_part)
+            lower_opts = options.get("lower_opts", "ro,noload,relatime")
+            super_opts = options.get("lower_super_opts", "ro,data=ordered")
+            mountinfo = (
+                "36 25 0:31 / / %s - overlay overlay rw,lowerdir=%s,upperdir=/data/overlay/upper,"
+                "workdir=/data/overlay/work,uuid=on\n" % (root_opts, root_lowerdir)
+            )
+            if options.get("foreign_lower_mount"):
+                mountinfo += "39 25 0:34 / /unrelated ro,noload - ext4 /dev/mmcblk0p4 ro\n"
+            if not options.get("no_lower"):
+                line = "37 25 0:32 / %s %s - ext4 /dev/mmcblk0p%s %s\n" % (
+                    lower, lower_opts, lower_source, super_opts)
+                mountinfo += line
+                if options.get("duplicate_lower"):
+                    mountinfo += "38 25 0:33 / %s %s - ext4 /dev/mmcblk0p4 %s\n" % (
+                        lower, lower_opts, super_opts)
+            write(case / "proc/self/mountinfo", mountinfo)
         if options.get("inactive_symlink"):
             link = case / "dev" / ("mmcblk0p%s" % inactive_part)
             canonical = case / "dev" / ("loop0p%s" % inactive_part)
@@ -513,6 +553,12 @@ class UpgradeTest(unittest.TestCase):
             "ALBOX_PROC": str(case / "proc"),
             "ALBOX_DEV": str(case / "dev"),
             "ALBOX_MOUNTS": str(case / "proc/mounts"),
+            "ALBOX_MOUNTINFO": str(case / "proc/self/mountinfo"),
+            "ALBOX_LOWER_MNT": str(lower),
+            "T586_ROOT_OVERLAY": "1" if options.get("overlay") else "0",
+            "T586_FLIP_LOWER_MOUNTINFO": (
+                str(case / "proc/self/mountinfo") if options.get("flip_lower_after_fetch") else ""
+            ),
             "ALBOX_ACTIVE_ETC": str(case / "active/etc"),
             "ALBOX_LAYOUT_FILE": str(case / "active/etc/albox-rootfs-layout"),
             "ALBOX_INACTIVE_MNT": str(case / "inactive"),
@@ -580,11 +626,15 @@ class UpgradeTest(unittest.TestCase):
         return path.read_text().splitlines() if path.exists() else []
 
     def state(self, fixture):
-        return {
+        state = {
             "selector": fixture["selector"].read_bytes(),
             "active": fixture["active_dev"].read_bytes(),
             "data": fixture["data_dev"].read_bytes(),
         }
+        lower_id = fixture["path"] / "lower/etc/albox-mp-lower-id"
+        if lower_id.exists():
+            state["lower_id"] = lower_id.read_bytes()
+        return state
 
     def selector_label(self, text, label):
         match = re.search(r"LABEL bsp-%s\n((?:  .*\n)+)" % label, text)
@@ -872,6 +922,105 @@ class UpgradeTest(unittest.TestCase):
                 self.assertEqual(self.state(fixture), before)
                 self.assert_no_cid_noise(output)
                 print("PASS grown p4 refusal %s: %s, no write or selector change" % (name, message))
+
+    def test_overlay_root_grown_p4_and_wrong_lower_refusals(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active, case="test"):
+                fixture = self.make_case(
+                    "overlay-grown-test-" + active, active=active, grown_data=True,
+                    overlay=True, own_mount=True,
+                )
+                result = self.run_upgrade(fixture, "--test")
+                output = self.output(result)
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("TEST active=%s inactive=%s" % (active, fixture["inactive"]), output)
+                trace = "\n".join(self.trace(fixture))
+                self.assertIn("findmnt -no SOURCE /", trace)
+                self.assertNotIn("writer ", trace)
+            with self.subTest(active=active, case="live"):
+                fixture = self.make_case(
+                    "overlay-grown-live-" + active, active=active, grown_data=True,
+                    overlay=True, own_mount=True,
+                )
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
+                self.assertIn("REBOOT-REQUEST", output)
+                self.assertTrue(
+                    fixture["selector"].read_text().startswith("DEFAULT bsp-%s\n" % fixture["inactive"]),
+                    output,
+                )
+                after = self.state(fixture)
+                self.assertNotEqual(after["selector"], before["selector"])
+                for key in ("active", "data", "lower_id"):
+                    self.assertEqual(after[key], before[key])
+                self.assertIn("writer ", "\n".join(self.trace(fixture)))
+            with self.subTest(active=active, case="init-lowerdir"):
+                fixture = self.make_case(
+                    "overlay-init-lowerdir-" + active, active=active, grown_data=True,
+                    overlay=True, root_lowerdir="/oldroot",
+                )
+                result = self.run_upgrade(fixture, "--test")
+                output = self.output(result)
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("TEST active=%s inactive=%s" % (active, fixture["inactive"]), output)
+
+        wrong_lower = (
+            ("source-p4", {"lower_part": "4"}, "root is not a duo slot"),
+            ("mount-rw", {"lower_opts": "rw,noatime"}, "MP overlay has no read-only ext4 lower mount"),
+            ("super-rw", {"lower_super_opts": "rw,data=ordered"}, "MP overlay has no read-only ext4 lower mount"),
+            ("duplicate", {"duplicate_lower": True}, "MP overlay has 2 read-only ext4 lower mounts"),
+            ("absent", {"no_lower": True}, "MP overlay has no read-only ext4 lower mount"),
+            ("root-ro", {"overlay_root_opts": "ro,relatime"}, "MP overlay root is not a writable overlay"),
+            ("root-lower-unrelated", {"root_lowerdir": "/unrelated"},
+             "MP overlay root is not bound to the verified lower mount"),
+            ("root-lower-foreign-device", {"root_lowerdir": "/unrelated", "foreign_lower_mount": True},
+             "MP overlay root is not bound to the verified lower mount"),
+            ("root-lower-empty", {"root_lowerdir": ""}, "MP overlay root has no unique lowerdir"),
+            ("selector", {"cmdline_partuuid": "abcd1234-03"}, "root selector PARTUUID does not match MP lower"),
+            ("missing-id", {"lower_id_missing": True}, "MP lower ID is missing or not a regular file"),
+            ("symlinked-id", {"lower_id_symlink": True}, "MP lower ID is missing or not a regular file"),
+            ("stale-id", {"lower_id": "B-" + "c" * 64}, "MP lower ID does not match slot A"),
+            ("short-id", {"lower_id": "A-" + "a" * 63}, "MP lower ID does not match slot A"),
+            ("duplicate-cid", {"duplicate_cid": True}, "CID .* matched 2 mmc disks"),
+        )
+        overrun_sectors = GROWN_DISK_SECTORS - DATA_START_SECTOR + 8
+        bad_p4 = (
+            ("moved-start", {"data_start": DATA_START_SECTOR + 512}, "data start mismatch"),
+            ("undersize", {"data_sectors": DATA_MIN_SECTORS - 1, "data_size": DATA_BYTES - 512}, "size too small"),
+            ("overrun", {"data_sectors": overrun_sectors, "data_size": overrun_sectors * 512}, "data partition exceeds disk"),
+        )
+        for group, scenarios in (("wrong-lower", wrong_lower), ("bad-p4", bad_p4)):
+            for name, options, message in scenarios:
+                with self.subTest(group=group, name=name):
+                    fixture = self.make_case(
+                        "overlay-%s-%s" % (group, name), grown_data=True, overlay=True, **options
+                    )
+                    before = self.state(fixture)
+                    result = self.run_upgrade(fixture)
+                    output = self.output(result)
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertRegex(output, message)
+                    self.assertNotIn("UPGRADE-OK", output)
+                    self.assertNotIn("REBOOT-REQUEST", output)
+                    self.assertNotIn("writer ", "\n".join(self.trace(fixture)))
+                    self.assertEqual(self.state(fixture), before)
+
+        fixture = self.make_case(
+            "overlay-flip-lower-after-fetch", grown_data=True, overlay=True,
+            own_mount=True, flip_lower_after_fetch=True,
+        )
+        before = self.state(fixture)
+        result = self.run_upgrade(fixture)
+        output = self.output(result)
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("MP overlay has 2 read-only ext4 lower mounts", output)
+        self.assertNotIn("UPGRADE-OK", output)
+        self.assertNotIn("writer ", "\n".join(self.trace(fixture)))
+        self.assertEqual(self.state(fixture), before)
+        print("PASS overlay A->B/B->A grown p4 --test; wrong lower and bad p4 refuse before write")
 
 
 if __name__ == "__main__":

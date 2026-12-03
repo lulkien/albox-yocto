@@ -14,6 +14,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -61,6 +62,51 @@ GAP_FIRST = 100000
 GAP_COUNT = 256
 
 
+def privileged_reexec():
+    if os.environ.get("ALBOX_LOOP_REEXEC") == "1" or os.access("/dev/loop-control", os.W_OK):
+        return None
+    script = pathlib.Path(__file__).resolve()
+    command = [
+        "docker", "run", "--rm", "--privileged", "--user", "0", "--network", "host",
+        "-v", "%s:%s" % (ROOT, ROOT),
+        "-v", "/usr/bin/bmaptool:/usr/bin/bmaptool:ro",
+        "-v", "/usr/lib/python3/dist-packages/bmaptool:/usr/lib/python3/dist-packages/bmaptool:ro",
+        "-w", str(ROOT), "-e", "ALBOX_LOOP_REEXEC=1",
+        "-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory",
+        "-e", "GIT_CONFIG_VALUE_0=*",
+        CONTAINER, "python3", "-B", str(script), *sys.argv[1:],
+    ]
+    return subprocess.run(command)
+
+
+def run_scenario(command):
+    if os.environ.get("ALBOX_LOOP_REEXEC") == "1":
+        return subprocess.run(command[command.index("/bin/sh"):], capture_output=True, text=True, timeout=900)
+    return subprocess.run(command, capture_output=True, text=True, timeout=900)
+
+
+def loop_partition_nodes(loop):
+    if os.environ.get("ALBOX_LOOP_REEXEC") != "1":
+        return []
+    name = pathlib.Path(loop).name
+    created = []
+    for part in range(1, 5):
+        sysfs = pathlib.Path("/sys/class/block/%s/%sp%d/dev" % (name, name, part))
+        for _ in range(100):
+            if sysfs.is_file():
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("loop partition was not scanned: %s" % sysfs)
+        major, minor = (int(value) for value in sysfs.read_text().split(":"))
+        node = pathlib.Path("/dev/%sp%d" % (name, part))
+        if node.exists():
+            continue
+        os.mknod(node, stat.S_IFBLK | 0o660, os.makedev(major, minor))
+        created.append(node)
+    return created
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -95,6 +141,13 @@ SHORT_MODE=@SHORT_MODE@
 EXPECT_REFUSE=@EXPECT_REFUSE@
 REFUSE_PATTERN="@REFUSE_PATTERN@"
 DATA_MIB=@DATA_MIB@
+OVERLAY=@OVERLAY@
+LOWER_MNT=@LOWER_MNT@
+LOWER_ID=@LOWER_ID@
+LOWER_PART=@LOWER_PART@
+SELECTED_PARTUUID=@SELECTED_PARTUUID@
+ROOT_LOWERDIR=@ROOT_LOWERDIR@
+FOREIGN_LOWER=@FOREIGN_LOWER@
 export LOOP
 cleanup() {
   umount "$CASE/active" >/dev/null 2>&1 || true
@@ -104,7 +157,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-mkdir -p "$CASE/bin" "$CASE/work" "$CASE/active" "$CASE/inactive" "$CASE/p1" "$CASE/boot" "$CASE/verify" \\
+mkdir -p "$CASE/bin" "$CASE/work" "$CASE/active" "$CASE/inactive" "$CASE/p1" "$CASE/boot" "$CASE/verify" "$CASE/proc" \\
   "$CASE/sys/block/mmcblk0/device" "$CASE/sys/block/mmcblk0/mmcblk0p1" \\
   "$CASE/sys/block/mmcblk0/mmcblk0p2" "$CASE/sys/block/mmcblk0/mmcblk0p3" \\
   "$CASE/sys/block/mmcblk0/mmcblk0p4" "$CASE/sys/block/mmcblk1/device" \\
@@ -127,10 +180,26 @@ for part in 1 2 3 4; do
 done
 : > "$CALLS"
 
+if [ "$OVERLAY" = 1 ]; then
+  mkdir -p "$LOWER_MNT/etc" "$CASE/proc/self"
+  printf '%s\\n' "$LOWER_ID" > "$LOWER_MNT/etc/albox-mp-lower-id"
+  printf '36 25 0:31 / / rw,relatime - overlay overlay rw,lowerdir=%s,upperdir=/data/overlay/upper,workdir=/data/overlay/work,uuid=on\\n' "$ROOT_LOWERDIR" > "$CASE/proc/self/mountinfo"
+  if [ "$FOREIGN_LOWER" = 1 ]; then
+    printf '39 25 0:34 / /unrelated ro,noload - ext4 /dev/mmcblk0p4 ro\\n' >> "$CASE/proc/self/mountinfo"
+  fi
+  printf '37 25 0:32 / %s ro,noload,relatime - ext4 /dev/mmcblk0p%s ro,data=ordered\\n' \\
+    "$LOWER_MNT" "$LOWER_PART" >> "$CASE/proc/self/mountinfo"
+  printf 'root=PARTUUID=%s rw console=ttyS0,115200\\n' "$SELECTED_PARTUUID" > "$CASE/proc/cmdline"
+fi
+
 cat > "$CASE/bin/findmnt" <<'WRAP'
 #!/bin/sh
 [ "$*" = "-no SOURCE /" ] || exit 1
-printf '/dev/mmcblk0p@ACTIVE_PART@\\n'
+if [ "@OVERLAY@" = 1 ]; then
+  printf 'overlay\\n'
+else
+  printf '/dev/mmcblk0p@ACTIVE_PART@\\n'
+fi
 WRAP
 
 cat > "$CASE/bin/dd" <<'WRAP'
@@ -250,7 +319,8 @@ START=$(date +%s.%N)
 UPGRADE_URL="$URL"
 [ "@EXTRA_ARG@" = "--status" ] && UPGRADE_URL=
 PATH="$CASE/bin:$PATH" ALBOX_LIB="@LIB@" ALBOX_STREAM_HELPER="$CASE/bin/albox-flash-stream" \\
-  ALBOX_SYSFS="$CASE/sys" ALBOX_PROC=/proc ALBOX_DEV=/dev ALBOX_MOUNTS=/proc/mounts \\
+  ALBOX_SYSFS="$CASE/sys" ALBOX_PROC="$CASE/proc" ALBOX_DEV=/dev ALBOX_MOUNTS=/proc/mounts \\
+  ALBOX_LOWER_MNT="$LOWER_MNT" \\
   ALBOX_ACTIVE_ETC="$CASE/active/etc" ALBOX_LAYOUT_FILE="$CASE/active/etc/albox-rootfs-layout" \\
   ALBOX_INACTIVE_MNT="$CASE/inactive" ALBOX_P1_MNT="$CASE/p1" ALBOX_TMP="$WORK" \\
   ALBOX_IMAGE_SIZE="@SLOT_BYTES@" ALBOX_SLOT_SIZE_FILE="$CASE/no-slot-size" \\
@@ -536,6 +606,7 @@ def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_S
         for line in gap_file.read_text().splitlines():
             target.seek(inactive_start + int(line) * 4096)
             target.write(aa_block)
+        target.truncate(disk_size)
     ranges_file = slot_dir / "ranges"
     ranges_file.write_text("".join("%d %d\n" % pair for pair in slots[inactive]["ranges"]))
     return {"ranges": ranges_file, "gaps": gap_file, "dir": slot_dir}
@@ -544,8 +615,11 @@ def make_disk(path, active, slots, work, data_bytes=DATA_BYTES, disk_size=DISK_S
 def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fail_selector,
                 stamp=STAMP, data_mib=DATA_BYTES // MIB, extra_arg="", short_mode=False,
                 expect_refuse=False, refuse_pattern="", upgrade=UPGRADE,
-                part_starts=PART_STARTS):
+                part_starts=PART_STARTS, overlay=False, lower_part=None,
+                selected_partuuid=None, lower_id=None, root_lowerdir=None,
+                foreign_lower_mount=False):
     inactive = "B" if active == "A" else "A"
+    active_part = "2" if active == "A" else "3"
     values = {
         "@CASE@": str(case),
         "@LOOP@": loop,
@@ -581,6 +655,13 @@ def runner_for(case, loop, disk, url, slot, active, gap_data, stream_helper, fai
         "@EXPECT_REFUSE@": "1" if expect_refuse else "0",
         "@REFUSE_PATTERN@": refuse_pattern,
         "@DATA_MIB@": str(data_mib),
+        "@OVERLAY@": "1" if overlay else "0",
+        "@LOWER_MNT@": str(case / "lower"),
+        "@LOWER_PART@": lower_part or active_part,
+        "@SELECTED_PARTUUID@": selected_partuuid or ("abcd1234-0" + active_part),
+        "@LOWER_ID@": lower_id or (active + "-" + ("a" if active == "A" else "b") * 64),
+        "@ROOT_LOWERDIR@": root_lowerdir or "/oldroot",
+        "@FOREIGN_LOWER@": "1" if foreign_lower_mount else "0",
     }
     (gap_data["dir"] / "aa.block").write_bytes(bytes((0xAA,)) * 4096)
     script = RUNNER
@@ -600,6 +681,9 @@ def main():
         parser.add_argument("--rootfs-" + slot.lower())
         parser.add_argument("--bmap-" + slot.lower())
     args = parser.parse_args()
+    reexec = privileged_reexec()
+    if reexec is not None:
+        return reexec.returncode
     if not args.fixture and not all(
         (args.wic, args.rootfs_a, args.bmap_a, args.rootfs_b, args.bmap_b)
     ):
@@ -693,6 +777,48 @@ def main():
         ("grown-refuse-wrong-label", "A", False, 1, refusal_markers,
          dict(grown, data_label="not-data", short_mode=True, expect_refuse=True,
               refuse_pattern="LABEL mismatch")),
+        ("overlay-grown-test-a", "A", False, 0,
+         ("RC=0", "TEST active=A inactive=B", "TEST_MATCH=yes", "MBR_SAME=yes", "ACTIVE_SAME=yes",
+          "DATA_SAME=yes", "SELECTOR_SAME=yes", "CID_NOISE=0", "REBOOT_CALLS=0", "WRITER_CALLS=0"),
+         dict(grown, overlay=True, extra_arg="--test", short_mode=True)),
+        ("overlay-grown-test-b", "B", False, 0,
+         ("RC=0", "TEST active=B inactive=A", "TEST_MATCH=yes", "MBR_SAME=yes", "ACTIVE_SAME=yes",
+          "DATA_SAME=yes", "SELECTOR_SAME=yes", "CID_NOISE=0", "REBOOT_CALLS=0", "WRITER_CALLS=0"),
+         dict(grown, overlay=True, extra_arg="--test", short_mode=True)),
+        ("overlay-init-lowerdir-test", "A", False, 0,
+         ("RC=0", "TEST active=A inactive=B", "TEST_MATCH=yes", "MBR_SAME=yes", "ACTIVE_SAME=yes",
+          "DATA_SAME=yes", "SELECTOR_SAME=yes", "CID_NOISE=0", "REBOOT_CALLS=0", "WRITER_CALLS=0"),
+         dict(grown, overlay=True, root_lowerdir="/oldroot", extra_arg="--test", short_mode=True)),
+        ("overlay-grown-upgrade-a-to-b", "A", False, 0, upgrade_markers_a, dict(grown, overlay=True)),
+        ("overlay-grown-upgrade-b-to-a", "B", False, 0, upgrade_markers_b, dict(grown, overlay=True)),
+        ("overlay-refuse-lower-source", "A", False, 1, refusal_markers,
+         dict(grown, overlay=True, lower_part="4", short_mode=True, expect_refuse=True,
+              refuse_pattern="root is not a duo slot")),
+        ("overlay-refuse-root-lowerdir", "A", False, 1, refusal_markers,
+         dict(grown, overlay=True, root_lowerdir="/unrelated", short_mode=True,
+              expect_refuse=True, refuse_pattern="MP overlay root is not bound to the verified lower mount")),
+        ("overlay-refuse-root-lowerdir-foreign", "A", False, 1, refusal_markers,
+         dict(grown, overlay=True, root_lowerdir="/unrelated", foreign_lower_mount=True,
+              short_mode=True, expect_refuse=True,
+              refuse_pattern="MP overlay root is not bound to the verified lower mount")),
+        ("overlay-refuse-lower-id", "A", False, 1, refusal_markers,
+         dict(grown, overlay=True, lower_id="B-" + "c" * 64, short_mode=True, expect_refuse=True,
+              refuse_pattern="MP lower ID does not match slot A")),
+        ("overlay-refuse-selector", "A", False, 1, refusal_markers,
+         dict(grown, overlay=True, selected_partuuid="abcd1234-03", short_mode=True,
+              expect_refuse=True, refuse_pattern="root selector PARTUUID does not match MP lower")),
+        ("overlay-refuse-data-start", "A", False, 1, refusal_markers,
+         dict(grown, overlay=True, data_start=PART_STARTS[3] + 512, short_mode=True,
+              expect_refuse=True, refuse_pattern="data start mismatch|PARTUUID mismatch")),
+        ("overlay-refuse-data-size", "A", False, 1, refusal_markers,
+         dict(grown, overlay=True, data_bytes=UNDERSIZE_DATA_BYTES,
+              disk_size=PART_STARTS[3] + UNDERSIZE_DATA_BYTES,
+              data_mib=UNDERSIZE_DATA_BYTES // MIB, short_mode=True, expect_refuse=True,
+              refuse_pattern="size too small")),
+        ("overlay-refuse-data-overrun", "A", False, 1, refusal_markers,
+         dict(grown, overlay=True, data_bytes=GROWN_DATA_BYTES + 4096,
+              data_mib=GROWN_DATA_BYTES // MIB, short_mode=True, expect_refuse=True,
+              refuse_pattern="data partition exceeds disk|PARTUUID mismatch")),
     )
     failed = []
     for name, active, fail_selector, expect_rc, markers, opts in scenarios:
@@ -720,6 +846,7 @@ def main():
             capture_output=True, text=True, check=True,
         )
         loop = setup.stdout.strip()
+        loop_nodes = loop_partition_nodes(loop)
         for _ in range(100):
             if all(pathlib.Path(loop + "p%s" % part).exists() for part in (1, 2, 3, 4)):
                 break
@@ -735,6 +862,12 @@ def main():
             short_mode=opts.get("short_mode", False),
             expect_refuse=opts.get("expect_refuse", False),
             refuse_pattern=opts.get("refuse_pattern", ""),
+            overlay=opts.get("overlay", False),
+            lower_part=opts.get("lower_part"),
+            selected_partuuid=opts.get("selected_partuuid"),
+            lower_id=opts.get("lower_id"),
+            root_lowerdir=opts.get("root_lowerdir"),
+            foreign_lower_mount=opts.get("foreign_lower_mount", False),
         )
         output = ""
         try:
@@ -750,6 +883,7 @@ def main():
                     capture_output=True, text=True, check=True,
                 )
                 legacy_loop = legacy_setup.stdout.strip()
+                legacy_nodes = loop_partition_nodes(legacy_loop)
                 try:
                     for _ in range(100):
                         if all(pathlib.Path(legacy_loop + "p%s" % part).exists() for part in (1, 2, 3, 4)):
@@ -766,12 +900,12 @@ def main():
                         stream_helper, False, stamp=stamp, upgrade=old_updater,
                         part_starts=LEGACY_PART_STARTS,
                     )
-                    red = subprocess.run(
+                    red = run_scenario(
                         ["docker", "run", "--rm", "--privileged", "--user", "0", "--network", "host",
                          "--device", legacy_loop] +
                         [arg for part in (1, 2, 3, 4) for arg in ("--device", legacy_loop + "p%s" % part)] +
                         ["-v", "%s:%s" % (ROOT, ROOT), "-w", str(ROOT), CONTAINER,
-                         "/bin/sh", str(legacy_script)], capture_output=True, text=True, timeout=900)
+                         "/bin/sh", str(legacy_script)])
                     red_output = red.stdout + red.stderr
                     print("RED pre-T608 updater on 128 MiB p1: " + " | ".join(
                         line for line in red_output.splitlines()
@@ -782,15 +916,15 @@ def main():
                         failed.append((name + "-red", ["pre-T608 updater did not reproduce ENOSPC"]))
                 finally:
                     subprocess.run(["/usr/sbin/losetup", "-d", legacy_loop], capture_output=True, text=True)
+                    for node in legacy_nodes:
+                        node.unlink(missing_ok=True)
                     legacy_disk.unlink(missing_ok=True)
-            result = subprocess.run(
+            result = run_scenario(
                 ["docker", "run", "--rm", "--name", container_name, "--privileged", "--user", "0",
                  "--network", "host", "--device", loop] +
                 [arg for part in (1, 2, 3, 4) for arg in ("--device", loop + "p%s" % part)] +
                 ["-v", "%s:%s" % (ROOT, ROOT), "-w", str(ROOT), CONTAINER,
-                 "/bin/sh", str(script)],
-                capture_output=True, text=True, timeout=900,
-            )
+                 "/bin/sh", str(script)])
             output = result.stdout + result.stderr
             if name == "space-prune" and result.returncode == 0 and "RC=0" in output:
                 reverse_case = SCRATCH / "space-cycle-b-to-a"
@@ -799,12 +933,12 @@ def main():
                 reverse_script = runner_for(
                     reverse_case, loop, disk, reverse_url, slots["A"], "B", gap_data,
                     stream_helper, False, stamp=stamp)
-                reverse = subprocess.run(
+                reverse = run_scenario(
                     ["docker", "run", "--rm", "--privileged", "--user", "0", "--network", "host",
                      "--device", loop] +
                     [arg for part in (1, 2, 3, 4) for arg in ("--device", loop + "p%s" % part)] +
                     ["-v", "%s:%s" % (ROOT, ROOT), "-w", str(ROOT), CONTAINER,
-                     "/bin/sh", str(reverse_script)], capture_output=True, text=True, timeout=900)
+                     "/bin/sh", str(reverse_script)])
                 reverse_output = reverse.stdout + reverse.stderr
                 print("CYCLE B->A: " + " | ".join(line for line in reverse_output.splitlines()
                       if line.startswith(("RC=", "UPGRADE-OK", "DEFAULT", "ACTIVE_BOOT_SAME=", "ACTIVE_ENTRY_SAME=", "LEAKED_TEMPS="))))
@@ -815,12 +949,15 @@ def main():
                 else:
                     print("PASS loop space-cycle-b-to-a: same 512 MiB p1, active boot unchanged")
         except subprocess.TimeoutExpired as error:
-            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
+            if os.environ.get("ALBOX_LOOP_REEXEC") != "1":
+                subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
             output = (error.stdout or b"").decode(errors="replace") + (error.stderr or b"").decode(errors="replace")
             result = subprocess.CompletedProcess([], 124, "", output)
         finally:
             detach = subprocess.run(["/usr/sbin/losetup", "-d", loop], capture_output=True, text=True)
             output += "DETACHED=%s\n" % (loop if detach.returncode == 0 else "failed:" + detach.stderr.strip())
+            for node in loop_nodes:
+                node.unlink(missing_ok=True)
             disk.unlink(missing_ok=True)
         print(output, end="")
         values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
