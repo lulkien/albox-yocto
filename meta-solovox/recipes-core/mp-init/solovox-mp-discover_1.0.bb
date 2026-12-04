@@ -6,8 +6,8 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/../images/files/mp-initramfs:"
 SRC_URI = "file://discover-root"
 S = "${WORKDIR}"
 do_install() {
-	install -d ${D}${sbindir}
-	install -m 0755 ${WORKDIR}/discover-root ${D}${sbindir}/discover-root
+	install -d ${D}${base_sbindir}
+	install -m 0755 ${WORKDIR}/discover-root ${D}${base_sbindir}/discover-root
 }
-FILES:${PN} = "${sbindir}/discover-root"
+FILES:${PN} = "${base_sbindir}/discover-root"
 RDEPENDS:${PN} = "util-linux-blkid"

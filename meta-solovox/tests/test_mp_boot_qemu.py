@@ -4,11 +4,13 @@ import hashlib
 import os
 from pathlib import Path
 from loop_dev_helper import ensure_loop_device
+import re
 import shutil
 import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,8 +19,8 @@ IMAGE = 'solovox-yocto-host:scarthgap'
 DEPLOY = Path('/repo/tmp/deploy/images/solovox-z8pro')
 
 
-def assert_no_devtmpfs(context):
-    for line in Path('/proc/mounts').read_text().splitlines():
+def assert_no_devtmpfs(context, mounts_path='/proc/mounts'):
+    for line in Path(mounts_path).read_text().splitlines():
         fields = line.split()
         if len(fields) >= 3 and fields[2] == 'devtmpfs':
             raise AssertionError(f'host devtmpfs mounted ({context}): {line}')
@@ -358,6 +360,340 @@ def fallback_cases(layout, root, data, disk):
     print('PASS MP qemu: queued command factory reset completes after data fills', flush=True)
 
 
+def check_initramfs_cpio(cpio_path):
+    """Verify /init and its helpers only source/exec paths that exist in the built cpio."""
+    gz = subprocess.Popen(['gzip', '-dc', str(cpio_path)], stdout=subprocess.PIPE)
+    try:
+        listing = subprocess.check_output(['cpio', '-tv'], stdin=gz.stdout, text=True, stderr=subprocess.DEVNULL)
+        assert gz.wait() == 0, f'gzip -dc failed on {cpio_path}'
+    finally:
+        if gz.poll() is None:
+            gz.kill()
+
+    entries = {}
+    for line in listing.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        mode = parts[0]
+        if mode.startswith('l') and ' -> ' in line:
+            left, target = line.split(' -> ', 1)
+            name = left.split()[-1].lstrip('./')
+            entries[name] = ('l', target)
+        else:
+            name = parts[-1].lstrip('./')
+            if name:
+                entries[name] = (mode[0], None)
+
+    def resolve(rel_path):
+        cur = rel_path.lstrip('/')
+        for _ in range(16):
+            info = entries.get(cur)
+            if info is None:
+                return None
+            kind, target = info
+            if kind != 'l':
+                return cur if kind == '-' else None
+            if target.startswith('/'):
+                cur = target.lstrip('/')
+            else:
+                parent = str(Path(cur).parent)
+                cur = os.path.normpath(os.path.join('' if parent == '.' else parent, target)).lstrip('./')
+        return None
+
+    def read_entry(rel_path):
+        resolved = resolve(rel_path)
+        assert resolved is not None, f'missing or broken path in {cpio_path}: /{rel_path}'
+        gz = subprocess.Popen(['gzip', '-dc', str(cpio_path)], stdout=subprocess.PIPE)
+        try:
+            out = subprocess.check_output(['cpio', '-i', '--to-stdout', resolved], stdin=gz.stdout,
+                                          stderr=subprocess.DEVNULL, text=True)
+            assert gz.wait() == 0
+            return out
+        finally:
+            if gz.poll() is None:
+                gz.kill()
+
+    assert resolve('init') is not None, f'/init missing from {cpio_path}'
+    init_text = read_entry('init')
+
+    # Runtime mountpoints and the switch_root target-rootfs init are not inside the initramfs.
+    runtime_roots = ('/proc', '/sys', '/dev', '/oldroot', '/data', '/merged')
+    abs_paths = set()
+    for line in init_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        cleaned = re.sub(r'"[^"]*"|\'[^\']*\'', '', stripped)
+        for match in re.finditer(r'(?:^|[;\s|&!])(?:\.\s+)?(/[A-Za-z0-9._/-]+)', cleaned):
+            candidate = match.group(1)
+            if candidate == '/' or any(candidate == r or candidate.startswith(r + '/') for r in runtime_roots):
+                continue
+            if 'switch_root' in line and candidate == '/sbin/init':
+                continue
+            abs_paths.add(candidate)
+
+    for path in sorted(abs_paths):
+        assert resolve(path) is not None, f'{cpio_path}: /init references missing path {path}'
+
+    state_text = read_entry('sbin/albox-mp-overlay-state')
+    discover_text = read_entry('sbin/discover-root')
+    grow_text = read_entry('sbin/grow-data')
+    assert '/sbin/discover-root' in abs_paths
+    assert '/sbin/albox-mp-overlay-state' in abs_paths
+    assert '/sbin/grow-data' in abs_paths
+    assert len(state_text) > 0 and len(discover_text) > 0 and len(grow_text) > 0
+
+    required_cmds = (
+        'mdev', 'blkid', 'resize2fs', 'busybox', 'switch_root',
+        'mount', 'umount', 'awk', 'dd', 'fdisk', 'od', 'sed', 'grep',
+        'find', 'stat', 'id', 'wc', 'cp', 'mv', 'rm', 'mkdir', 'cat',
+        'readlink', 'basename', 'sleep', 'printf', 'sync',
+    )
+    search_dirs = ('sbin', 'bin', 'usr/sbin', 'usr/bin')
+    for cmd in required_cmds:
+        found = any(resolve(f'{d}/{cmd}') is not None for d in search_dirs)
+        assert found, f'{cpio_path}: required command {cmd} missing from {search_dirs}'
+    print(f'PASS MP initramfs cpio paths: {cpio_path.name} ({len(abs_paths)} abs paths, {len(required_cmds)} cmds)',
+          flush=True)
+
+
+def prepare_real_initramfs_copy(real_root):
+    """Patch only the extracted test copy of /init and /dev helpers to prevent host devtmpfs/mdev."""
+    init_path = real_root / 'init'
+    init_text = init_path.read_text()
+    devtmpfs_line = 'mount -t devtmpfs devtmpfs /dev || halt_boot "dev mount failed"'
+    mdev_block = '\nmdev -s\n'
+    assert devtmpfs_line in init_text, f'missing {devtmpfs_line!r} in {init_path}'
+    assert mdev_block in init_text, f'missing {mdev_block!r} in {init_path}'
+
+    patched_init = init_text.replace(
+        devtmpfs_line, '/sbin/assert-private-dev || halt_boot "dev mount failed"', 1
+    ).replace(mdev_block, '\n:\n', 1)
+
+    assert 'devtmpfs' not in patched_init, 'devtmpfs still present in patched init'
+    assert mdev_block not in patched_init, 'mdev -s still present in patched init'
+    for expected in ('. /sbin/discover-root', '. /sbin/albox-mp-overlay-state', '/sbin/grow-data --mp-initramfs'):
+        assert expected in patched_init, f'missing {expected!r} in patched init'
+    init_path.write_text(patched_init)
+    init_path.chmod(0o755)
+
+    sbin_dir = real_root / 'sbin'
+    sbin_dir.mkdir(parents=True, exist_ok=True)
+    assert_dev = sbin_dir / 'assert-private-dev'
+    assert_dev.write_text(
+        '#!/bin/sh\n'
+        'awk \'$2 == "/dev" && $3 == "tmpfs" { ok=1 } $3 == "devtmpfs" { bad=1 } END { exit !(ok && !bad) }\' "${MP_TEST_PROC_MOUNTS:-/proc/mounts}" || {\n'
+        '    echo "ABORT: host devtmpfs mounted or /dev not tmpfs" >&2\n'
+        '    exit 99\n'
+        '}\n'
+    )
+    assert_dev.chmod(0o755)
+
+    bin_dir = real_root / 'bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    mount_wrapper = bin_dir / 'mount'
+    if mount_wrapper.exists() or mount_wrapper.is_symlink():
+        mount_wrapper.unlink()
+    mount_wrapper.write_text(
+        '#!/bin/sh\n'
+        'for arg in "$@"; do\n'
+        '    case "$arg" in\n'
+        '        *devtmpfs*)\n'
+        '            echo "ABORT: devtmpfs mount refused: $*" >&2\n'
+        '            exit 99\n'
+        '            ;;\n'
+        '    esac\n'
+        'done\n'
+        'exec /bin/busybox.nosuid mount "$@"\n'
+    )
+    mount_wrapper.chmod(0o755)
+
+    mdev_wrapper = sbin_dir / 'mdev'
+    if mdev_wrapper.exists() or mdev_wrapper.is_symlink():
+        mdev_wrapper.unlink()
+    mdev_wrapper.write_text(
+        '#!/bin/sh\n'
+        'awk \'$2 == "/dev" && $3 == "tmpfs" { ok=1 } $3 == "devtmpfs" { bad=1 } END { exit !(ok && !bad) }\' "${MP_TEST_PROC_MOUNTS:-/proc/mounts}" || {\n'
+        '    echo "ABORT: mdev refused (devtmpfs or non-tmpfs /dev)" >&2\n'
+        '    exit 99\n'
+        '}\n'
+        'exit 0\n'
+    )
+    mdev_wrapper.chmod(0o755)
+
+
+def build_real_probe_script(real_root, nodes):
+    """Build the isolated namespace probe script with private tmpfs /dev and fail-closed devtmpfs guards."""
+    char_nodes = [
+        ('null', 1, 3),
+        ('zero', 1, 5),
+        ('full', 1, 7),
+        ('random', 1, 8),
+        ('urandom', 1, 9),
+        ('tty', 5, 0),
+        ('ptmx', 5, 2),
+    ]
+    lines = [
+        '#!/bin/sh',
+        'set -eu',
+        'mount --make-rprivate /',
+        'awk \'$3 == "devtmpfs" { found=1 } END { exit found }\' /proc/mounts || { echo "ABORT: host devtmpfs mounted" >&2; exit 99; }',
+        f'mkdir -p {real_root}/proc {real_root}/dev',
+        f'mount -t proc proc {real_root}/proc',
+        f'mount --bind /work/cmdline {real_root}/proc/cmdline',
+        f'mount -t tmpfs -o mode=0755,nosuid,strictatime tmpfs {real_root}/dev',
+    ]
+    for name, major, minor in char_nodes:
+        lines.append(f'mknod -m 666 {real_root}/dev/{name} c {major} {minor}')
+    lines.extend([
+        ': >/work/real-console.log',
+        f': >{real_root}/dev/console',
+        f'mount --bind /work/real-console.log {real_root}/dev/console',
+    ])
+    for node in nodes:
+        name = Path(node).name
+        lines.append(
+            f'IFS=: read -r maj min < /sys/class/block/{name}/dev && mknod -m 660 {real_root}/dev/{name} b "$maj" "$min"'
+        )
+    lines.extend([
+        f'awk -v dev="{real_root}/dev" \'$2 == dev && $3 == "tmpfs" {{ ok=1 }} $3 == "devtmpfs" {{ bad=1 }} END {{ exit !(ok && !bad) }}\' /proc/mounts || {{ echo "ABORT: pre-chroot devtmpfs or non-tmpfs /dev" >&2; exit 99; }}',
+        f'timeout 15 chroot {real_root} /qemu-aarch64-static /bin/sh /init >/work/real-init.log 2>&1 || true',
+        'awk \'$3 == "devtmpfs" { found=1 } END { exit found }\' /proc/mounts || { echo "ABORT: post-chroot devtmpfs mounted" >&2; exit 99; }',
+        f'grep -E " {real_root}/merged " /proc/mounts >/work/real-mounts.log || true',
+        f'grep -E " {real_root}/merged/mnt/(albox-lower|data) " /proc/mounts >>/work/real-mounts.log || true',
+    ])
+    return '\n'.join(lines) + '\n'
+
+
+def boot_real_initramfs():
+    """Boot the test-isolated /init from the built albox-mp-initramfs cpio up to overlay mount."""
+    assert_no_devtmpfs('real-initramfs start')
+    cpio_path = artifact('albox-mp-initramfs-solovox-z8pro-*.cpio.gz')
+    check_initramfs_cpio(cpio_path)
+    real_root = Path('/work/real-root')
+    real_root.mkdir(exist_ok=True)
+    run('mount', '-t', 'tmpfs', 'tmpfs', str(real_root))
+    try:
+        gz = subprocess.Popen(['gzip', '-dc', str(cpio_path)], stdout=subprocess.PIPE)
+        run('cpio', '-idm', cwd=real_root, stdin=gz.stdout,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert gz.wait() == 0
+        prepare_real_initramfs_copy(real_root)
+        shutil.copy('/work/qemu-aarch64-static', real_root / 'qemu-aarch64-static')
+        disk, nodes = make_disk('duo', 'A')
+        try:
+            root = Path(f'{disk}p2')
+            prepare_root(root, 'duo')
+            cmdline = Path('/work/cmdline')
+            cmdline.write_text('console=ttyS0 root=PARTUUID=abcd1234-02 ro\n')
+            probe_script = Path('/work/real-probe.sh')
+            probe_script.write_text(build_real_probe_script(real_root, nodes))
+            probe_script.chmod(0o755)
+            run('unshare', '--mount', '--pid', '--fork', '--kill-child', str(probe_script))
+            assert_no_devtmpfs('after real-initramfs')
+            mounts_text = Path('/work/real-mounts.log').read_text()
+            console_text = Path('/work/real-console.log').read_text() if Path('/work/real-console.log').exists() else ''
+            init_log = Path('/work/real-init.log').read_text() if Path('/work/real-init.log').exists() else ''
+            diag = f'mounts:\n{mounts_text}\nconsole:\n{console_text}\ninit:\n{init_log}'
+            assert 'devtmpfs' not in mounts_text, diag
+            assert 'overlay /work/real-root/merged overlay rw,' in mounts_text, diag
+            assert '/work/real-root/merged/mnt/albox-lower ext4 ro,' in mounts_text, diag
+            assert '/work/real-root/merged/mnt/data ext4 rw,' in mounts_text, diag
+            assert 'halting' not in console_text, diag
+            assert 'booting plain ext4,ro' not in console_text, diag
+            print('PASS MP real initramfs: unmodified /init mounted overlay + ro lower + rw data', flush=True)
+        finally:
+            for node in nodes[1:]:
+                node.unlink(missing_ok=True)
+            run('losetup', '-d', str(disk))
+    finally:
+        run('umount', '-l', str(real_root))
+        assert_no_devtmpfs('real-initramfs end')
+
+
+def check_real_initramfs_safety(cpio_path):
+    """Unprivileged self-check of host-safety guards, wrappers, and shell syntax."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        gz = subprocess.Popen(['gzip', '-dc', str(cpio_path)], stdout=subprocess.PIPE)
+        cpio = subprocess.run(
+            ['cpio', '-i', '--to-stdout', 'init'],
+            stdin=gz.stdout, capture_output=True, text=True, check=True,
+        )
+        assert gz.wait() == 0
+        (tmp_root / 'init').write_text(cpio.stdout)
+        (tmp_root / 'bin').mkdir()
+        (tmp_root / 'sbin').mkdir()
+        (tmp_root / 'bin' / 'mount').symlink_to('/bin/busybox.nosuid')
+        (tmp_root / 'sbin' / 'mdev').symlink_to('/bin/busybox.nosuid')
+
+        prepare_real_initramfs_copy(tmp_root)
+
+        patched_init = (tmp_root / 'init').read_text()
+        assert 'devtmpfs' not in patched_init
+        assert '\nmdev -s\n' not in patched_init
+        for expected in ('. /sbin/discover-root', '. /sbin/albox-mp-overlay-state', '/sbin/grow-data --mp-initramfs'):
+            assert expected in patched_init
+
+        shipped_init = (ROOT / 'meta-albox/recipes-core/images/files/albox-mp-init').read_text()
+        assert 'mount -t devtmpfs devtmpfs /dev' in shipped_init
+        assert '\nmdev -s\n' in shipped_init
+
+        probe_path = tmp_root / 'real-probe.sh'
+        probe_text = build_real_probe_script(Path('/work/real-root'), [Path('/dev/loop0'), Path('/dev/loop0p1')])
+        probe_path.write_text(probe_text)
+
+        for script in (
+            tmp_root / 'init',
+            tmp_root / 'sbin/assert-private-dev',
+            tmp_root / 'bin/mount',
+            tmp_root / 'sbin/mdev',
+            probe_path,
+        ):
+            run('/bin/sh', '-n', str(script))
+
+        res_mount = subprocess.run(
+            ['/bin/sh', str(tmp_root / 'bin/mount'), '-t', 'devtmpfs', 'devtmpfs', '/dev'],
+            capture_output=True, text=True,
+        )
+        assert res_mount.returncode == 99, res_mount
+        assert 'ABORT: devtmpfs mount refused' in res_mount.stderr, res_mount.stderr
+
+        mounts_a = tmp_root / 'mounts_a'
+        mounts_a.write_text('devtmpfs /dev devtmpfs rw 0 0\n')
+        mounts_b = tmp_root / 'mounts_b'
+        mounts_b.write_text('ext4 / ext4 rw 0 0\n')
+        mounts_c = tmp_root / 'mounts_c'
+        mounts_c.write_text('tmpfs /dev tmpfs rw 0 0\n')
+
+        for tool, args in (
+            (tmp_root / 'sbin/assert-private-dev', []),
+            (tmp_root / 'sbin/mdev', ['-s']),
+        ):
+            for mfile, expected_rc in ((mounts_a, 99), (mounts_b, 99), (mounts_c, 0)):
+                env = os.environ.copy()
+                env['MP_TEST_PROC_MOUNTS'] = str(mfile)
+                res = subprocess.run(['/bin/sh', str(tool), *args], env=env, capture_output=True, text=True)
+                assert res.returncode == expected_rc, (tool, mfile, res.returncode, res.stderr)
+
+        try:
+            assert_no_devtmpfs('synthetic', mounts_path=str(mounts_a))
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError('assert_no_devtmpfs did not raise on devtmpfs')
+        assert_no_devtmpfs('synthetic', mounts_path=str(mounts_c))
+
+        assert 'mount --make-rprivate /' in probe_text
+        assert 'mount -t tmpfs' in probe_text
+        assert 'exit 99' in probe_text
+        assert ': >/work/real-root/dev/console\nmount --bind /work/real-console.log /work/real-root/dev/console' in probe_text
+        assert 'loop0' in probe_text
+        assert 'mount -t devtmpfs' not in probe_text
+        print('PASS MP real-initramfs safety: test copy strips devtmpfs/mdev, wrappers fail closed (rc=99), shipped /init intact')
+
+
 def inside(layout, slot, fallback_only=False):
     assert_no_devtmpfs('inside start')
     prepare_runtime()
@@ -445,6 +781,15 @@ def inside(layout, slot, fallback_only=False):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == '--check-cpio':
+        check_initramfs_cpio(Path(sys.argv[2]))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == '--check-safety':
+        check_real_initramfs_safety(Path(sys.argv[2]))
+        return
+    if len(sys.argv) == 2 and sys.argv[1] == '--real-initramfs-inside':
+        boot_real_initramfs()
+        return
     if len(sys.argv) in (4, 5) and sys.argv[1] == '--inside':
         inside(sys.argv[2], sys.argv[3], len(sys.argv) == 5 and sys.argv[4] == '--fallback-only')
         return
@@ -464,6 +809,13 @@ def main():
                 '-v', f'{SCRATCH}:/work', '-v', f'{ROOT}:/repo:ro',
                 IMAGE, 'python3', '/repo/meta-solovox/tests/test_mp_boot_qemu.py', '--inside', layout, slot,
                 *(['--fallback-only'] if fallback_only else []))
+            run('docker', 'run', '--rm', '--user', '0', '-v', f'{SCRATCH}:/work', IMAGE,
+                'sh', '-c', 'rm -rf /work/*')
+            shutil.copy('/usr/bin/qemu-aarch64-static', SCRATCH / 'qemu-aarch64-static')
+        if not fallback_only and '--duo-only' not in sys.argv[1:] and '--single-only' not in sys.argv[1:]:
+            run('docker', 'run', '--rm', '--privileged', '--user', '0',
+                '-v', f'{SCRATCH}:/work', '-v', f'{ROOT}:/repo:ro',
+                IMAGE, 'python3', '/repo/meta-solovox/tests/test_mp_boot_qemu.py', '--real-initramfs-inside')
             run('docker', 'run', '--rm', '--user', '0', '-v', f'{SCRATCH}:/work', IMAGE,
                 'sh', '-c', 'rm -rf /work/*')
             shutil.copy('/usr/bin/qemu-aarch64-static', SCRATCH / 'qemu-aarch64-static')

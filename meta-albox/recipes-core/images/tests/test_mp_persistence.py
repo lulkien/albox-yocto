@@ -15,6 +15,8 @@ STATE = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-overlay-state'
 RESET = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-reset'
 HASH = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-lower-id.py'
 MP_INIT_RECIPE = ROOT / 'meta-albox/recipes-core/mp-init/albox-mp-init_1.0.bb'
+DISCOVER_RECIPE = ROOT / 'meta-solovox/recipes-core/mp-init/solovox-mp-discover_1.0.bb'
+INITRAMFS_RECIPE = ROOT / 'meta-solovox/recipes-core/images/albox-mp-initramfs.bb'
 DISCOVER = ROOT / 'meta-solovox/recipes-core/images/files/mp-initramfs/discover-root'
 APPEND = ROOT / 'meta-solovox/recipes-core/images/albox-image-%.bbappend'
 SINGLE_CONF = ROOT / 'meta-solovox/recipes-kernel/linux/files/extlinux.conf'
@@ -280,19 +282,33 @@ def check_unconfirmed_factory(mutation=None):
     print('PASS MP reset: unconfirmed factory request preserves data')
 
 
-def check_packaged_init():
+def check_packaged_init(discover_mutation=None):
     recipe = MP_INIT_RECIPE.read_text()
     body = recipe.split('do_install() {\n', 1)[1].split('\n}', 1)[0]
+    discover_recipe = DISCOVER_RECIPE.read_text()
+    if discover_mutation:
+        before, after = discover_mutation
+        assert before in discover_recipe
+        discover_recipe = discover_recipe.replace(before, after)
+    discover_body = discover_recipe.split('do_install() {\n', 1)[1].split('\n}', 1)[0]
+    initramfs_recipe = INITRAMFS_RECIPE.read_text()
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
-        result = subprocess.run(['/bin/sh', '-ec', body], capture_output=True, text=True,
-                                env=dict(os.environ, D=str(path), WORKDIR=str(INIT.parent)))
+        env = dict(os.environ, D=str(path), WORKDIR=str(INIT.parent), base_sbindir='/sbin', sbindir='/usr/sbin')
+        result = subprocess.run(['/bin/sh', '-ec', body], capture_output=True, text=True, env=env)
+        assert result.returncode == 0, result
+        discover_env = dict(os.environ, D=str(path), WORKDIR=str(DISCOVER.parent), base_sbindir='/sbin', sbindir='/usr/sbin')
+        result = subprocess.run(['/bin/sh', '-ec', discover_body], capture_output=True, text=True, env=discover_env)
         assert result.returncode == 0, result
         installed_init = (path / 'init').read_text()
         assert '. /sbin/albox-mp-overlay-state' in installed_init
         assert (path / 'sbin/albox-mp-overlay-state').is_file()
         assert 'FILES:${PN} = "/init /sbin/albox-mp-overlay-state"' in recipe
-    print('PASS MP package: /init sources the helper at its installed /sbin path')
+        assert '. /sbin/discover-root' in installed_init
+        assert (path / 'sbin/discover-root').is_file(), 'discover-root missing from /sbin in D'
+        assert 'FILES:${PN} = "${base_sbindir}/discover-root"' in discover_recipe
+        assert '/sbin/grow-data' in installed_init and 'ln -snf /etc/init.d/grow-data ${IMAGE_ROOTFS}/sbin/grow-data' in initramfs_recipe
+    print('PASS MP package: /init sources helpers and discover-root at their installed /sbin paths')
 
 
 def check_reset():
@@ -708,6 +724,8 @@ def main():
     assert 'mp_select_upper || plain_boot' in init and 'mp_process_reset' in init
     assert 'lowerdir=/oldroot,upperdir=$MP_UPPER,workdir=$MP_WORK' in init
     check_packaged_init()
+    mutation_killed('discover-root installed to sbindir', lambda: check_packaged_init((
+        '${base_sbindir}', '${sbindir}')))
     check_state()
     check_slot_symlink()
     check_lower_id_symlink()
