@@ -784,6 +784,8 @@ def main():
     check_boot_modes()
     check_resolv_conf()
     mutation_killed('ro-rootfs resolv.conf symlink', lambda: check_resolv_conf(mutation='omit-symlink'))
+    check_dropbear_key_path()
+    mutation_killed('dropbear ro key-dir fallback', lambda: check_dropbear_key_path(mutation='ignore-ro'))
 
 
 def _check_dd_conv_init(mutation=None):
@@ -864,6 +866,65 @@ def check_resolv_conf(mutation=None):
             assert (etc / 'resolv.conf').is_symlink()
     if mutation is None:
         print('PASS MP resolv.conf: /etc/resolv.conf -> /run/resolv.conf writable in overlay and ro fallback')
+
+
+def check_dropbear_key_path(mutation=None):
+    dropbear_init = ROOT / 'poky/meta/recipes-core/dropbear/dropbear/init'
+    init_src = dropbear_init.read_text()
+    for ro_key_parent in (False, True):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            etc_default = root / 'etc/default'
+            var_lib = root / 'var/lib'
+            bin_dir = root / 'bin'
+            for d in (etc_default, var_lib, bin_dir):
+                d.mkdir(parents=True)
+            key_dir = var_lib / 'dropbear'
+            key_file = key_dir / 'dropbear_rsa_host_key'
+            (etc_default / 'dropbear').write_text(
+                f'DROPBEAR_EXTRA_ARGS="-B"\nDROPBEAR_RSAKEY_DIR={key_dir}\n'
+            )
+            daemon_log = root / 'daemon.log'
+            (bin_dir / 'dropbearkey').write_text(
+                '#!/bin/sh\n'
+                'f=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  if [ "$1" = "-f" ]; then f="$2"; shift 2; continue; fi\n'
+                '  shift\n'
+                'done\n'
+                'printf "ssh-rsa-test-key\\n" > "$f"\n'
+            )
+            (bin_dir / 'dropbearkey').chmod(0o755)
+            (bin_dir / 'start-stop-daemon').write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {daemon_log}\nexit 0\n'
+            )
+            (bin_dir / 'start-stop-daemon').chmod(0o755)
+            init_script = root / 'dropbear-init'
+            init_script.write_text(
+                init_src.replace('/etc/default/dropbear', str(etc_default / 'dropbear'))
+                .replace('/usr/sbin/dropbear', str(bin_dir / 'dropbearkey'))
+                .replace('PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin', f'PATH={bin_dir}:/bin:/usr/bin')
+            )
+            init_script.chmod(0o755)
+            if ro_key_parent and mutation != 'ignore-ro':
+                var_lib.chmod(0o555)
+            try:
+                res1 = subprocess.run([str(init_script), 'start'], capture_output=True, text=True, timeout=5)
+                if not ro_key_parent:
+                    assert res1.returncode == 0, res1.stderr
+                    assert key_file.is_file() and key_file.read_text() == 'ssh-rsa-test-key\n'
+                    assert f'-r {key_file}' in daemon_log.read_text()
+                    key_file.write_text('persisted-key\n')
+                    res2 = subprocess.run([str(init_script), 'start'], capture_output=True, text=True, timeout=5)
+                    assert res2.returncode == 0, res2.stderr
+                    assert key_file.read_text() == 'persisted-key\n'
+                else:
+                    assert res1.returncode != 0, 'expected ro /var/lib fallback to fail'
+                    assert not daemon_log.exists(), 'daemon must not start when key generation fails'
+            finally:
+                var_lib.chmod(0o755)
+    if mutation is None:
+        print('PASS MP dropbear: /var/lib/dropbear/dropbear_rsa_host_key writable and persistent on overlay rw; ro fallback fails without starting daemon')
 
 
 def check_rootfs_tarball(tar_path):
