@@ -23,6 +23,8 @@ import time
 import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "meta-solovox/tests"))
+from loop_dev_helper import ensure_loop_device
 TESTS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 import test_flash_mode as c2  # noqa: E402
@@ -68,6 +70,7 @@ GEOMETRIES = {
 
 RUNNER = """#!/bin/sh
 set -u
+awk '$3 == "devtmpfs" { found=1 } END { exit found }' /proc/mounts || { echo "ABORT: host devtmpfs mounted" >&2; exit 99; }
 DISK=@DISK@
 SCENARIO=@SCENARIO@
 LOOP=@LOOP@
@@ -131,6 +134,7 @@ cat > "$CASE/bin/mount" <<'WRAP'
 printf 'MOUNT %s\\n' "$*" >> "@CALLS@"
 case "$*" in
   "-t proc "*|"-t sysfs "*|"-t devtmpfs "*|"-t tmpfs "*) exit 0 ;;
+  *devtmpfs*) echo "ABORT: devtmpfs mount refused: $*" >&2; exit 99 ;;
 esac
 args=
 for arg in "$@"; do
@@ -304,11 +308,13 @@ rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2
 for item in "$CASE"/*; do
   [ "$item" = "$CASE/disk.img" ] || rm -rf "$item"
 done
+awk '$3 == "devtmpfs" { found=1 } END { exit found }' /proc/mounts || { echo "ABORT: host devtmpfs mounted" >&2; exit 99; }
 exit 0
 """
 
 FLASH_RUNNER = """#!/bin/sh
 set -u
+awk '$3 == "devtmpfs" { found=1 } END { exit found }' /proc/mounts || { echo "ABORT: host devtmpfs mounted" >&2; exit 99; }
 CASE=@CASE@
 LOOP=@LOOP@
 URL=@URL@
@@ -396,6 +402,7 @@ cat > "$CASE/bin/mount" <<'WRAP'
 #!/bin/sh
 printf 'MOUNT %s\\n' "$*" >> "@CALLS@"
 case "$*" in
+  *devtmpfs*) echo "ABORT: devtmpfs mount refused: $*" >&2; exit 99 ;;
   *remount*) exit 0 ;;
 esac
 exec /usr/bin/mount "$@"
@@ -500,6 +507,7 @@ else
   printf 'BAK_PRESENT=%s\\n' "$([ -e "$readback.bak" ] && echo yes || echo no)"
 fi
 /usr/bin/umount "$CASE/p1mnt" >/dev/null 2>&1 || true
+awk '$3 == "devtmpfs" { found=1 } END { exit found }' /proc/mounts || { echo "ABORT: host devtmpfs mounted" >&2; exit 99; }
 exit 0
 """
 
@@ -610,6 +618,8 @@ def clean_scratch(path):
 
 
 def attach_loop(disk):
+    if os.geteuid() == 0:
+        ensure_loop_device()
     attached = set()
     listing = subprocess.run(["/usr/sbin/losetup", "-a"], capture_output=True, text=True)
     for line in listing.stdout.splitlines():

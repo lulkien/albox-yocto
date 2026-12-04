@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+from loop_dev_helper import ensure_loop_device
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,15 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, **kwargs)
 
 
+def assert_no_devtmpfs(context):
+    for line in Path('/proc/mounts').read_text().splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[2] == 'devtmpfs':
+            raise AssertionError(f'host devtmpfs mounted ({context}): {line}')
+
+
 def inside():
+    assert_no_devtmpfs('inside start')
     work = Path('/work')
     for name in ('lower', 'lower-b', 'data', 'merged'):
         (work / name).mkdir(exist_ok=True)
@@ -27,16 +36,19 @@ def inside():
     run('truncate', '-s', '64M', str(data_img))
     run('mkfs.ext4', '-q', '-F', '-L', 'rootfs', str(lower_img))
     run('mkfs.ext4', '-q', '-F', '-L', 'data', str(data_img))
+    ensure_loop_device()
     lower_dev = subprocess.check_output(['losetup', '--find', '--show', str(lower_img)], text=True).strip()
     run('mount', '-t', 'ext4', '-o', 'rw', lower_dev, str(work / 'lower'))
     (work / 'lower/etc').mkdir()
     (work / 'lower/etc/albox-mp-lower-id').write_text('single-' + 'a' * 64 + '\n')
     run('umount', str(work / 'lower'))
     shutil.copyfile(lower_img, lower_b_img)
+    ensure_loop_device()
     lower_b_dev = subprocess.check_output(['losetup', '--find', '--show', str(lower_b_img)], text=True).strip()
     run('mount', '-t', 'ext4', '-o', 'rw', lower_b_dev, str(work / 'lower-b'))
     (work / 'lower-b/etc/albox-mp-lower-id').write_text('single-' + 'b' * 64 + '\n')
     run('umount', str(work / 'lower-b'))
+    ensure_loop_device()
     data_dev = subprocess.check_output(['losetup', '--find', '--show', str(data_img)], text=True).strip()
     lower_mounted = lower_b_mounted = data_mounted = overlay_mounted = False
     try:
@@ -127,6 +139,7 @@ def inside():
         subprocess.run(['losetup', '-d', data_dev])
         subprocess.run(['losetup', '-d', lower_dev])
         subprocess.run(['losetup', '-d', lower_b_dev])
+        assert_no_devtmpfs('inside end')
 
 
 def main():

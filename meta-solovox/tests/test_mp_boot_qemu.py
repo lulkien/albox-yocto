@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+from loop_dev_helper import ensure_loop_device
 import shutil
 import signal
 import struct
@@ -14,6 +15,13 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRATCH = Path('/tmp/agentboard/scratch/T600-qemu')
 IMAGE = 'solovox-yocto-host:scarthgap'
 DEPLOY = Path('/repo/tmp/deploy/images/solovox-z8pro')
+
+
+def assert_no_devtmpfs(context):
+    for line in Path('/proc/mounts').read_text().splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[2] == 'devtmpfs':
+            raise AssertionError(f'host devtmpfs mounted ({context}): {line}')
 
 
 def run(*args, **kw):
@@ -65,6 +73,7 @@ def make_disk(layout, slot):
             output.write(mbr)
         rootfs = artifact('albox-image-graphics-solovox-z8pro-duo.rootfs-*.rootfs')
         run('dd', f'if={rootfs}', f'of={target}', 'bs=1M', 'seek=1', 'conv=notrunc,sparse', 'status=none')
+    ensure_loop_device()
     name = subprocess.check_output(['losetup', '--find', '--show', '-P', str(target)], text=True).strip()
     disk = Path(name)
     nodes = device_nodes(disk)
@@ -93,6 +102,11 @@ def prepare_root(root_device, layout):
                                   '::sysinit:/sbin/albox-root-mount-policy')
         inittab = inittab.replace('::sysinit:/bin/mount -a',
                                   '::sysinit:/bin/mount -a\n::sysinit:/sbin/albox-root-mount-policy')
+        inittab = '\n'.join(
+            ('# ' + line if 'devtmpfs' in line and not line.lstrip().startswith('#') else line)
+            for line in inittab.splitlines()
+        ) + '\n'
+        assert not any('devtmpfs' in l and not l.lstrip().startswith('#') for l in inittab.splitlines())
         (mountpoint / 'etc/inittab').write_text(inittab)
         fstab = mountpoint / 'etc/fstab'
         lines = fstab.read_text().splitlines()
@@ -115,6 +129,8 @@ def prepare_root(root_device, layout):
         (mountpoint / 'etc/albox-mp-lower-id').write_text(
             slot_id + '-' + ('b' if slot_id == 'B' else 'a') * 64 + '\n')
         (mountpoint / 'etc/rcS.d/S06grow-data').unlink(missing_ok=True)
+        for mdev_init in (mountpoint / 'etc/rcS.d').glob('*mdev*'):
+            mdev_init.unlink(missing_ok=True)
         for entry in ('mnt/albox-lower', 'mnt/data', 'proof', 'var/lib/opkg', 'home', 'root'):
             (mountpoint / entry).mkdir(parents=True, exist_ok=True)
         shutil.copy('/work/qemu-aarch64-static', mountpoint / 'qemu-aarch64-static')
@@ -154,9 +170,49 @@ def prepare_runtime():
     init = init.replace('/sbin/grow-data --mp-initramfs', '/work/runtime/grow-data --mp-initramfs')
     init = init.replace('/proc/cmdline', '/work/cmdline')
     init = init.replace('>/dev/console', '>&2')
+    init = init.replace('mount -t devtmpfs devtmpfs /dev || halt_boot "dev mount failed"',
+                        '/work/runtime/setup-private-dev || halt_boot "dev mount failed"')
+    assert 'devtmpfs' not in init
     (runtime / 'albox-mp-overlay-state').write_text(
         Path('/repo/meta-albox/recipes-core/images/files/albox-mp-overlay-state').read_text().replace('>/dev/console', '>&2'))
     (runtime / 'init').write_text(init)
+    real_mount = shutil.which('mount') or '/bin/mount'
+    (runtime / 'mount').write_text(
+        '#!/bin/sh\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in\n'
+        '    *devtmpfs*)\n'
+        '      echo "ABORT: devtmpfs mount refused: $*" >&2\n'
+        '      exit 99\n'
+        '      ;;\n'
+        '  esac\n'
+        'done\n'
+        f'exec {real_mount} "$@"\n'
+    )
+    (runtime / 'setup-private-dev').write_text(
+        '#!/bin/sh\n'
+        'set -eu\n'
+        'mount --make-rprivate /\n'
+        'awk \'$3 == "devtmpfs" { found=1 } END { exit found }\' /proc/mounts || {\n'
+        '  echo "ABORT: host devtmpfs mounted" >&2\n'
+        '  exit 99\n'
+        '}\n'
+        'mount -t tmpfs -o mode=0755,nosuid,strictatime tmpfs /dev\n'
+        'mknod -m 0666 /dev/null c 1 3\n'
+        'mknod -m 0666 /dev/zero c 1 5\n'
+        'mknod -m 0666 /dev/full c 1 7\n'
+        'mknod -m 0666 /dev/random c 1 8\n'
+        'mknod -m 0666 /dev/urandom c 1 9\n'
+        'mknod -m 0666 /dev/tty c 5 0\n'
+        'mknod -m 0600 /dev/console c 5 1\n'
+        'mknod -m 0666 /dev/ptmx c 5 2\n'
+        'mknod -m 0660 /dev/loop-control c 10 237\n'
+        'mkdir -p /dev/pts\n'
+        'ln -sf /proc/self/fd /dev/fd\n'
+        'ln -sf /proc/self/fd/0 /dev/stdin\n'
+        'ln -sf /proc/self/fd/1 /dev/stdout\n'
+        'ln -sf /proc/self/fd/2 /dev/stderr\n'
+    )
     discover = Path('/repo/meta-solovox/recipes-core/images/files/mp-initramfs/discover-root').read_text()
     (runtime / 'discover-root').write_text(discover.replace('/proc/cmdline', '/work/cmdline'))
     grow = Path('/repo/meta-solovox/recipes-core/grow-data/files/grow-data').read_text()
@@ -203,6 +259,8 @@ def boot(layout, slot, expected_type, lower_device, reason=None, bootargs=''):
             process.wait(timeout=3)
     text = log.read_text()
     assert 'MP_SWITCH_ROOT' in text and 'MP_RCS_BEGIN' in text and 'MP_RCS_END' in text, (layout, slot, text[:4000], text[-4000:])
+    assert ' devtmpfs ' not in text, ('devtmpfs leaked into boot log', text[-4000:])
+    assert_no_devtmpfs('after boot')
     if expected_type == 'overlay':
         assert 'overlay / overlay rw,' in text and '/mnt/albox-lower ext4 ro,' in text, text[-4000:]
         assert 'installed' in text or 'old-install' in text, text[-4000:]
@@ -301,6 +359,7 @@ def fallback_cases(layout, root, data, disk):
 
 
 def inside(layout, slot, fallback_only=False):
+    assert_no_devtmpfs('inside start')
     prepare_runtime()
     for mountpoint in ('/oldroot', '/data', '/merged'):
         Path(mountpoint).mkdir(exist_ok=True)
@@ -382,6 +441,7 @@ def inside(layout, slot, fallback_only=False):
         for node in nodes[1:]:
             node.unlink(missing_ok=True)
         run('losetup', '-d', str(disk))
+        assert_no_devtmpfs('inside end')
 
 
 def main():

@@ -23,6 +23,8 @@ import time
 import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "meta-solovox/tests"))
+from loop_dev_helper import ensure_loop_device
 FLASH_TESTS = ROOT / "meta-solovox/recipes-core/flash-mode/tests"
 sys.path.insert(0, str(FLASH_TESTS))
 import test_flash_writer_loop as c2  # noqa: E402
@@ -119,6 +121,7 @@ class QuietServer(http.server.ThreadingHTTPServer):
 
 RUNNER = """#!/bin/sh
 set -u
+awk '$3 == "devtmpfs" { found=1 } END { exit found }' /proc/mounts || { echo "ABORT: host devtmpfs mounted" >&2; exit 99; }
 CASE=@CASE@
 LOOP=@LOOP@
 DISK=@DISK@
@@ -424,6 +427,7 @@ echo "REBOOT_CALLS=$(grep -c '^REBOOT ' "$CALLS" || true)"
 echo "WRITER_CALLS=$(grep -c '^WRITER ' "$CALLS" || true)"
 rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p4
 chmod -R a+rwX "$CASE" 2>/dev/null || true
+awk '$3 == "devtmpfs" { found=1 } END { exit found }' /proc/mounts || { echo "ABORT: host devtmpfs mounted" >&2; exit 99; }
 exit 0
 """
 
@@ -684,6 +688,11 @@ def main():
     reexec = privileged_reexec()
     if reexec is not None:
         return reexec.returncode
+    if os.environ.get("ALBOX_LOOP_REEXEC") == "1":
+        for line in Path("/proc/mounts").read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and fields[2] == "devtmpfs":
+                raise AssertionError(f"host devtmpfs mounted (main): {line}")
     if not args.fixture and not all(
         (args.wic, args.rootfs_a, args.bmap_a, args.rootfs_b, args.bmap_b)
     ):
@@ -841,6 +850,8 @@ def main():
             preloaded=opts.get("preloaded", False),
             unreclaimable=opts.get("unreclaimable", False),
         )
+        if os.geteuid() == 0:
+            ensure_loop_device()
         setup = subprocess.run(
             ["/usr/sbin/losetup", "-fP", "--show", str(disk)],
             capture_output=True, text=True, check=True,
@@ -878,6 +889,8 @@ def main():
                     boot_bytes=LEGACY_BOOT_BYTES, part_starts=LEGACY_PART_STARTS,
                     preloaded=True,
                 )
+                if os.geteuid() == 0:
+                    ensure_loop_device()
                 legacy_setup = subprocess.run(
                     ["/usr/sbin/losetup", "-fP", "--show", str(legacy_disk)],
                     capture_output=True, text=True, check=True,

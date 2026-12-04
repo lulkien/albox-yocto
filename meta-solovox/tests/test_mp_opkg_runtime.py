@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline MP rootfs and runtime opkg proof."""
 from pathlib import Path
+from loop_dev_helper import ensure_loop_device
 import hashlib
 import os
 import shutil
@@ -109,6 +110,7 @@ def build_fixture(directory):
 BOOT_SCRIPT = '''#!/bin/sh
 set -e
 mount --make-rprivate /
+awk '$3 == "devtmpfs" { found=1 } END { exit found }' /proc/mounts || { echo "ABORT: host devtmpfs mounted" >&2; exit 99; }
 phase="$1"
 lower_dev="$2"
 data_dev="$3"
@@ -128,6 +130,16 @@ mount --move "$work/data" "$work/merged/mnt/data"
 mount --bind "$work/fixture" "$work/merged/fixture"
 mount -t proc proc "$work/merged/proc"
 mount -t sysfs sysfs "$work/merged/sys"
+mount -t tmpfs -o mode=0755,nosuid,strictatime tmpfs "$work/merged/dev"
+mknod -m 0666 "$work/merged/dev/null" c 1 3
+mknod -m 0666 "$work/merged/dev/zero" c 1 5
+mknod -m 0666 "$work/merged/dev/full" c 1 7
+mknod -m 0666 "$work/merged/dev/random" c 1 8
+mknod -m 0666 "$work/merged/dev/urandom" c 1 9
+mknod -m 0666 "$work/merged/dev/tty" c 5 0
+mknod -m 0600 "$work/merged/dev/console" c 5 1
+mknod -m 0666 "$work/merged/dev/ptmx" c 5 2
+mkdir -p "$work/merged/dev/pts"
 mount -t devpts devpts -o gid=5,mode=0620,ptmxmode=0666 "$work/merged/dev/pts"
 cp "$work/qemu-aarch64-static" "$work/merged/qemu-aarch64-static"
 case "$phase" in
@@ -142,7 +154,8 @@ case "$phase" in
     ;;
   *) exit 1 ;;
 esac
-chroot "$work/merged" /qemu-aarch64-static /bin/sh -c "set -e; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; $action"
+chroot "$work/merged" /qemu-aarch64-static /bin/sh -c "set -e; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; $action; awk '\\$3 ~ /^devtmpfs$/ { found=1 } END { exit found }' /proc/mounts || { echo 'ABORT: host devtmpfs mounted in chroot' >&2; exit 99; }"
+awk '$3 == "devtmpfs" { found=1 } END { exit found }' /proc/mounts || { echo "ABORT: host devtmpfs mounted after chroot" >&2; exit 99; }
 upper="$work/merged/mnt/data/overlay/root/$MP_SLOT/ids/$MP_ID/upper"
 results="$work/results/$phase"
 cp "$upper/var/lib/opkg/status" "$results/status"
@@ -186,7 +199,15 @@ def check_install(phase, results_root):
     return result
 
 
+def assert_no_devtmpfs(context):
+    for line in Path('/proc/mounts').read_text().splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[2] == 'devtmpfs':
+            raise AssertionError(f'host devtmpfs mounted ({context}): {line}')
+
+
 def inside():
+    assert_no_devtmpfs('inside start')
     work = Path('/work')
     for name in ('lower', 'data', 'merged', 'fixture', 'results'):
         (work / name).mkdir(exist_ok=True)
@@ -198,7 +219,9 @@ def inside():
     run('truncate', '-s', '256M', str(data_image))
     run('mkfs.ext4', '-q', '-F', '-L', 'rootfs', str(lower_image))
     run('mkfs.ext4', '-q', '-F', '-L', 'data', str(data_image))
+    ensure_loop_device()
     lower_dev = subprocess.check_output(['losetup', '--find', '--show', str(lower_image)], text=True).strip()
+    ensure_loop_device()
     data_dev = subprocess.check_output(['losetup', '--find', '--show', str(data_image)], text=True).strip()
     mounted = False
     try:
@@ -229,6 +252,7 @@ def inside():
             subprocess.run(['umount', str(work / 'lower')], check=False)
         subprocess.run(['losetup', '-d', lower_dev], check=False)
         subprocess.run(['losetup', '-d', data_dev], check=False)
+        assert_no_devtmpfs('inside end')
 
 
 def main():
