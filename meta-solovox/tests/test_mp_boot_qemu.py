@@ -98,9 +98,14 @@ def prepare_root(root_device, layout):
     run('mount', '-t', 'ext4', '-o', 'rw', str(root_device), str(mountpoint))
     try:
         inittab = (mountpoint / 'etc/inittab').read_text()
-        assert inittab.count('::sysinit:/bin/mount -o remount,rw /') == 1
+        remount_line = None
+        for candidate in ('::sysinit:/bin/mount -o remount,ro /', '::sysinit:/bin/mount -o remount,rw /'):
+            if inittab.count(candidate) == 1:
+                remount_line = candidate
+                break
+        assert remount_line is not None
         assert inittab.count('::sysinit:/bin/mount -a') == 1
-        inittab = inittab.replace('::sysinit:/bin/mount -o remount,rw /',
+        inittab = inittab.replace(remount_line,
                                   '::sysinit:/sbin/albox-root-mount-policy')
         inittab = inittab.replace('::sysinit:/bin/mount -a',
                                   '::sysinit:/bin/mount -a\n::sysinit:/sbin/albox-root-mount-policy')

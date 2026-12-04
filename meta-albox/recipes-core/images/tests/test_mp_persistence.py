@@ -725,7 +725,7 @@ def main():
                                    '[ "$data_count" -eq 99 ] && [ -n "$expected_device" ]')))
     mutated_awk = awk.group(1).replace('gsub(/ rw /, " ro ")', 'gsub(/ rw /, " rw ")')
     assert mutated_awk != awk.group(1)
-    mutation_killed('selector ro', lambda: assert_selector_ro(mutated_awk, SINGLE_CONF))
+    mutation_killed('selector ro', lambda: assert_selector_ro(mutated_awk, SINGLE_CONF.read_text().replace(' ro ', ' rw ')))
 
     assert 'albox_mp_write_lower_id' in recipe and 'albox-mp-lower-id.py' in recipe
     assert 'do_image[file-checksums] += "${ALBOX_MP_SOURCE_DIR}/albox-mp-lower-id.py:True"' in recipe
@@ -942,7 +942,8 @@ def check_rootfs_tarball(tar_path):
 
 
 def assert_selector_ro(program, conf):
-    output = subprocess.run(['awk', program], input=conf.read_text(), capture_output=True, text=True, check=True).stdout
+    text = conf.read_text() if hasattr(conf, 'read_text') else conf
+    output = subprocess.run(['awk', program], input=text, capture_output=True, text=True, check=True).stdout
     assert ' ro ' in output and ' rw ' not in output
 
 
