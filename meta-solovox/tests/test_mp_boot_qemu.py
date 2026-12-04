@@ -366,13 +366,6 @@ def inside(layout, slot, fallback_only=False):
                     marker.write_text('old-install\n')
                 finally:
                     run('umount', str(mountpoint))
-                boot(layout, slot, 'overlay', root, bootargs='albox.mp.reset=soft:qemu-soft')
-                run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
-                try:
-                    assert (mountpoint / 'user-marker').read_text() == 'kept\n'
-                    assert marker.read_text() == 'installed\n'
-                finally:
-                    run('umount', str(mountpoint))
                 boot(layout, slot, 'overlay', root,
                      bootargs='albox.mp.reset=factory:qemu-factory albox.mp.confirm=ERASE-DATA')
                 run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', str(data), str(mountpoint))
@@ -381,7 +374,7 @@ def inside(layout, slot, fallback_only=False):
                     assert marker.read_text() == 'installed\n'
                 finally:
                     run('umount', str(mountpoint))
-                print('PASS MP qemu: safe mode ro; soft reset preserves user marker; factory reset removes it', flush=True)
+                print('PASS MP qemu: safe mode ro; factory reset removes user marker and stale upper', flush=True)
             print(f'PASS MP qemu: {layout} {slot} /init, grow-data, BusyBox sysinit+rcS preserve overlay rw and opkg marker', flush=True)
         if slot != 'B':
             fallback_cases(layout, root, data, disk)

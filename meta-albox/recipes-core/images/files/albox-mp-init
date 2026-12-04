@@ -30,14 +30,6 @@ parse_boot_mode() {
 				MP_SAFE=1
 				[ "$word" = albox.mp.safe=1 ] || MP_MODE_REASON="unsupported safe argument $word"
 				;;
-			albox.mp.reset=soft:*)
-				reset_args=$((reset_args + 1))
-				MP_RESET_OP=soft
-				nonce=${word#albox.mp.reset=soft:}
-				case "$nonce" in '' | *[!A-Za-z0-9._-]*) MP_MODE_REASON="invalid reset nonce" ;; esac
-				[ "${#nonce}" -le 64 ] || MP_MODE_REASON="reset nonce is too long"
-				MP_RESET_NONCE=$nonce
-				;;
 			albox.mp.reset=factory:*)
 				reset_args=$((reset_args + 1))
 				MP_RESET_OP=factory
@@ -50,7 +42,7 @@ parse_boot_mode() {
 				confirm_args=$((confirm_args + 1))
 				MP_RESET_CONFIRM=ERASE-DATA
 				;;
-			albox.mp.*) MP_MODE_REASON="unsupported MP boot argument $word" ;;
+			albox.mp.*) MP_MODE_REASON="unsupported MP boot argument $word; only factory reset is supported" ;;
 		esac
 	done
 	[ "$safe_args" -le 1 ] || MP_MODE_REASON="duplicate safe boot argument"
@@ -61,9 +53,6 @@ parse_boot_mode() {
 	fi
 	if [ "$MP_RESET_OP" = factory ] && [ "$MP_RESET_CONFIRM" != ERASE-DATA ]; then
 		MP_MODE_REASON="factory reset needs confirm=ERASE-DATA"
-	fi
-	if [ "$MP_RESET_OP" = soft ] && [ "$confirm_args" -gt 0 ]; then
-		MP_MODE_REASON="confirmation is only valid with factory reset"
 	fi
 	export MP_SAFE
 }
@@ -92,9 +81,6 @@ if [ "$MP_RESET_OP" = factory ]; then
 	MP_REQUEST_OP=factory
 	MP_REQUEST_NONCE=$MP_RESET_NONCE
 	MP_REQUEST_CONFIRM=$MP_RESET_CONFIRM
-elif [ -n "$MP_RESET_OP" ]; then
-	mp_write_request "$MP_RESET_OP" "$MP_RESET_NONCE" "$MP_RESET_CONFIRM" || plain_boot "cannot queue reset"
-    mp_read_request || plain_boot "reset request is invalid"
 else
     mp_read_request || plain_boot "reset request is invalid"
 fi

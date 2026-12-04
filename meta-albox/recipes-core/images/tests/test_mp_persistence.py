@@ -296,7 +296,6 @@ def check_packaged_init():
 
 
 def check_reset():
-    nonce_soft = 'soft1'
     nonce_factory = 'factory2'
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
@@ -309,15 +308,7 @@ def check_reset():
         setup = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_select_upper; '
                              'printf installed >"$MP_UPPER/opkg-marker"; printf user >"$MP_DATA/user-marker"')
         assert setup.returncode == 0, setup
-        soft = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_write_request soft ' + nonce_soft +
-                            '; mp_read_request; mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"')
-        assert soft.returncode == 0, soft
-        assert (data / 'user-marker').read_text() == 'user'
-        assert not (data / ('overlay/root/single/ids/single-' + 'a' * 64 + '/upper/opkg-marker')).exists()
-        assert list((data / f'overlay/root/single/reset/single-{"a" * 64}-{nonce_soft}/upper').glob('opkg-marker'))
-        assert (data / f'.mp-control/consumed/{nonce_soft}').exists()
-        assert not (data / '.mp-control/reset-request').exists()
-
+        assert (data / ('overlay/root/single/ids/single-' + 'a' * 64 + '/upper/opkg-marker')).read_text() == 'installed'
         (data / 'another-file').write_text('old')
         factory = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_write_request factory ' +
                                nonce_factory + ' ERASE-DATA; mp_read_request; '
@@ -357,7 +348,7 @@ def check_reset():
                                'mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"; '
                                'test ! -e "$MP_DATA/user-marker"')
         assert resumed.returncode == 0 and (data / '.mp-control/consumed/interrupt').exists(), resumed
-    print('PASS MP reset: soft preserves user marker; factory removes it; interruption resumes before upper mount')
+    print('PASS MP reset: factory removes user marker; interruption resumes before upper mount')
 
 
 def check_factory_control(mutation=None):
@@ -457,7 +448,7 @@ def check_factory_delete_failure():
     print('PASS MP reset: failed deletion retains request and resumes')
 
 
-def check_reset_command():
+def check_reset_command(mutation=None):
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
         (path / 'bin').mkdir()
@@ -472,14 +463,24 @@ def check_reset_command():
         source = RESET.read_text().replace('/mnt/data', str(path / 'data'))
         source = source.replace('/proc/mounts', str(path / 'mounts'))
         source = source.replace('PATH=/sbin:/bin:/usr/sbin:/usr/bin', f'PATH={path}/bin:/usr/bin:/bin')
+        if mutation:
+            for before, after in mutation:
+                assert before in source, before
+                source = source.replace(before, after, 1)
         script = path / 'albox-mp-reset'
         script.write_text(source)
         script.chmod(0o755)
         env = dict(os.environ, PATH=f'{path}/bin:/usr/bin:/bin')
-        result = subprocess.run([str(script), '--soft'], capture_output=True, text=True, env=env, timeout=5)
-        assert result.returncode == 0 and 'REBOOT-CALLED' in result.stdout, result
+        soft = subprocess.run([str(script), '--soft', '--confirm-erase-data'],
+                              capture_output=True, text=True, env=env, timeout=5)
+        assert soft.returncode != 0 and 'usage: albox-mp-reset --factory --confirm-erase-data' in soft.stderr, soft
+        assert (path / 'data/user-marker').read_text() == 'keep\n'
+        assert not (path / 'data/.mp-control').exists()
+        queued = subprocess.run([str(script), '--factory', '--confirm-erase-data'],
+                                capture_output=True, text=True, env=env, timeout=5)
+        assert queued.returncode == 0 and 'REBOOT-CALLED' in queued.stdout, queued
         request = (path / 'data/.mp-control/reset-request').read_text()
-        assert 'op=soft' in request and 'nonce=' in request
+        assert 'op=factory' in request and 'nonce=' in request and 'confirm=ERASE-DATA' in request
         assert (path / 'data/user-marker').read_text() == 'keep\n'
         assert not list((path / 'data/.mp-control/consumed').iterdir())
 
@@ -490,16 +491,109 @@ def check_reset_command():
         outside = path / 'outside-control'
         outside.mkdir()
         (path / 'data/.mp-control').symlink_to(outside, target_is_directory=True)
-        refused = subprocess.run([str(script), '--soft'], capture_output=True, text=True, env=env, timeout=5)
+        refused = subprocess.run([str(script), '--factory', '--confirm-erase-data'],
+                                 capture_output=True, text=True, env=env, timeout=5)
         assert refused.returncode != 0 and 'reset control path is unsafe' in refused.stderr, refused
         assert not list(outside.iterdir())
         state_prefix = f'MP_DATA={path / "data"}; MP_SLOT=single\n'
-        for operation in ('mp_read_request', 'mp_write_request soft blocked'):
+        for operation in ('mp_read_request', 'mp_write_request bogus blocked'):
             result = state_script(path, state_prefix + '. ./state; ' + operation)
             assert result.returncode != 0, result
         assert not list(outside.iterdir())
-    print('PASS MP reset command: queues a synced request and reboots; never deletes a live upper')
+    print('PASS MP reset command: soft flag refused; factory queues a synced request and reboots; never deletes a live upper')
     print('PASS MP reset: symlinked control refused without outside writes')
+
+
+def tree_bytes(path):
+    return {str(entry.relative_to(path)): entry.read_bytes()
+            for entry in sorted(path.rglob('*')) if entry.is_file() and not entry.is_symlink()}
+
+
+def check_soft_refused(state_mutation=None, init_mutation=None):
+    id_a = 'single-' + 'a' * 64
+    nonce = 'soft-refused'
+    for source in ('bootarg', 'request'):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            lower = path / 'lower'
+            data = path / 'data'
+            (lower / 'etc').mkdir(parents=True)
+            data.mkdir()
+            (lower / 'etc/albox-mp-lower-id').write_text(id_a + '\n')
+            state_prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
+
+            def state(body):
+                return state_script(path, body, state_mutation)
+
+            setup = state(state_prefix + '. ./state; mp_read_lower_id; mp_select_upper; '
+                          'printf installed >"$MP_UPPER/opkg-marker"; printf user >"$MP_DATA/user-marker"')
+            assert setup.returncode == 0, setup
+            upper = data / f'overlay/root/single/ids/{id_a}/upper'
+            assert (upper / 'opkg-marker').read_bytes() == b'installed'
+            if source == 'request':
+                control = data / '.mp-control'
+                control.mkdir()
+                (control / 'reset-request').write_text(f'op=soft\nnonce={nonce}\n')
+            snapshot = tree_bytes(data)
+
+            if source == 'request':
+                console = path / 'console'
+                for operation in ('mp_read_request', 'mp_write_request soft ' + nonce,
+                                  'mp_process_reset soft ' + nonce + ' ""'):
+                    console.write_text('')
+                    refused = state(state_prefix + '. ./state; ' + operation)
+                    assert refused.returncode != 0, refused
+                    assert 'unsupported reset operation soft; only factory is supported' in console.read_text(), (
+                        source, operation, console.read_text())
+                    assert tree_bytes(data) == snapshot, (source, operation)
+
+            (path / 'merged').mkdir()
+            (path / 'bin').mkdir()
+            (path / 'bin/mount').write_text(f'#!/bin/sh\necho "$*" >> {path}/mount-log\nexit 0\n')
+            (path / 'bin/umount').write_text('#!/bin/sh\nexit 0\n')
+            (path / 'bin/mdev').write_text('#!/bin/sh\nexit 0\n')
+            (path / 'bin/blkid').write_text('#!/bin/sh\necho ext4\n')
+            (path / 'bin/switch_root').write_text(f'#!/bin/sh\necho "$*" >> {path}/switch-log\n')
+            for entry in (path / 'bin').iterdir():
+                entry.chmod(0o755)
+            cmdline = ('console=ttyS0 root=PARTUUID=abcd1234-01 ro albox.mp.reset=soft:n1\n'
+                       if source == 'bootarg' else 'console=ttyS0 root=PARTUUID=abcd1234-01 ro\n')
+            (path / 'cmdline').write_text(cmdline)
+            state_source = STATE.read_text().replace('>/dev/console', f'>>{path}/console')
+            if state_mutation:
+                before, after = state_mutation
+                assert before in state_source, before
+                state_source = state_source.replace(before, after, 1)
+            (path / 'state').write_text(state_source)
+            source_init = INIT.read_text()
+            if init_mutation:
+                before, after = init_mutation
+                assert before in source_init, before
+                source_init = source_init.replace(before, after, 1)
+            source_init = source_init.replace('PATH=/sbin:/bin:/usr/sbin:/usr/bin', f'PATH={path}/bin:/usr/bin:/bin')
+            source_init = source_init.replace('/proc/cmdline', str(path / 'cmdline'))
+            source_init = source_init.replace('. /sbin/discover-root', ':')
+            source_init = source_init.replace('. /sbin/albox-mp-overlay-state', '. ./state')
+            source_init = source_init.replace('if ! discover_root; then halt_boot "root selector invalid"; fi',
+                                              'ROOT_DEV=/dev/fake-root; SLOT=single; DATA_DEV=/dev/fake-data; DATA_REASON=')
+            source_init = source_init.replace('/sbin/grow-data --mp-initramfs', '/bin/true')
+            source_init = source_init.replace('while :; do sleep 60; done', 'exit 90')
+            source_init = source_init.replace('>/dev/console', f'>>{path}/console')
+            source_init = source_init.replace('/dev/console', str(path / 'console'))
+            for old, new in (('/oldroot', str(lower)), ('/data', str(data)), ('/merged', str(path / 'merged'))):
+                source_init = source_init.replace(old, new)
+            (path / 'init').write_text(source_init)
+            result = subprocess.run(['/bin/sh', str(path / 'init')], capture_output=True, text=True,
+                                    cwd=path, timeout=5)
+            console_path = path / 'console'
+            assert result.returncode == 0, (source, result, console_path.read_text() if console_path.exists() else '')
+            console = console_path.read_text()
+            expected = ('unsupported MP boot argument albox.mp.reset=soft:n1; only factory reset is supported'
+                        if source == 'bootarg' else 'unsupported reset operation soft; only factory is supported')
+            assert expected in console, (source, console)
+            assert 'overlay' not in (path / 'mount-log').read_text()
+            assert tree_bytes(data) == snapshot, source
+    print('PASS MP soft refusal: unsupported boot argument and op=soft request leave data and upper byte-identical')
 
 
 def check_boot_modes():
@@ -509,13 +603,13 @@ def check_boot_modes():
         path = Path(temp)
         for cmdline, expected in (
             ('console=ttyS0 root=PARTUUID=abcd1234-01 ro albox.mp.safe=1', 'safe=1 op= nonce= confirm= reason='),
-            ('root=PARTUUID=abcd1234-01 albox.mp.reset=soft:n1', 'safe=0 op=soft nonce=n1 confirm= reason='),
             ('root=PARTUUID=abcd1234-01 albox.mp.reset=factory:f1 albox.mp.confirm=ERASE-DATA',
              'safe=0 op=factory nonce=f1 confirm=ERASE-DATA reason='),
             ('root=PARTUUID=abcd1234-01 albox.mp.reset=factory:f1', 'reason=factory reset needs confirm=ERASE-DATA'),
-            ('root=PARTUUID=abcd1234-01 albox.mp.safe=1 albox.mp.reset=soft:n1', 'reason=safe and reset boot'),
+            ('root=PARTUUID=abcd1234-01 albox.mp.safe=1 albox.mp.reset=factory:f1 albox.mp.confirm=ERASE-DATA',
+             'reason=safe and reset boot'),
             ('root=PARTUUID=abcd1234-01 albox.mp.safe=1 albox.mp.safe=1', 'reason=duplicate safe boot argument'),
-            ('root=PARTUUID=abcd1234-01 albox.mp.reset=soft:bad!', 'reason=invalid reset nonce'),
+            ('root=PARTUUID=abcd1234-01 albox.mp.reset=factory:bad! albox.mp.confirm=ERASE-DATA', 'reason=invalid reset nonce'),
         ):
             (path / 'cmdline').write_text(cmdline + '\n')
             source = ('parse_boot_mode() {\n' + function + '\n}\n'
@@ -526,7 +620,7 @@ def check_boot_modes():
             result = subprocess.run(['/bin/sh', '-c', source], capture_output=True, text=True, timeout=5)
             assert result.returncode == 0 and expected in result.stdout, (cmdline, result)
     assert '"${MP_SAFE:-0}" = 1' in DISCOVER.read_text(), 'safe mode did not skip data discovery'
-    print('PASS MP boot modes: exact safe, one-shot soft/factory nonces; conflicts and unconfirmed factory plain ro')
+    print('PASS MP boot modes: exact safe, one-shot factory nonce; conflicts and unconfirmed factory plain ro')
 
 
 def mutation_killed(label, check):
@@ -637,6 +731,27 @@ def main():
     mutation_killed('invalid consumed ledger cleanup', lambda: check_factory_control((
         'mp_prune_consumed || return 1', ':')))
     check_reset_command()
+    check_soft_refused()
+    soft_op = 'case "$op" in factory) ;; *) { mp_fail "unsupported reset operation $op; only factory is supported"; return 1; } ;; esac'
+    soft_op_mutant = 'case "$op" in factory | soft) ;; *) { mp_fail "unsupported reset operation $op; only factory is supported"; return 1; } ;; esac'
+    soft_request = 'case "$MP_REQUEST_OP" in factory) ;; *) { mp_fail "unsupported reset operation $MP_REQUEST_OP; only factory is supported"; return 1; } ;; esac'
+    soft_request_mutant = 'case "$MP_REQUEST_OP" in factory | soft) ;; *) { mp_fail "unsupported reset operation $MP_REQUEST_OP; only factory is supported"; return 1; } ;; esac'
+    mutation_killed('boot argument soft refusal', lambda: check_soft_refused(init_mutation=(
+        '\t\t\talbox.mp.*) MP_MODE_REASON="unsupported MP boot argument $word; only factory reset is supported" ;;',
+        '\t\t\talbox.mp.*) ;;')))
+    mutation_killed('write request soft refusal', lambda: check_soft_refused(state_mutation=(
+        '\t' + soft_op + '\n\tmp_control_validate || return 1\n\tmkdir -p "$control/consumed"',
+        '\t' + soft_op_mutant + '\n\tmp_control_validate || return 1\n\tmkdir -p "$control/consumed"')))
+    mutation_killed('read request soft refusal', lambda: check_soft_refused(state_mutation=(
+        '\t' + soft_request, '\t' + soft_request_mutant)))
+    mutation_killed('process reset soft refusal', lambda: check_soft_refused(state_mutation=(
+        '\t' + soft_op + '\n\tmp_control_validate || return 1\n\tif [ -e "$control/reset-request" ]; then',
+        '\t' + soft_op_mutant + '\n\tmp_control_validate || return 1\n\tif [ -e "$control/reset-request" ]; then')))
+    mutation_killed('reset command soft refusal', lambda: check_reset_command((
+        ('\t\t*) fail "usage: albox-mp-reset --factory --confirm-erase-data" ;;',
+         '\t\t--soft)\n\t\t\top=soft\n\t\t\t;;'),
+        ('[ "$op" = factory ] || fail "usage: albox-mp-reset --factory --confirm-erase-data"',
+         'case "$op" in factory | soft) ;; *) fail "usage: albox-mp-reset --factory --confirm-erase-data" ;; esac'))))
     check_boot_modes()
 
 

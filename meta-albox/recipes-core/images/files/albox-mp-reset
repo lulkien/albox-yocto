@@ -13,10 +13,6 @@ op=
 confirm=
 while [ "$#" -gt 0 ]; do
 	case "$1" in
-		--soft)
-			[ -z "$op" ] || fail "only one operation is allowed"
-			op=soft
-			;;
 		--factory)
 			[ -z "$op" ] || fail "only one operation is allowed"
 			op=factory
@@ -25,16 +21,12 @@ while [ "$#" -gt 0 ]; do
 			[ "$confirm" = ERASE-DATA ] && fail "confirmation given twice"
 			confirm=ERASE-DATA
 			;;
-		*) fail "usage: albox-mp-reset --soft | --factory --confirm-erase-data" ;;
+		*) fail "usage: albox-mp-reset --factory --confirm-erase-data" ;;
 	esac
 	shift
 done
-[ -n "$op" ] || fail "usage: albox-mp-reset --soft | --factory --confirm-erase-data"
-if [ "$op" = factory ]; then
-	[ "$confirm" = ERASE-DATA ] || fail "factory reset requires --confirm-erase-data"
-else
-	[ -z "$confirm" ] || fail "confirmation is only valid with --factory"
-fi
+[ "$op" = factory ] || fail "usage: albox-mp-reset --factory --confirm-erase-data"
+[ "$confirm" = ERASE-DATA ] || fail "factory reset requires --confirm-erase-data"
 
 awk '
 	$2 == "/" && $3 == "overlay" && $4 ~ /(^|,)rw(,|$)/ { root=1 }
