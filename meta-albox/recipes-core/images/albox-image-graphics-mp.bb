@@ -21,7 +21,6 @@ ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_read_only_rootfs; albox_mp_instal
 # helper runs after the final mtime pass; mtime is excluded from the ID digest.
 IMAGE_PREPROCESS_COMMAND:append = " albox_mp_write_lower_id;"
 do_image[file-checksums] += "${ALBOX_MP_SOURCE_DIR}/albox-mp-lower-id.py:True"
-do_image[vardeps] += "ALBOX_MP_ID_SLOT"
 
 albox_mp_write_lower_id() {
 	helper="${ALBOX_MP_SOURCE_DIR}/albox-mp-lower-id.py"

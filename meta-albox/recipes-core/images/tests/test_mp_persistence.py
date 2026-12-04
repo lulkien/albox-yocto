@@ -703,6 +703,7 @@ def main():
 
     assert 'albox_mp_write_lower_id' in recipe and 'albox-mp-lower-id.py' in recipe
     assert 'do_image[file-checksums] += "${ALBOX_MP_SOURCE_DIR}/albox-mp-lower-id.py:True"' in recipe
+    assert 'do_image[vardeps] += "ALBOX_MP_ID_SLOT"' not in recipe
     assert 'albox-mp-reset' in recipe and '/sbin/albox-mp-overlay-state' in init
     assert 'mp_select_upper || plain_boot' in init and 'mp_process_reset' in init
     assert 'lowerdir=/oldroot,upperdir=$MP_UPPER,workdir=$MP_WORK' in init
