@@ -786,6 +786,8 @@ def main():
     mutation_killed('ro-rootfs resolv.conf symlink', lambda: check_resolv_conf(mutation='omit-symlink'))
     check_dropbear_key_path()
     mutation_killed('dropbear ro key-dir fallback', lambda: check_dropbear_key_path(mutation='ignore-ro'))
+    check_dropbear_disabled_at_boot()
+    mutation_killed('dropbear boot-disable postprocess', lambda: check_dropbear_disabled_at_boot(mutation='skip-rm'))
 
 
 def _check_dd_conv_init(mutation=None):
@@ -925,6 +927,35 @@ def check_dropbear_key_path(mutation=None):
                 var_lib.chmod(0o755)
     if mutation is None:
         print('PASS MP dropbear: /var/lib/dropbear/dropbear_rsa_host_key writable and persistent on overlay rw; ro fallback fails without starting daemon')
+
+
+def check_dropbear_disabled_at_boot(mutation=None):
+    recipe = RECIPE.read_text()
+    assert 'dropbear' in recipe, 'MP recipe must keep dropbear installed'
+    assert 'albox_mp_disable_dropbear_boot' in recipe, 'MP recipe missing albox_mp_disable_dropbear_boot'
+    bbappend = (ROOT / 'meta-albox/recipes-core/dropbear/dropbear_%.bbappend').read_text()
+    assert 'S50dropbear' in bbappend, 'shared dropbear_%.bbappend must keep S50dropbear for non-MP'
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / 'usr/sbin').mkdir(parents=True)
+        (root / 'etc/init.d').mkdir(parents=True)
+        (root / 'usr/sbin/dropbear').write_text('bin\n')
+        (root / 'etc/init.d/dropbear').write_text('#!/bin/sh\n')
+        for rc_dir, link_name in (('rc5.d', 'S50dropbear'), ('rc2.d', 'S20dropbear'), ('rc0.d', 'K20dropbear')):
+            d = root / 'etc' / rc_dir
+            d.mkdir(parents=True)
+            (d / link_name).symlink_to('../init.d/dropbear')
+        if mutation != 'skip-rm':
+            fn_start = recipe.index('albox_mp_disable_dropbear_boot() {')
+            fn_body = recipe[fn_start:].split('\n}', 1)[0] + '\n}'
+            script = f'IMAGE_ROOTFS="{root}"\n{fn_body}\nalbox_mp_disable_dropbear_boot\n'
+            res = subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True, timeout=5)
+            assert res.returncode == 0, res.stderr
+        remaining = list((root / 'etc').glob('rc*.d/*dropbear*'))
+        assert not remaining, f'dropbear rc links still present: {remaining}'
+        assert (root / 'usr/sbin/dropbear').exists() and (root / 'etc/init.d/dropbear').exists()
+    if mutation is None:
+        print('PASS MP dropbear-off: albox_mp_disable_dropbear_boot removes /etc/rc*.d/*dropbear* while keeping dropbear installed and bbappend unchanged')
 
 
 def check_rootfs_tarball(tar_path):

@@ -15,12 +15,12 @@ ALBOX_MP_SOURCE_DIR := "${THISDIR}/files"
 ALBOX_MP_ID_SLOT = "${@'A' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo' else 'single'}"
 SRC_URI:append = " file://albox-root-mount-policy file://albox-mp-lower-id.py file://albox-mp-reset file://albox-mp-opkg"
 
-# TEMP T627: dev root password 1234, remove (see T628)
+# T631: intentional default root password (1234), to be replaced by a generated one later
 inherit extrausers
 EXTRA_USERS_PARAMS = "usermod -p '\$6\$oT5HY/M1IMCeNuPb\$0iXILTNgzSBPqczO0Rvz1tH5JzbCaU9CUlMTLBAZclkceWa7bpuQxlSXgnHlMKvlxIMNpt58Qa0uVluR7Be9l/' root;"
 
 # Append after read_only_rootfs_hook, which rewrites BusyBox's root remount.
-ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_read_only_rootfs; albox_mp_install_opkg_guard;"
+ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_read_only_rootfs; albox_mp_install_opkg_guard; albox_mp_disable_dropbear_boot;"
 
 # image.bbclass appends reproducible_final_image_task during inherit, so this
 # helper runs after the final mtime pass; mtime is excluded from the ID digest.
@@ -63,4 +63,8 @@ albox_mp_install_opkg_guard() {
 	install -d "$root/usr/libexec/albox-mp"
 	mv "$wrapper" "$real"
 	install -m 0755 "${ALBOX_MP_SOURCE_DIR}/albox-mp-opkg" "$wrapper"
+}
+
+albox_mp_disable_dropbear_boot() {
+	rm -f "${IMAGE_ROOTFS}"/etc/rc*.d/*dropbear*
 }
