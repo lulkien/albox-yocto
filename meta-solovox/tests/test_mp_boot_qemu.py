@@ -133,14 +133,21 @@ def prepare_root(root_device, layout):
         (mountpoint / 'etc/rcS.d/S06grow-data').unlink(missing_ok=True)
         for mdev_init in (mountpoint / 'etc/rcS.d').glob('*mdev*'):
             mdev_init.unlink(missing_ok=True)
-        for entry in ('mnt/albox-lower', 'mnt/data', 'proof', 'var/lib/opkg', 'home', 'root'):
+        for entry in ('mnt/albox-lower', 'mnt/data', 'proof', 'var/lib/opkg', 'home', 'root', 'run'):
             (mountpoint / entry).mkdir(parents=True, exist_ok=True)
+        resolv = mountpoint / 'etc/resolv.conf'
+        resolv.unlink(missing_ok=True)
+        resolv.symlink_to('/run/resolv.conf')
         shutil.copy('/work/qemu-aarch64-static', mountpoint / 'qemu-aarch64-static')
         shutil.copy('/repo/meta-albox/recipes-core/images/files/albox-root-mount-policy',
                     mountpoint / 'sbin/albox-root-mount-policy')
         rcs = mountpoint / 'etc/init.d/rcS'
         rcs.write_text(rcs.read_text() + '\n# Test proof after the installed rcS loop finishes.\n'
                        'echo MP_RCS_BEGIN >>/proc/1/fd/1\n'
+                       'if [ -L /etc/resolv.conf ] && [ "$(readlink /etc/resolv.conf)" = "/run/resolv.conf" ] && '
+                       'echo "nameserver 1.1.1.1" > /etc/resolv.conf && grep -q "nameserver 1.1.1.1" /run/resolv.conf; then\n'
+                       '    echo MP_RESOLV_OK >>/proc/1/fd/1\n'
+                       'fi\n'
                        'cat /proc/mounts >>/proc/1/fd/1\n'
                        'if grep -q "overlay / overlay rw," /proc/mounts; then\n'
                        '  mkdir -p /var/lib/opkg\n'
@@ -270,6 +277,7 @@ def boot(layout, slot, expected_type, lower_device, reason=None, bootargs=''):
         assert f'{lower_device} / ext4 ro,' in text and 'overlay / overlay' not in text, text[-4000:]
         assert '/mnt/data ext4' not in text, text[-4000:]
         assert reason in text, (reason, text[:4000])
+    assert 'MP_RESOLV_OK' in text, text[-4000:]
     return text
 
 
@@ -456,6 +464,22 @@ def check_initramfs_cpio(cpio_path):
         assert found, f'{cpio_path}: required command {cmd} missing from {search_dirs}'
     print(f'PASS MP initramfs cpio paths: {cpio_path.name} ({len(abs_paths)} abs paths, {len(required_cmds)} cmds)',
           flush=True)
+
+    assert 'conv=fsync' not in init_text, f'{cpio_path}: /init must not use conv=fsync'
+    qemu = next((p for p in ('/work/qemu-aarch64-static', shutil.which('qemu-aarch64-static'), '/usr/bin/qemu-aarch64-static') if p and Path(p).exists()), None)
+    assert qemu is not None, 'qemu-aarch64-static not found'
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        gz = subprocess.Popen(['gzip', '-dc', str(cpio_path)], stdout=subprocess.PIPE)
+        res = subprocess.run(['cpio', '-idm', '--no-absolute-filenames', 'bin/busybox.nosuid', 'lib/*', 'usr/lib/libc.so'],
+                             cwd=tmpdir, stdin=gz.stdout, capture_output=True, text=True)
+        assert gz.wait() == 0 and res.returncode == 0, res.stderr
+        probe = tmpdir / 'probe'
+        dd_res = subprocess.run([qemu, '-L', str(tmpdir), str(tmpdir / 'bin/busybox.nosuid'),
+                                 'dd', 'if=/dev/zero', f'of={probe}', 'bs=4096', 'count=1'],
+                                capture_output=True, text=True)
+        assert dd_res.returncode == 0 and probe.stat().st_size == 4096, dd_res.stderr
+    print(f'PASS MP initramfs busybox dd probe: {cpio_path.name}', flush=True)
 
 
 def prepare_real_initramfs_copy(real_root):
@@ -828,4 +852,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == '--check-cpio':
+        check_initramfs_cpio(Path(sys.argv[2]))
+    else:
+        main()

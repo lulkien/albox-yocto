@@ -87,7 +87,7 @@ fi
 if [ -n "$MP_REQUEST_OP" ]; then
 	mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM" || plain_boot "reset failed"
 fi
-dd if=/dev/zero of=/data/.albox-write-probe bs=4096 count=1 conv=fsync >/dev/null 2>&1 || plain_boot "data is unwritable or full"
+{ dd if=/dev/zero of=/data/.albox-write-probe bs=4096 count=1 >/dev/null 2>&1 && sync; } || plain_boot "data is unwritable or full"
 rm -f /data/.albox-write-probe || plain_boot "data write probe cleanup failed"
 mp_select_upper || plain_boot "overlay state is unusable"
 mkdir -p /merged || halt_boot "merged mountpoint unavailable"

@@ -5,6 +5,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -23,6 +25,8 @@ SINGLE_CONF = ROOT / 'meta-solovox/recipes-kernel/linux/files/extlinux.conf'
 DUO_CONF = ROOT / 'meta-solovox/recipes-core/images/files/extlinux-duo.conf'
 GROW = ROOT / 'meta-solovox/recipes-core/grow-data/files/grow-data'
 INITTAB = ROOT / 'poky/meta/recipes-core/busybox/files/inittab'
+UDHCPC_SCRIPT = ROOT / 'poky/meta/recipes-core/busybox/files/simple.script'
+FSTAB = ROOT / 'meta-solovox/recipes-core/base-files/files/fstab'
 FSTAB = ROOT / 'meta-solovox/recipes-core/base-files/files/fstab'
 
 
@@ -53,7 +57,8 @@ def check_fallback(case, reason, mutation=None):
         (fakebin / 'mdev').write_text('#!/bin/sh\nexit 0\n')
         (fakebin / 'blkid').write_text(f'#!/bin/sh\necho {"vfat" if case == "unformatted" else "ext4"}\n')
         (fakebin / 'switch_root').write_text(f'#!/bin/sh\necho "$*" >> {path}/switch-log\n')
-        (fakebin / 'dd').write_text(f'#!/bin/sh\n{"exit 1" if case == "full" else "exec /usr/bin/dd \"$@\""}\n')
+        dd_body = 'exit 1' if case == 'full' else 'for arg in "$@"; do case "$arg" in conv=*) exit 1 ;; esac; done\nexec /usr/bin/dd "$@"'
+        (fakebin / 'dd').write_text(f'#!/bin/sh\n{dd_body}\n')
         for entry in fakebin.iterdir():
             entry.chmod(0o755)
         source = INIT.read_text()
@@ -705,9 +710,14 @@ def main():
 
     mutation_killed('missing-data fallback', lambda: check_fallback(
         'missing', 'missing LABEL=data', ('[ -n "$DATA_DEV" ] || plain_boot "$DATA_REASON"', ':')))
+    synced_probe = '{ dd if=/dev/zero of=/data/.albox-write-probe bs=4096 count=1 >/dev/null 2>&1 && sync; } || plain_boot "data is unwritable or full"'
+    assert 'conv=fsync' not in init and synced_probe in init
     mutation_killed('full-data synced probe', lambda: check_fallback(
-        'full', 'unwritable or full',
-        ('dd if=/dev/zero of=/data/.albox-write-probe bs=4096 count=1 conv=fsync >/dev/null 2>&1 || plain_boot "data is unwritable or full"', ':')))
+        'full', 'unwritable or full', (synced_probe, ':')))
+    _check_dd_conv_init()
+    mutation_killed('busybox unsupported dd conv', lambda: _check_dd_conv_init(
+        (synced_probe, 'dd if=/dev/zero of=/data/.albox-write-probe bs=4096 count=1 conv=fsync >/dev/null 2>&1 || plain_boot "data is unwritable or full"')
+    ))
     mutation_killed('duplicate-label guard', lambda: check_discovery(
         'A', 'duplicate', ('[ "$data_count" -gt 1 ]', '[ "$data_count" -gt 99 ]')))
     mutation_killed('unformatted guard', lambda: check_discovery(
@@ -772,6 +782,102 @@ def main():
         ('[ "$op" = factory ] || fail "usage: albox-mp-reset --factory --confirm-erase-data"',
          'case "$op" in factory | soft) ;; *) fail "usage: albox-mp-reset --factory --confirm-erase-data" ;; esac'))))
     check_boot_modes()
+    check_resolv_conf()
+    mutation_killed('ro-rootfs resolv.conf symlink', lambda: check_resolv_conf(mutation='omit-symlink'))
+
+
+def _check_dd_conv_init(mutation=None):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'data', 'merged', 'bin'):
+            (path / name).mkdir(parents=True)
+        fakebin = path / 'bin'
+        (fakebin / 'mount').write_text('#!/bin/sh\nexit 0\n')
+        (fakebin / 'umount').write_text('#!/bin/sh\nexit 0\n')
+        (fakebin / 'mdev').write_text('#!/bin/sh\nexit 0\n')
+        (fakebin / 'blkid').write_text('#!/bin/sh\necho ext4\n')
+        (fakebin / 'switch_root').write_text('#!/bin/sh\nexit 0\n')
+        (fakebin / 'dd').write_text('#!/bin/sh\nfor arg in "$@"; do case "$arg" in conv=*) exit 1 ;; esac; done\nexec /usr/bin/dd "$@"\n')
+        for entry in fakebin.iterdir():
+            entry.chmod(0o755)
+        source = INIT.read_text()
+        if mutation:
+            before, after = mutation
+            assert before in source
+            source = source.replace(before, after, 1)
+        source = source.replace('PATH=/sbin:/bin:/usr/sbin:/usr/bin', f'PATH={fakebin}:/usr/bin:/bin')
+        (path / 'cmdline').write_text('console=ttyS0 root=PARTUUID=abcd1234-01 ro\n')
+        source = source.replace('/proc/cmdline', str(path / 'cmdline'))
+        source = source.replace('. /sbin/discover-root', ':')
+        source = source.replace('. /sbin/albox-mp-overlay-state',
+                                'mp_read_lower_id() { MP_ID=single-0123456789abcdef; }; '
+                                'mp_read_request() { MP_REQUEST_OP=; }; '
+                                'mp_select_upper() { echo PROBE_OK > ' + str(path / 'probe-ok') + '; exit 0; }')
+        source = source.replace('if ! discover_root; then halt_boot "root selector invalid"; fi',
+                                'ROOT_DEV=/dev/fake-root; SLOT=single; DATA_DEV=/dev/fake-data; DATA_REASON=""')
+        source = source.replace('/sbin/grow-data --mp-initramfs', '/bin/true')
+        source = source.replace('while :; do sleep 60; done', 'exit 90')
+        source = source.replace('/dev/console', str(path / 'console'))
+        for old, new in (('/oldroot', str(path / 'lower')), ('/data', str(path / 'data')),
+                         ('/merged', str(path / 'merged'))):
+            source = source.replace(old, new)
+        script = path / 'init'
+        script.write_text(source)
+        res = subprocess.run(['/bin/sh', str(script)], capture_output=True, text=True, timeout=5)
+        assert res.returncode == 0, res.stderr
+        assert (path / 'probe-ok').exists(), 'albox-mp-init fell back instead of passing write probe'
+
+
+def check_resolv_conf(mutation=None):
+    recipe = RECIPE.read_text()
+    assert 'ln -snf /run/resolv.conf "$root/etc/resolv.conf"' in recipe
+    assert 'tmpfs' in FSTAB.read_text() and '/run' in FSTAB.read_text()
+    script_src = UDHCPC_SCRIPT.read_text()
+    for ro_etc in (True, False):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            etc = root / 'etc'
+            run = root / 'run'
+            sbin = root / 'sbin'
+            etc.mkdir()
+            run.mkdir()
+            sbin.mkdir()
+            (sbin / 'ip').write_text('#!/bin/sh\nexit 0\n')
+            (sbin / 'ip').chmod(0o755)
+            if mutation != 'omit-symlink':
+                (etc / 'resolv.conf').symlink_to(run / 'resolv.conf')
+            udhcpc = root / '50default'
+            udhcpc.write_text(
+                script_src.replace('/SBIN_DIR', str(sbin)).replace('RESOLV_CONF="/etc/resolv.conf"', f'RESOLV_CONF="{etc}/resolv.conf"')
+            )
+            udhcpc.chmod(0o755)
+            env = dict(os.environ, interface='eth0', ip='192.0.2.2', mask='24', dns='1.1.1.1 8.8.8.8')
+            if ro_etc:
+                etc.chmod(0o555)
+            try:
+                res = subprocess.run([str(udhcpc), 'bound'], env=env, capture_output=True, text=True, timeout=5)
+            finally:
+                etc.chmod(0o755)
+            assert res.returncode == 0, res.stderr
+            assert "can't create" not in res.stderr and 'cannot create' not in res.stderr, res.stderr
+            assert (run / 'resolv.conf').read_text() == 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n'
+            assert (etc / 'resolv.conf').is_symlink()
+    if mutation is None:
+        print('PASS MP resolv.conf: /etc/resolv.conf -> /run/resolv.conf writable in overlay and ro fallback')
+
+
+def check_rootfs_tarball(tar_path):
+    path = Path(tar_path)
+    with tarfile.open(path, 'r:*') as tf:
+        members = {m.name.lstrip('./'): m for m in tf.getmembers()}
+        resolv = members.get('etc/resolv.conf')
+        assert resolv is not None and resolv.issym() and resolv.linkname == '/run/resolv.conf', resolv
+        assert 'etc/udhcpc.d/50default' in members
+        fstab_m = members.get('etc/fstab')
+        assert fstab_m is not None
+        fstab_text = tf.extractfile(fstab_m).read().decode()
+        assert any(line.split()[:3] == ['tmpfs', '/run', 'tmpfs'] for line in fstab_text.splitlines() if line.strip() and not line.strip().startswith('#'))
+    print(f'PASS MP rootfs resolv.conf: {path.name} links /etc/resolv.conf -> /run/resolv.conf')
 
 
 def assert_selector_ro(program, conf):
@@ -780,4 +886,7 @@ def assert_selector_ro(program, conf):
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == '--check-rootfs':
+        check_rootfs_tarball(sys.argv[2])
+    else:
+        main()
