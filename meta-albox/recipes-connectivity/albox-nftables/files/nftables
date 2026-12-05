@@ -1,0 +1,26 @@
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RULES=/etc/nftables.conf
+
+load_rules() {
+    for module in nf_tables nft_ct nft_limit; do
+        if ! modprobe "$module"; then
+            echo "nftables: failed to load $module" >&2
+            return 1
+        fi
+    done
+    if ! nft -c -f "$RULES"; then
+        echo "nftables: ruleset validation failed" >&2
+        return 1
+    fi
+    if ! nft -f "$RULES"; then
+        echo "nftables: ruleset load failed" >&2
+        return 1
+    fi
+}
+
+case "$1" in
+    start|reload|restart) load_rules ;;
+    stop) : ;;
+    *) echo "Usage: $0 {start|reload|restart|stop}" >&2; exit 2 ;;
+esac

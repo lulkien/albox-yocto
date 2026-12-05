@@ -3,6 +3,8 @@ BBLAYERS ?= " \
   ##OEROOT##/meta-poky \
   ##OEROOT##/meta-yocto-bsp \
   ##OEROOT##/../meta-openembedded/meta-oe \
+  ##OEROOT##/../meta-openembedded/meta-python \
+  ##OEROOT##/../meta-openembedded/meta-networking \
   ##OEROOT##/../meta-albox \
   ##OEROOT##/../meta-solovox \
   ##OEROOT##/../meta-raspberrypi \
