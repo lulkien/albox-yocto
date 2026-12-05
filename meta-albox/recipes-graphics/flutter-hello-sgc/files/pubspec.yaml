@@ -1,0 +1,14 @@
+name: flutter_hello_sgc
+description: Minimal offline Flutter counter app for SGC DRM verification.
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  uses-material-design: false
