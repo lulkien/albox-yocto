@@ -1,0 +1,66 @@
+#!/bin/sh
+
+DAEMON=/usr/bin/albox-launcher
+PIDFILE=/run/albox-launcher.pid
+SGC_SOCKET="${SGC_SOCKET:-@sgc}"
+SGC_PROC_UNIX="${SGC_PROC_UNIX:-/proc/net/unix}"
+SGC_WAIT_ATTEMPTS="${SGC_WAIT_ATTEMPTS:-50}"
+SGC_WAIT_INTERVAL="${SGC_WAIT_INTERVAL:-0.1}"
+
+read_pid() {
+	[ -r "$PIDFILE" ] || return 1
+	read pid < "$PIDFILE" || return 1
+	case "$pid" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$pid"
+}
+
+wait_sgc() {
+	i=0
+	while [ "$i" -lt "$SGC_WAIT_ATTEMPTS" ]; do
+		if [ -r "$SGC_PROC_UNIX" ] && grep -qE "[[:space:]]${SGC_SOCKET}$" "$SGC_PROC_UNIX" 2>/dev/null; then
+			return 0
+		fi
+		sleep "$SGC_WAIT_INTERVAL"
+		i=$((i + 1))
+	done
+	return 1
+}
+
+wait_ready() {
+	i=0
+	while [ "$i" -lt 20 ]; do
+		if pid=$(read_pid) && kill -0 "$pid" 2>/dev/null; then
+			return 0
+		fi
+		sleep 0.1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+start() {
+	[ -x "$DAEMON" ] || return 0
+	if pid=$(read_pid) && kill -0 "$pid" 2>/dev/null; then
+		return 0
+	fi
+	wait_sgc || return 1
+	rm -f "$PIDFILE"
+	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" || return 1
+	wait_ready
+}
+
+stop() {
+	if read_pid >/dev/null; then
+		start-stop-daemon -K -p "$PIDFILE" -R TERM/10/KILL/5
+	fi
+	rm -f "$PIDFILE"
+}
+
+case "${1:-start}" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; start ;;
+	*) echo "Usage: $0 {start|stop|restart}" >&2; exit 1 ;;
+esac
