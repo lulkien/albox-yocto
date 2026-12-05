@@ -14,6 +14,7 @@ plain_boot() {
 	exec switch_root /oldroot /sbin/init
 }
 mount_present() {
+	[ -r /proc/mounts ] || return 1
 	awk -v target="$1" -v type="$2" '$2 == target && $3 == type { found=1 } END { exit !found }' /proc/mounts
 }
 parse_boot_mode() {

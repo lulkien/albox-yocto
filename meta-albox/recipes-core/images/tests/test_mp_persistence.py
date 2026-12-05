@@ -653,6 +653,60 @@ def mutation_killed(label, check):
         raise AssertionError(f'mutation survived: {label}')
 
 
+def check_mount_present(source):
+    function = source.split('mount_present() {\n', 1)[1].split('\n}\n', 1)[0]
+    with tempfile.TemporaryDirectory() as temp:
+        mounts = Path(temp) / 'mounts'
+        function = function.replace('/proc/mounts', str(mounts))
+        script = 'mount_present() {\n' + function + '\n}\nmount_present /proc proc\n'
+        missing = subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True)
+        assert missing.returncode == 1 and missing.stderr == '', missing
+        mounts.write_text('proc /proc proc rw 0 0\n')
+        present = subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True)
+        assert present.returncode == 0 and present.stderr == '', present
+
+
+def check_mp_mount_rewrite(source):
+    # Run the actual recipe shell through the fstab edit; later install steps
+    # belong to image assembly, not these inittab/fstab branch checks.
+    body = source.split('albox_mp_read_only_rootfs() {\n', 1)[1].split('\n}\n', 1)[0]
+    body = body.split('\n\tinstall -d "$root/sbin"', 1)[0]
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / 'etc').mkdir()
+        original_init = INITTAB.read_text().replace('mount -o remount,rw /', 'mount -o remount,ro /')
+        original_fstab = FSTAB.read_text()
+        script = 'bbfatal() { echo "$*" >&2; exit 90; }\nalbox_mp_read_only_rootfs() {\n' + body + '\n}\nalbox_mp_read_only_rootfs\n'
+
+        def run(layout, init_text=original_init, fstab_text=original_fstab):
+            (root / 'etc/inittab').write_text(init_text)
+            (root / 'etc/fstab').write_text(fstab_text)
+            result = subprocess.run(['/bin/sh', '-c', script], env={**os.environ, 'IMAGE_ROOTFS': str(root),
+                                   'ALBOX_ROOTFS_LAYOUT': layout}, capture_output=True, text=True)
+            return result, (root / 'etc/inittab').read_text(), (root / 'etc/fstab').read_text()
+
+        result, inittab, fstab = run('duo')
+        assert result.returncode == 0, result
+        for entry in ('proc proc /proc', 'sysfs sysfs /sys', 'devtmpfs devtmpfs /dev'):
+            assert '::sysinit:/bin/mount -t ' + entry not in inittab
+        for entry in ('::sysinit:/bin/mount -t devpts devpts /dev/pts',
+                      '::sysinit:/bin/mount -a', '::sysinit:/etc/init.d/rcS'):
+            assert entry in inittab
+        assert fstab.count('LABEL=boot /boot ext4 defaults 0 2') == 1
+        assert sum(line.startswith('LABEL=data ') for line in fstab.splitlines()) == 1
+        assert '/rootfs-B' not in fstab
+
+        result, _, single_fstab = run('single')
+        assert result.returncode == 0 and 'LABEL=boot /boot' not in single_fstab, result
+        for entry in ('::sysinit:/bin/mount -t proc proc /proc',
+                      '::sysinit:/bin/mount -t sysfs sysfs /sys',
+                      '::sysinit:/bin/mount -t devtmpfs devtmpfs /dev'):
+            result, _, _ = run('duo', original_init.replace(entry + '\n', ''))
+            assert result.returncode != 0 and 'mount anchor changed' in result.stderr, (entry, result)
+        result, _, _ = run('duo', fstab_text=original_fstab + 'LABEL=boot /boot ext4 defaults 0 2\n')
+        assert result.returncode != 0 and 'entry already exists' in result.stderr, result
+
+
 def main():
     recipe = RECIPE.read_text()
     init = INIT.read_text()
@@ -689,6 +743,20 @@ def main():
             assert 'albox-mp-initramfs' not in flash
     assert '--mp-initramfs' in GROW.read_text() and 'refusing active overlay root' in GROW.read_text()
     print('PASS MP policy: single/duo anchors; mount-a and rcS keep overlay rw or plain ro')
+
+    check_mount_present(init)
+    mutation_killed('unreadable proc mounts guard', lambda: check_mount_present(
+        init.replace('\t[ -r /proc/mounts ] || return 1\n', '', 1)))
+    check_mp_mount_rewrite(recipe)
+    mutation_killed('MP inittab mount anchor guard', lambda: check_mp_mount_rewrite(
+        recipe.replace('\t\t[ "$(grep -Fxc "$entry" "$inittab")" -eq 1 ] || bbfatal "MP BusyBox inittab mount anchor changed: $entry"\n', '', 1)))
+    mutation_killed('MP duplicate mount removal', lambda: check_mp_mount_rewrite(
+        recipe.replace('\t\tsed -i "\\|^$entry$|d" "$inittab"\n', '', 1)))
+    mutation_killed('MP duo boot fstab guard', lambda: check_mp_mount_rewrite(
+        recipe.replace('\t\t[ "$(awk \'$2 == "/boot" { count++ } END { print count+0 }\' "$fstab")" -eq 0 ] || bbfatal "MP /boot fstab entry already exists"\n', '', 1)))
+    mutation_killed('MP duo-only boot entry', lambda: check_mp_mount_rewrite(
+        recipe.replace('if [ "${ALBOX_ROOTFS_LAYOUT}" = duo ]; then', 'if :; then', 1)))
+    print('PASS MP mount rewrite: silent early proc probe, MP-only inittab and duo boot fstab guards')
 
     overlay = 'overlay / overlay rw,relatime 0 0\n/dev/loop0 /mnt/albox-lower ext4 ro,relatime 0 0\n/dev/loop1 /mnt/data ext4 rw,nodev,nosuid 0 0\n'
     assert check_policy(overlay, 0) == ''
