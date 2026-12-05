@@ -9,4 +9,6 @@ BBLAYERS ?= " \
   ##OEROOT##/../meta-solovox \
   ##OEROOT##/../meta-raspberrypi \
   ##OEROOT##/../meta-lts-mixins \
+  ##OEROOT##/../meta-clang \
+  ##OEROOT##/../meta-flutter \
   "
