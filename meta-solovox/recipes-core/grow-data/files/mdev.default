@@ -2,6 +2,6 @@
 # /etc/init.d/grow-data. The duo slot partitions rootfs-A and rootfs-B are
 # either the root filesystem or the inactive upgrade target; mdev must not
 # automount any of them under /run/media.
-case "$(blkid "/dev/$MDEV" 2>/dev/null)" in
-	*' LABEL="data"'*|*' LABEL="rootfs-A"'*|*' LABEL="rootfs-B"'*) MDEV_AUTOMOUNT=n ;;
+case "$(blkid "/dev/$MDEV" 2>/dev/null | tr 'A-Z' 'a-z')" in
+	*' label="data"'*|*' partuuid="abcd1234-02"'*|*' partuuid="abcd1234-03"'*) MDEV_AUTOMOUNT=n ;;
 esac

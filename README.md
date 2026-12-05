@@ -278,12 +278,15 @@ URL timestamp and the p2 file is still present.
 
 The duo layout (`ALBOX_ROOTFS_LAYOUT = "duo"`, the Solovox default) installs
 `albox-upgrade` instead of `albox-flash`. It runs on the live system, not in the
-RAM initramfs, and uses the same `albox-common-writer` bmap-aware writer. Fetch a
-slot-specific stamped pair whose name contains `duo-rootfs-A` or
-`duo-rootfs-B` and pass only the `.rootfs.gz` URL:
+RAM initramfs, and uses the same `albox-common-writer` bmap-aware writer. Fetch the
+slot-neutral stamped payload (`<image>-solovox-z8pro-duo-rootfs-<14-digit-stamp>.rootfs.gz`,
+or any safe `http://` URL serving it with a matching `.bmap`); `albox-upgrade`
+detects the active slot automatically, writes the inactive slot, and preserves
+the inactive partition's existing ext4 UUID and label (falling back to a random
+UUID only if the partition had no readable ext4 UUID):
 
 ```sh
-albox-upgrade http://10.21.50.2:8080/solovox-z8pro/<stamped>-duo-rootfs-B-<14-digit-stamp>.rootfs.gz
+albox-upgrade http://10.21.50.2:8080/solovox-z8pro/<stamped>-duo-rootfs-<14-digit-stamp>.rootfs.gz
 albox-upgrade --test <same-url>
 ```
 
@@ -303,16 +306,16 @@ the stamped duo WIC described below.
 
 The tool finds the mounted root disk and its mmc CID, derives the active slot
 from the root PARTUUID (`abcd1234-02` = A, `abcd1234-03` = B), and uses the other
-slot as the target. It refuses single-layout or wrong-slot URLs, a duplicate or
-missing CID, a wrong disk ID, a mounted target, wrong partition identities or
-geometry, invalid bmap ranges, and an inactive image whose layout, build stamp
-or fstab does not identify its own slot. The stamp is an identity check only; no
-network authenticity is claimed.
+slot as the target. It refuses unsafe URLs, a duplicate or
+missing CID, a wrong disk ID, a mounted target, wrong partition PARTUUIDs or
+geometry, invalid bmap ranges, and an inactive image whose layout, build stamp,
+`/dev/root` fstab, or MP lower ID (`duo-<hash>`) is invalid.
 
 After fetching and validating the bmap, the shared writer streams all 2 GiB of
-input but writes and hashes only mapped blocks on the inactive partition, then
-reads those ranges back and checks the expected ext4 label/UUID. The inactive
-root is mounted `ro,noload` to confirm its stamps and copy its `/boot` tree into
+input but writes and hashes only mapped blocks on the inactive partition,
+verifies `ext4`, and restores the inactive partition's saved ext4 UUID and label
+via `tune2fs`. The inactive root is mounted `ro,noload` to confirm its stamps
+and copy its `/boot` tree into
 p1 at `/slots/{A|B}/<stamp>/boot/`. Only then is the inactive label's `LINUX`,
 `FDT` and `INITRD` path in the live `extlinux.conf` changed, together with
 `DEFAULT` selecting that inactive label; the active label, its paths and both
@@ -419,12 +422,12 @@ duo and single stamps and their SHA-256 hashes).
    `/etc/albox-build` equal to the duo stamp. Write a marker to the data
    partition (p4) and record it for steps 2-5.
 
-2. **Healthy B upgrade.** On the running duo system, preview and then apply a
-   slot-specific stamped B payload:
+2. **Healthy slot-agnostic upgrade.** On the running duo system, preview and then
+   apply the slot-neutral payload (any safe `http://` URL works):
 
    ```sh
-   albox-upgrade --test http://10.21.50.2:8080/solovox-z8pro/<duo-rootfs-B-stamped>.rootfs.gz
-   albox-upgrade http://10.21.50.2:8080/solovox-z8pro/<duo-rootfs-B-stamped>.rootfs.gz
+   albox-upgrade --test http://10.21.50.2:8080/solovox-z8pro/<duo-rootfs-stamped>.rootfs.gz
+   albox-upgrade http://10.21.50.2:8080/solovox-z8pro/<duo-rootfs-stamped>.rootfs.gz
    ```
 
    Confirm `UPGRADE-OK active=A selected=B`, reboot, then record the console

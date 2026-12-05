@@ -85,7 +85,7 @@ def make_disk(layout, slot):
         # A and B are distinct immutable lowers before any boot starts.
         run('dd', f'if={disk}p2', f'of={disk}p3', 'bs=4M', 'conv=notrunc,sparse', 'status=none')
     elif slot == 'B':
-        with artifact('albox-image-graphics-solovox-z8pro-duo-rootfs-B-*.rootfs.gz').open('rb') as source:
+        with artifact('albox-image-graphics-solovox-z8pro-duo-rootfs-[0-9]*.rootfs.gz').open('rb') as source:
             decompressed = subprocess.Popen(['gzip', '-dc'], stdin=source, stdout=subprocess.PIPE)
             run('dd', f'of={disk}p3', 'bs=4M', 'conv=sparse,notrunc', 'status=none', stdin=decompressed.stdout)
             assert decompressed.wait() == 0

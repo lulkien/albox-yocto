@@ -56,7 +56,7 @@ albox_set_duo_fstab() {
 	fstab="${IMAGE_ROOTFS}/etc/fstab"
 	[ -f "$fstab" ] || bbfatal "Missing rootfs fstab for duo selector"
 	head -n 1 "$fstab" | grep -q ' / ext4 ' || bbfatal "Unexpected rootfs fstab for duo selector"
-	sed -i '1s|^[^ ]* |PARTUUID=abcd1234-02 |' "$fstab"
+	sed -i '1s|^[^ ]* |/dev/root |' "$fstab"
 }
 
 albox_install_flash_initramfs() {

@@ -15,7 +15,11 @@ SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T605-mdev-default")
 STUBS = {
     "blkid": """#!/bin/sh
 printf 'blkid %s\\n' "$*" >> "$T605_BLKID_TRACE"
-printf '/dev/%s: LABEL="%s" TYPE="ext4"\\n' "${1##*/}" "$T605_LABEL"
+if [ -n "$T605_PARTUUID" ]; then
+  printf '/dev/%s: LABEL="%s" PARTUUID="%s" TYPE="ext4"\\n' "${1##*/}" "$T605_LABEL" "$T605_PARTUUID"
+else
+  printf '/dev/%s: LABEL="%s" TYPE="ext4"\\n' "${1##*/}" "$T605_LABEL"
+fi
 """,
     "mount": """#!/bin/sh
 printf 'mount %s\\n' "$*" >> "$T605_TRACE"
@@ -27,7 +31,7 @@ esac
 }
 
 
-def run_case(name, label, mdev, action, install_default=True):
+def run_case(name, label, mdev, action, install_default=True, partuuid=""):
     case = SCRATCH / name
     shutil.rmtree(case, ignore_errors=True)
     (case / "bin").mkdir(parents=True)
@@ -62,6 +66,7 @@ def run_case(name, label, mdev, action, install_default=True):
         "MDEV": mdev,
         "ACTION": action,
         "T605_LABEL": label,
+        "T605_PARTUUID": partuuid,
         "T605_TRACE": str(case / "mount.trace"),
         "T605_BLKID_TRACE": str(case / "blkid.trace"),
     })
@@ -74,16 +79,16 @@ def run_case(name, label, mdev, action, install_default=True):
             blkid_trace.read_text().splitlines() if blkid_trace.exists() else [])
 
 
-def check_excluded(label, mdev, actions):
+def check_excluded(name, label, mdev, actions, partuuid=""):
     for action in actions:
         case, result, mounts, blkid_calls = run_case(
-            "%s-%s" % (label, action or "reread"), label, mdev, action)
-        assert result.returncode == 0, (label, action, result.stdout, result.stderr)
-        assert len(blkid_calls) == 1, (label, action, blkid_calls)
-        assert mounts == [], (label, action, mounts)
-        assert not (case / "run/media" / mdev).exists(), (label, action)
+            "%s-%s" % (name, action or "reread"), label, mdev, action, partuuid=partuuid)
+        assert result.returncode == 0, (name, action, result.stdout, result.stderr)
+        assert len(blkid_calls) == 1, (name, action, blkid_calls)
+        assert mounts == [], (name, action, mounts)
+        assert not (case / "run/media" / mdev).exists(), (name, action)
     print("PASS %s: no automount of /dev/%s (%s)" %
-          (label, mdev, ", ".join(action or "ACTION=''" for action in actions)))
+          (name, mdev, ", ".join(action or "ACTION=''" for action in actions)))
 
 
 def check_allowed(name, label, mdev, install_default=True):
@@ -99,9 +104,9 @@ def check_allowed(name, label, mdev, install_default=True):
 
 def main():
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    check_excluded("rootfs-A", "mmcblk2p2", ("add", ""))
-    check_excluded("rootfs-B", "mmcblk2p3", ("add", ""))
-    check_excluded("data", "mmcblk2p4", ("add",))
+    check_excluded("partuuid-abcd1234-02", "", "mmcblk2p2", ("add", ""), partuuid="abcd1234-02")
+    check_excluded("partuuid-abcd1234-03", "", "mmcblk2p3", ("add", ""), partuuid="ABCD1234-03")
+    check_excluded("data", "data", "mmcblk2p4", ("add",))
     check_allowed("boot", "boot", "mmcblk2p1")
     check_allowed("usb-stick", "usb-stick", "sda1")
     check_allowed("non-solovox", "rootfs-B", "mmcblk2p3", install_default=False)

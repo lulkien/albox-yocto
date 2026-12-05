@@ -25,9 +25,6 @@ DATA_START_SECTOR=$((2048 + (BOOT_SIZE_BYTES + 2 * SLOT_SIZE_BYTES) / 512))
 DATA_MIN_SECTORS=$((DATA_SIZE_BYTES / 512))
 DISK_ID=abcd1234
 DISK_ID_OD=1234abcd
-BOOT_UUID=b0070000-0000-4000-8000-000000000001
-A_UUID=9f1c7a3e-5b21-4f8d-9a1c-7b2d4e6f8a90
-B_UUID=b0000000-0000-4000-8000-000000000002
 
 USAGE="usage: albox-upgrade <http-url> [--test] | --status"
 
@@ -77,12 +74,19 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-duo_url_ok() {
-	printf '%s\n' "${1-}" | grep -Eq '^http://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]*-duo-rootfs-[AB]-[0-9]{14}\.rootfs\.gz$'
+safe_url_ok() {
+	url=${1-}
+	case "$url" in
+		*../*|*/..|*/../*) return 1 ;;
+	esac
+	printf '%s\n' "$url" | grep -Eq '^http://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/@%+-]+$'
 }
 
-duo_url_slot() {
-	printf '%s\n' "${1-}" | sed -n 's/.*-duo-rootfs-\([AB]\)-[0-9]\{14\}\.rootfs\.gz$/\1/p'
+upgrade_bmap_url_for() {
+	case "$1" in
+		*.gz) printf '%s.bmap\n' "${1%.gz}" ;;
+		*) printf '%s.bmap\n' "$1" ;;
+	esac
 }
 
 partition_devices() {
@@ -231,8 +235,8 @@ check_overlay_lower() {
 		*) die "MP lower ID is outside the lower mount: $LOWER_ID_FILE" ;;
 	esac
 	lower_id=$(cat "$LOWER_ID_FILE") || die "cannot read MP lower ID: $LOWER_ID_FILE"
-	printf '%s\n' "$lower_id" | grep -Eq "^${expected_slot}-[0-9a-f]{64}$" ||
-		die "MP lower ID does not match slot $expected_slot: actual=${lower_id:-none}"
+	printf '%s\n' "$lower_id" | grep -Eq '^duo-[0-9a-f]{64}$' ||
+		die "MP lower ID is not slot-neutral duo-<digest>: actual=${lower_id:-none}"
 }
 
 resolve_root_slot() {
@@ -260,10 +264,6 @@ resolve_root_slot() {
 			INACTIVE_PART=3
 			ACTIVE_PARTUUID=abcd1234-02
 			INACTIVE_PARTUUID=abcd1234-03
-			ACTIVE_LABEL=rootfs-A
-			INACTIVE_LABEL=rootfs-B
-			ACTIVE_UUID=$A_UUID
-			INACTIVE_UUID=$B_UUID
 			;;
 		mmcblk*p3)
 			ACTIVE_SLOT=B
@@ -272,10 +272,6 @@ resolve_root_slot() {
 			INACTIVE_PART=2
 			ACTIVE_PARTUUID=abcd1234-03
 			INACTIVE_PARTUUID=abcd1234-02
-			ACTIVE_LABEL=rootfs-B
-			INACTIVE_LABEL=rootfs-A
-			ACTIVE_UUID=$B_UUID
-			INACTIVE_UUID=$A_UUID
 			;;
 		*) die "root is not a duo slot: $root_src" ;;
 	esac
@@ -314,22 +310,23 @@ read_sysfs_uint() {
 check_part_identity() {
 	device=$1
 	partuuid=$2
-	label=$3
-	uuid=$4
+	require_ext4=${3:-1}
 	actual_partuuid=$(blkid -s PARTUUID -o value "$device" 2>/dev/null | tr 'A-Z' 'a-z') || actual_partuuid=
 	[ "$actual_partuuid" = "$partuuid" ] || die "PARTUUID mismatch: device=$device actual=${actual_partuuid:-none} expected=$partuuid"
-	actual_label=$(blkid -p -s LABEL -o value "$device" 2>/dev/null) || actual_label=
-	[ "$actual_label" = "$label" ] || die "LABEL mismatch: device=$device actual=${actual_label:-none} expected=$label"
-	actual_uuid=$(blkid -p -s UUID -o value "$device" 2>/dev/null | tr 'A-Z' 'a-z') || actual_uuid=
-	[ "$actual_uuid" = "$uuid" ] || die "UUID mismatch: device=$device actual=${actual_uuid:-none} expected=$uuid"
+	if [ "$require_ext4" = 1 ]; then
+		actual_type=$(blkid -p -s TYPE -o value "$device" 2>/dev/null) || actual_type=
+		[ "$actual_type" = ext4 ] || die "filesystem type mismatch: device=$device actual=${actual_type:-none} expected=ext4"
+	fi
 }
 
 check_part() {
 	device=$1
-	size=$5
+	partuuid=$2
+	size=$3
+	require_ext4=${4:-1}
 	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
 	[ "$actual_size" = "$size" ] || die "size mismatch: device=$device actual=$actual_size expected=$size"
-	check_part_identity "$device" "$2" "$3" "$4"
+	check_part_identity "$device" "$partuuid" "$require_ext4"
 }
 
 check_boot_part() {
@@ -337,14 +334,14 @@ check_boot_part() {
 	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
 	[ "$actual_size" = "$BOOT_SIZE_BYTES" ] ||
 		die "boot partition size mismatch: device=$device actual=$actual_size expected=$BOOT_SIZE_BYTES (512 MiB p1 required; a 128 MiB card needs a full bmaptool reflash)"
-	check_part_identity "$device" abcd1234-01 boot "$BOOT_UUID"
+	check_part_identity "$device" abcd1234-01 1
 }
 
 check_data_part() {
 	device=$1
 	actual_size=$(blockdev --getsize64 "$device" 2>/dev/null) || die "cannot read size: $device"
 	[ "$actual_size" -ge "$DATA_SIZE_BYTES" ] || die "size too small: device=$device actual=$actual_size minimum=$DATA_SIZE_BYTES"
-	check_part_identity "$device" abcd1234-04 data d0000000-0000-4000-8000-000000000004
+	check_part_identity "$device" abcd1234-04 1
 	part=${device##*/}
 	dir="$SYSFS/block/$DISK/$part"
 	p4_start=$(read_sysfs_uint "$dir/start")
@@ -381,6 +378,7 @@ own_inactive_mount() {
 check_mounted() {
 	target=$1
 	target_path=$(canonical_path "$target") || die "cannot resolve inactive device: $target"
+	target_uuid=$(blkid -p -s UUID -o value "$target" 2>/dev/null | tr 'A-Z' 'a-z') || target_uuid=
 	while read -r source mountpoint fstype options rest; do
 		[ -n "${source:-}" ] || continue
 		[ "${mountpoint:-}" = / ] && continue
@@ -391,10 +389,11 @@ check_mounted() {
 				resolved=$(canonical_path "$source") || die "cannot resolve mount source: $source"
 				[ "$resolved" = "$target_path" ] && return 0
 				;;
-			PARTUUID=*|LABEL=*|UUID=*)
+			PARTUUID=*|UUID=*)
 				alias=$(printf '%s\n' "$source" | tr 'A-Z' 'a-z')
 				case "$alias" in
-					"partuuid=$INACTIVE_PARTUUID"|"label=$(printf '%s\n' "$INACTIVE_LABEL" | tr 'A-Z' 'a-z')"|"uuid=$(printf '%s\n' "$INACTIVE_UUID" | tr 'A-Z' 'a-z')") return 0 ;;
+					"partuuid=$INACTIVE_PARTUUID") return 0 ;;
+					"uuid=$target_uuid") [ -n "$target_uuid" ] && return 0 ;;
 				esac
 				;;
 		esac
@@ -404,6 +403,7 @@ check_mounted() {
 
 find_p1_mount() {
 	p1_path=$(canonical_path "$P1") || return 1
+	p1_uuid=$(blkid -p -s UUID -o value "$P1" 2>/dev/null | tr 'A-Z' 'a-z') || p1_uuid=
 	while read -r source mountpoint fstype options rest; do
 		[ -n "${source:-}" ] || continue
 		[ "${mountpoint:-}" = / ] && continue
@@ -413,10 +413,11 @@ find_p1_mount() {
 				resolved=$(canonical_path "$source") || continue
 				[ "$resolved" = "$p1_path" ] || continue
 				;;
-			PARTUUID=*|LABEL=*|UUID=*)
+			PARTUUID=*|UUID=*)
 				alias=$(printf '%s\n' "$source" | tr 'A-Z' 'a-z')
 				case "$alias" in
-					partuuid=abcd1234-01|label=boot|uuid=$(printf '%s\n' "$BOOT_UUID" | tr 'A-Z' 'a-z')) ;;
+					partuuid=abcd1234-01) ;;
+					"uuid=$p1_uuid") [ -n "$p1_uuid" ] || continue ;;
 					*) continue ;;
 				esac
 				;;
@@ -429,6 +430,9 @@ find_p1_mount() {
 }
 
 preflight() {
+	postwrite=${1:-}
+	require_inactive_ext4=0
+	[ "$postwrite" = postwrite ] && require_inactive_ext4=1
 	[ -r "$LAYOUT_FILE" ] || die "layout stamp is missing: $LAYOUT_FILE"
 	layout=$(cat "$LAYOUT_FILE") || die "cannot read layout stamp"
 	[ "$layout" = duo ] || die "layout stamp is not duo: actual=${layout:-none}"
@@ -439,8 +443,8 @@ preflight() {
 	INACTIVE=$DEV/${DISK}p${INACTIVE_PART}
 	DATA=$DEV/${DISK}p4
 	check_boot_part "$P1"
-	check_part "$ACTIVE" "$ACTIVE_PARTUUID" "$ACTIVE_LABEL" "$ACTIVE_UUID" "$SLOT_SIZE_BYTES"
-	check_part "$INACTIVE" "$INACTIVE_PARTUUID" "$INACTIVE_LABEL" "$INACTIVE_UUID" "$SLOT_SIZE_BYTES"
+	check_part "$ACTIVE" "$ACTIVE_PARTUUID" "$SLOT_SIZE_BYTES" 1
+	check_part "$INACTIVE" "$INACTIVE_PARTUUID" "$SLOT_SIZE_BYTES" "$require_inactive_ext4"
 	check_data_part "$DATA"
 	check_mounted "$INACTIVE" && die "inactive slot is mounted: $INACTIVE"
 	count=$(cid_disk_count "$CID")
@@ -450,7 +454,7 @@ preflight() {
 
 fetch_bmap() {
 	url=$1
-	bmap_url=$(bmap_url_for "$url")
+	bmap_url=$(upgrade_bmap_url_for "$url")
 	BMAP="$WORK/albox-upgrade-$$.bmap"
 	BMAP_ZERO="$BMAP.zero"
 	wget -q -O "$BMAP" "$bmap_url" || die "bmap fetch failed: $bmap_url"
@@ -460,22 +464,47 @@ fetch_bmap() {
 	CHECKSUM=$checksum
 }
 
+restore_inactive_identity() {
+	target_label=${SAVED_INACTIVE_LABEL:-rootfs-$INACTIVE_SLOT}
+	if [ -n "$SAVED_INACTIVE_UUID" ]; then
+		target_uuid=$SAVED_INACTIVE_UUID
+	else
+		target_uuid=random
+		echo "UPGRADE: inactive slot had no readable ext4 UUID; generating random UUID"
+	fi
+	tune2fs -f -L "$target_label" -U "$target_uuid" "$INACTIVE" >/dev/null 2>&1 || die "tune2fs -f -L $target_label -U $target_uuid failed on $INACTIVE"
+	sync
+	blockdev --flushbufs "$INACTIVE" || die "blockdev --flushbufs failed on $INACTIVE"
+}
+
 check_inactive() {
-	url=$1
 	mkdir -p "$INACTIVE_MNT" || die "cannot create inactive mount point"
 	mount -t ext4 -o ro,noload "$INACTIVE" "$INACTIVE_MNT" || die "inactive ro,noload mount failed"
 	INACTIVE_MOUNTED=1
 	layout=$(cat "$INACTIVE_MNT/etc/albox-rootfs-layout" 2>/dev/null) || layout=
 	[ "$layout" = duo ] || die "inactive layout stamp is not duo: actual=${layout:-none}"
-	build_stamp_ok "$url" "$INACTIVE_MNT" || die "inactive build stamp mismatch: expected=$(url_stamp "$url")"
+	STAMP=$(cat "$INACTIVE_MNT/etc/albox-build" 2>/dev/null) || STAMP=
+	printf '%s\n' "$STAMP" | grep -Eq '^[0-9]{14}$' || die "inactive /etc/albox-build is missing or invalid: ${STAMP:-none}"
 	fstab=$(cat "$INACTIVE_MNT/etc/fstab" 2>/dev/null) || fstab=
+	printf '%s\n' "$fstab" | awk 'NR==1 { exit ($1 == "/dev/root" && $2 == "/" && $3 == "ext4") ? 0 : 1 }' ||
+		die "inactive fstab line 1 is not /dev/root / ext4"
 	case "$fstab" in
-		*"$INACTIVE_PARTUUID"*) ;;
-		*) die "inactive fstab does not bind $INACTIVE_PARTUUID" ;;
+		*abcd1234-02*|*abcd1234-03*) die "inactive fstab still references slot PARTUUID" ;;
 	esac
-	case "$fstab" in
-		*"$ACTIVE_PARTUUID"*) die "inactive fstab still points at active slot $ACTIVE_PARTUUID" ;;
-	esac
+	if [ "$ROOT_IS_OVERLAY" = 1 ]; then
+		inactive_id_file="$INACTIVE_MNT/etc/albox-mp-lower-id"
+		[ -f "$inactive_id_file" ] && [ ! -L "$inactive_id_file" ] ||
+			die "inactive MP lower ID is missing or not a regular file: $inactive_id_file"
+		inactive_mnt_root=$(canonical_path "$INACTIVE_MNT") || die "cannot resolve inactive mount: $INACTIVE_MNT"
+		inactive_id_path=$(canonical_path "$inactive_id_file") || die "cannot resolve inactive MP lower ID: $inactive_id_file"
+		case "$inactive_id_path" in
+			"$inactive_mnt_root"/*) ;;
+			*) die "inactive MP lower ID is outside the inactive mount: $inactive_id_file" ;;
+		esac
+		inactive_id=$(cat "$inactive_id_file") || die "cannot read inactive MP lower ID"
+		printf '%s\n' "$inactive_id" | grep -Eq '^duo-[0-9a-f]{64}$' ||
+			die "inactive MP lower ID is not slot-neutral duo-<digest>: actual=${inactive_id:-none}"
+	fi
 }
 
 selector_label() {
@@ -704,13 +733,9 @@ if [ "$MODE" = status ]; then
 fi
 
 [ -n "$URL" ] || die "$USAGE"
-duo_url_ok "$URL" || die "unsafe, unstamped or non-duo URL: $URL"
-PAYLOAD_SLOT=$(duo_url_slot "$URL")
-STAMP=$(url_stamp "$URL")
-[ -n "$STAMP" ] || die "no build stamp in URL: $URL"
+safe_url_ok "$URL" || die "unsafe HTTP URL: $URL"
 
 preflight
-[ "$PAYLOAD_SLOT" = "$INACTIVE_SLOT" ] || die "payload slot $PAYLOAD_SLOT does not match inactive slot $INACTIVE_SLOT"
 mkdir -p "$WORK" || die "cannot create work directory: $WORK"
 fetch_bmap "$URL"
 preflight
@@ -720,12 +745,16 @@ if [ "$TEST_ONLY" = 1 ]; then
 	exit 0
 fi
 
+SAVED_INACTIVE_UUID=$(blkid -p -s UUID -o value "$INACTIVE" 2>/dev/null | tr 'A-Z' 'a-z') || SAVED_INACTIVE_UUID=
+SAVED_INACTIVE_LABEL=$(blkid -p -s LABEL -o value "$INACTIVE" 2>/dev/null) || SAVED_INACTIVE_LABEL=
+
 echo "UPGRADE: writing $INACTIVE_SLOT slot $INACTIVE"
 write_slot "$URL" "$INACTIVE" "$RANGES" "$WORK" || die "write failed: $(cat "$WORK/write.step" 2>/dev/null) $(cat "$WORK/write.detail" 2>/dev/null)"
-verify_slot "$INACTIVE" "$RANGES" "$WORK" "$INACTIVE_LABEL" "$INACTIVE_UUID" || die "read-back failed: $(cat "$WORK/write.step" 2>/dev/null) $(cat "$WORK/write.detail" 2>/dev/null)"
-preflight || die "state changed before selection"
+verify_slot "$INACTIVE" "$RANGES" "$WORK" "" "" || die "read-back failed: $(cat "$WORK/write.step" 2>/dev/null) $(cat "$WORK/write.detail" 2>/dev/null)"
+restore_inactive_identity
+preflight postwrite || die "state changed before selection"
 
-check_inactive "$URL"
+check_inactive
 mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
 mount -t ext4 -o rw "$P1" "$P1_MNT" || die "p1 rw mount failed"
 P1_MOUNTED=1
@@ -734,7 +763,7 @@ P1_CONF="$P1_MNT/extlinux/extlinux.conf"
 boot_space_and_prune
 stage_boot "$P1_CONF" "$STAMP"
 rewrite_selector "$P1_CONF"
-preflight || die "state changed before selector replacement"
+preflight postwrite || die "state changed before selector replacement"
 select_slot "$P1_CONF"
 
 umount "$P1_MNT" || die "post-selection p1 umount failed; selection may be armed"

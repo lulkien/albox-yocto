@@ -45,10 +45,9 @@ def check_wicvars(layout_inc, wic_class):
     assert default, "missing WICVARS ?= in Poky wic class"
     assert "RECIPE_SYSROOT_NATIVE" in default.group(1).split(), default.group(0)
     for name in ("ALBOX_ROOTFS_LAYOUT", "ALBOX_SLOT_SIZE_MIB", "ALBOX_SLOT_SIZE_BYTES",
-                 "ALBOX_DUO_BOOT_SIZE_MIB", "ALBOX_DUO_DATA_SIZE_MIB", "ALBOX_BOOT_FSUUID",
-                 "ALBOX_ROOTFS_A_FSUUID", "ALBOX_ROOTFS_B_FSUUID", "ALBOX_DATA_FSUUID"):
+                 "ALBOX_DUO_BOOT_SIZE_MIB", "ALBOX_DUO_DATA_SIZE_MIB"):
         assert name in append.group(1).split(), name
-    print("WICVARS default+append: RECIPE_SYSROOT_NATIVE + 9 ALBOX names")
+    print("WICVARS default+append: RECIPE_SYSROOT_NATIVE + 5 ALBOX names")
 
 
 def main():
@@ -73,7 +72,6 @@ def main():
 
     values = {name: variable(name, layout_inc) for name in (
         "ALBOX_SLOT_SIZE_MIB", "ALBOX_DUO_BOOT_SIZE_MIB", "ALBOX_DUO_DATA_SIZE_MIB",
-        "ALBOX_BOOT_FSUUID", "ALBOX_ROOTFS_A_FSUUID", "ALBOX_ROOTFS_B_FSUUID", "ALBOX_DATA_FSUUID",
     )}
     templates = {"single": SINGLE_WKS, "duo": DUO_WKS}
     rendered = {}
@@ -88,16 +86,14 @@ def main():
         print("%s=%s" % (name, slot_mib))
 
     duo_wks = DUO_WKS.read_text()
-    assert "rootfs-A" in duo_wks and "rootfs-B" in duo_wks
     assert duo_wks.count("--fixed-size ${ALBOX_SLOT_SIZE_MIB}M") == 2
-    assert "--label boot --active" in duo_wks and duo_wks.count("--active") == 1
-    fsuuids = [values[key] for key in ("ALBOX_BOOT_FSUUID", "ALBOX_ROOTFS_A_FSUUID",
-                                        "ALBOX_ROOTFS_B_FSUUID", "ALBOX_DATA_FSUUID")]
-    assert len(set(fsuuids)) == 4 and all("--fsuuid %s" % value in rendered["duo"] for value in fsuuids)
+    assert "--active" in duo_wks and duo_wks.count("--active") == 1
+    assert "--fsuuid" not in duo_wks
+    assert "--label data" in duo_wks and "--use-label" in duo_wks
     assert "--size ${ALBOX_DUO_BOOT_SIZE_MIB}M" in duo_wks
     assert "--size ${ALBOX_DUO_DATA_SIZE_MIB}M" in duo_wks
     assert "--no-fstab-update" in layout_class and "rootfs" in layout_class
-    print("invalid-layout rejected; boot/A/B/data identities unique")
+    print("invalid-layout rejected; slot-neutral duo wks verified")
 
     slot_bytes = int(slot_mib) * 1024 * 1024
     assert slot_bytes == 2147483648, slot_bytes
@@ -121,16 +117,12 @@ def main():
     names = {
         "single-wic": "albox-image-graphics-solovox-z8pro-single.rootfs",
         "duo-wic": "albox-image-graphics-solovox-z8pro-duo.rootfs",
-        "duo-a": variable("ALBOX_ROOTFS_PAYLOAD_A_LINK_NAME", layout_class).replace(
-            "${IMAGE_BASENAME}-${MACHINE}", "albox-image-graphics-solovox-z8pro").replace(
-            "${IMAGE_NAME_SUFFIX}", ".rootfs"),
-        "duo-b": variable("ALBOX_ROOTFS_PAYLOAD_B_LINK_NAME", layout_class).replace(
+        "duo-payload": variable("ALBOX_ROOTFS_PAYLOAD_LINK_NAME", layout_class).replace(
             "${IMAGE_BASENAME}-${MACHINE}", "albox-image-graphics-solovox-z8pro").replace(
             "${IMAGE_NAME_SUFFIX}", ".rootfs"),
     }
     assert len(set(names.values())) == len(names), names
-    assert names["duo-a"].endswith("duo-rootfs-A")
-    assert names["duo-b"].endswith("duo-rootfs-B")
+    assert names["duo-payload"].endswith("duo-rootfs")
     assert "' rootfs'" in machine and "rootfs.gz rootfs.bmap" in machine
     assert "IMAGE_LINK_NAME" not in machine
     print("distinct layout/slot basenames: %s" % ", ".join(sorted(names.values())))
@@ -144,12 +136,12 @@ def main():
     assert selector.startswith("DEFAULT bsp-A")
     assert "root=PARTUUID=abcd1234-02" in selector and "root=PARTUUID=abcd1234-03" in selector
     helper = HELPER.read_text()
-    for mode in ("check-wic", "p1", "payloads"):
+    for mode in ("check-wic", "p1", "payload"):
         assert mode in helper, mode
     assert "mkfs.ext4" in helper and "dumpe2fs" in helper and "bmaptool create" in helper
     upgrade = UPGRADE_RECIPE.read_text()
     assert 'FILES:${PN} = "${sbindir}/albox-upgrade"' in upgrade
-    for dependency in ("albox-common-writer", "util-linux-blkid", "util-linux-blockdev", "util-linux-findmnt"):
+    for dependency in ("albox-common-writer", "e2fsprogs-tune2fs", "util-linux-blkid", "util-linux-blockdev", "util-linux-findmnt"):
         assert dependency in upgrade, dependency
     common_recipe = COMMON_RECIPE.read_text()
     assert "albox-flash-stream" in common_recipe and "albox-writer-lib.sh" in common_recipe
@@ -161,7 +153,7 @@ def main():
     grow = GROW_DATA.read_text()
     assert "/etc/albox-rootfs-layout" in grow and "/etc/albox-slot-size-bytes" in grow
     assert "expected_partno=4" in grow and "expected_partno=2" in grow
-    assert "sed -i '1s|^\\([^ ]* / ext4 \\).*|" in MP_RECIPE.read_text()
+    assert "sed -i '1s|^[^ ]* |/dev/root |'" in append
     print("duo selector, shared-writer updater, grow-data preflight and MP field-1 rule present")
     return 0
 

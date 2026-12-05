@@ -66,11 +66,9 @@ build_boot_partition() {
 	boot_root=$2
 	stage=$3
 	work=$4
-	uuid=$5
-	label=$6
-	boot_mib=$7
-	slot_mib=$8
-	data_mib=$9
+	boot_mib=$5
+	slot_mib=$6
+	data_mib=$7
 
 	check_wic "$wic" "$boot_mib" "$slot_mib" "$data_mib"
 	conf="$boot_root/boot/extlinux/extlinux.conf"
@@ -93,10 +91,9 @@ build_boot_partition() {
 	image="$work/duo-boot.ext4"
 	rm -f "$image"
 	truncate -s $((boot_mib * 1048576)) "$image"
-	mkfs.ext4 -q -F -b 4096 -L "$label" -U "$uuid" -d "$stage" "$image"
+	mkfs.ext4 -q -F -b 4096 -L boot -d "$stage" "$image"
 	[ "$(stat -c %s "$image")" -eq $((boot_mib * 1048576)) ] || fail "p1 filesystem size mismatch"
-	[ "$(fs_value "$image" 'Filesystem volume name')" = "$label" ] || fail "p1 label mismatch"
-	[ "$(fs_value "$image" 'Filesystem UUID')" = "$uuid" ] || fail "p1 UUID mismatch"
+	[ -n "$(fs_value "$image" 'Filesystem UUID')" ] || fail "p1 UUID missing"
 
 	files=0
 	for file in $(cd "$stage" && find . -type f | sed 's|^\./||'); do
@@ -113,94 +110,45 @@ build_boot_partition() {
 	printf 'duo-finalize: p1=%d bytes, %d boot files, A selected\n' $((boot_mib * 1048576)) "$files"
 }
 
-build_slot_payloads() {
-	a_image=$1
+build_slot_payload() {
+	image=$1
 	deploy=$2
 	work=$3
-	a_base=$4
-	b_base=$5
-	a_link=$6
-	b_link=$7
-	a_uuid=$8
-	b_uuid=$9
-	a_label=${10}
-	b_label=${11}
-	slot_bytes=${12}
-	mp_mode=${13:-}
-	hash_helper=${14:-}
+	base=$4
+	link=$5
+	slot_bytes=$6
+	mp_mode=${7:-}
 
-	[ -f "$a_image" ] || fail "missing A payload: $a_image"
-	[ "$(stat -c %s "$a_image")" -eq "$slot_bytes" ] || fail "A payload is not ${slot_bytes} bytes"
-	[ "$(fs_value "$a_image" 'Filesystem volume name')" = "$a_label" ] || fail "A label mismatch"
-	[ "$(fs_value "$a_image" 'Filesystem UUID')" = "$a_uuid" ] || fail "A UUID mismatch"
+	[ -f "$image" ] || fail "missing duo rootfs payload: $image"
+	[ "$(stat -c %s "$image")" -eq "$slot_bytes" ] || fail "duo payload is not ${slot_bytes} bytes"
+	[ -n "$(fs_value "$image" 'Filesystem UUID')" ] || fail "duo payload UUID missing"
 
-	a_id=
-	if [ "$mp_mode" = mp ]; then
-		[ -f "$hash_helper" ] || fail "missing MP lower-ID helper: $hash_helper"
-		a_id=$(debugfs -R 'cat /etc/albox-mp-lower-id' "$a_image" 2>/dev/null)
-		printf '%s\n' "$a_id" | grep -Eq '^A-[0-9a-f]{64}$' ||
-			fail "MP A payload has no valid A-<digest> lower ID: ${a_id:-missing}"
-	fi
+	layout=$(debugfs -R 'cat /etc/albox-rootfs-layout' "$image" 2>/dev/null || true)
+	[ "$layout" = "duo" ] || fail "duo payload /etc/albox-rootfs-layout is ${layout:-missing}, expected duo"
 
-	a_copy="$work/rootfs-A.img"
-	b_copy="$work/rootfs-B.img"
-	rm -f "$a_copy" "$b_copy"
-	cp --sparse=always "$a_image" "$a_copy"
-	cp --sparse=always "$a_image" "$b_copy"
-
-	a_fstab=$(debugfs -R 'cat /etc/fstab' "$a_copy" 2>/dev/null)
-	[ -n "$a_fstab" ] || fail "A rootfs has no /etc/fstab"
-	printf '%s\n' "$a_fstab" | sed '1s|^[^ ]* |PARTUUID=abcd1234-03 |' > "$work/fstab-B"
-	printf 'rm /etc/fstab\nwrite %s /etc/fstab\n' "$work/fstab-B" > "$work/debugfs-B"
-	debugfs -w -f "$work/debugfs-B" "$b_copy" >/dev/null 2>&1 || fail "cannot rewrite B fstab"
-	tune2fs -f -L "$b_label" -U "$b_uuid" "$b_copy" >/dev/null 2>&1 || fail "cannot set B filesystem identity"
-
-	[ "$(fs_value "$b_copy" 'Filesystem volume name')" = "$b_label" ] || fail "B label mismatch"
-	[ "$(fs_value "$b_copy" 'Filesystem UUID')" = "$b_uuid" ] || fail "B UUID mismatch"
-	if [ "$(fs_value "$b_copy" 'Filesystem UUID')" = "$(fs_value "$a_copy" 'Filesystem UUID')" ]; then
-		fail "A/B UUIDs are identical"
-	fi
-	b_fstab=$(debugfs -R 'cat /etc/fstab' "$b_copy" 2>/dev/null)
-	case "$b_fstab" in
-		*abcd1234-03*) ;;
-		*) fail "B fstab does not resolve B: $b_fstab" ;;
-	esac
-	case "$b_fstab" in
-		*abcd1234-02*) fail "B fstab still points at A: $b_fstab" ;;
+	fstab=$(debugfs -R 'cat /etc/fstab' "$image" 2>/dev/null || true)
+	[ -n "$fstab" ] || fail "duo payload has no /etc/fstab"
+	printf '%s\n' "$fstab" | awk 'NR==1 { exit ($1 == "/dev/root" && $2 == "/" && $3 == "ext4") ? 0 : 1 }' ||
+		fail "duo payload fstab line 1 is not /dev/root / ext4: $fstab"
+	case "$fstab" in
+		*abcd1234-02*|*abcd1234-03*) fail "duo payload fstab still references slot PARTUUID: $fstab" ;;
 	esac
 
-	b_id=
+	lower_id=
 	if [ "$mp_mode" = mp ]; then
-		b_tree="$work/rootfs-B-tree"
-		rm -rf "$b_tree"
-		mkdir -p "$b_tree" || fail "cannot create B tree staging"
-		debugfs -R "rdump / $b_tree" "$b_copy" >/dev/null 2>&1 || fail "cannot export B tree before ID generation"
-		rm -f "$b_tree/etc/albox-mp-lower-id"
-		b_id=$(python3 "$hash_helper" "$b_tree" B) || fail "B lower-ID hash failed"
-		printf '%s\n' "$b_id" | grep -Eq '^B-[0-9a-f]{64}$' || fail "invalid generated B lower ID: ${b_id:-missing}"
-		[ "$b_id" != "$a_id" ] || fail "A/B lower IDs are identical"
-		printf '%s\n' "$b_id" > "$work/lower-id-B"
-		printf 'rm /etc/albox-mp-lower-id\nwrite %s /etc/albox-mp-lower-id\n' "$work/lower-id-B" > "$work/debugfs-id-B"
-		debugfs -w -f "$work/debugfs-id-B" "$b_copy" >/dev/null 2>&1 || fail "cannot write B lower ID"
+		lower_id=$(debugfs -R 'cat /etc/albox-mp-lower-id' "$image" 2>/dev/null || true)
+		printf '%s\n' "$lower_id" | grep -Eq '^duo-[0-9a-f]{64}$' ||
+			fail "MP duo payload has no valid duo-<digest> lower ID: ${lower_id:-missing}"
 	fi
-	e2fsck -fy "$b_copy" >/dev/null 2>&1 || fail "B filesystem check failed"
 
-	for slot in A B; do
-		if [ "$slot" = A ]; then
-			source=$a_copy
-			base=$a_base
-			link=$a_link
-		else
-			source=$b_copy
-			base=$b_base
-			link=$b_link
-		fi
-		rm -f "$deploy/$base.rootfs.gz" "$deploy/$base.rootfs.bmap"
-		gzip -f -9 -n -c --rsyncable "$source" > "$deploy/$base.rootfs.gz"
-		bmaptool create -o "$deploy/$base.rootfs.bmap" "$source"
-		ln -sfn "$base.rootfs.gz" "$deploy/$link.rootfs.gz"
-		ln -sfn "$base.rootfs.bmap" "$deploy/$link.rootfs.bmap"
-		python3 - "$deploy/$base.rootfs.bmap" "$slot_bytes" <<'PY'
+	e2fsck -fn "$image" >/dev/null 2>&1 || fail "duo payload filesystem check failed"
+
+	rm -f "$deploy/$base.rootfs.gz" "$deploy/$base.rootfs.bmap"
+	gzip -f -9 -n -c --rsyncable "$image" > "$deploy/$base.rootfs.gz"
+	bmaptool create -o "$deploy/$base.rootfs.bmap" "$image"
+	ln -sfn "$base.rootfs.gz" "$deploy/$link.rootfs.gz"
+	ln -sfn "$base.rootfs.bmap" "$deploy/$link.rootfs.bmap"
+	python3 - "$deploy/$base.rootfs.bmap" "$slot_bytes" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 
@@ -216,16 +164,10 @@ if int(root.findtext("BlockSize")) != 4096:
 if int(root.findtext("BlocksCount")) != expected // 4096:
     raise SystemExit("duo-finalize: %s BlocksCount mismatch" % bmap)
 PY
-	done
 	if [ "$mp_mode" = mp ]; then
-		final_a=$(debugfs -R 'cat /etc/albox-mp-lower-id' "$a_copy" 2>/dev/null)
-		final_b=$(debugfs -R 'cat /etc/albox-mp-lower-id' "$b_copy" 2>/dev/null)
-		[ "$final_a" = "$a_id" ] || fail "final A lower ID changed"
-		[ "$final_b" = "$b_id" ] || fail "final B lower ID changed"
-		[ "$final_a" != "$final_b" ] || fail "final A/B lower IDs are identical"
-		printf 'duo-finalize: MP lower IDs A=%s B=%s\n' "$final_a" "$final_b"
+		printf 'duo-finalize: MP lower ID=%s\n' "$lower_id"
 	fi
-	printf 'duo-finalize: A/B payloads %d bytes, bmap+gzip pairs deployed\n' "$slot_bytes"
+	printf 'duo-finalize: slot-neutral payload %d bytes, bmap+gzip pair deployed\n' "$slot_bytes"
 }
 
 case ${1:-} in
@@ -233,12 +175,12 @@ case ${1:-} in
 		check_wic "$2" "$3" "$4" "$5"
 		;;
 	p1)
-		build_boot_partition "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}"
+		build_boot_partition "$2" "$3" "$4" "$5" "$6" "$7" "$8"
 		;;
-	payloads)
-		build_slot_payloads "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" "${14:-}" "${15:-}"
+	payload)
+		build_slot_payload "$2" "$3" "$4" "$5" "$6" "$7" "${8:-}"
 		;;
 	*)
-		fail "usage: $0 check-wic|p1|payloads ..."
+		fail "usage: $0 check-wic|p1|payload ..."
 		;;
 esac

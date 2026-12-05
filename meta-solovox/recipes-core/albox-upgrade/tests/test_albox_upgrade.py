@@ -12,7 +12,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[4]
 FILES = ROOT / "meta-solovox/recipes-core/albox-upgrade/files"
 COMMON = ROOT / "meta-solovox/recipes-core/albox-common-writer/files"
-UPGRADE = FILES / "albox-upgrade"
+UPGRADE = pathlib.Path(os.environ.get("ALBOX_UPGRADE_UNDER_TEST", str(FILES / "albox-upgrade")))
 LIB = COMMON / "albox-writer-lib.sh"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T586-upgrade")
 
@@ -110,6 +110,12 @@ for arg in "$@"; do
   esac
 done
 case "$*" in
+  *TYPE*)
+    case "$target" in
+      mmcblk0p1|mmcblk0p2|mmcblk0p3) printf 'ext4\\n' ;;
+      mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf 'ext4\\n' ;;
+    esac
+    ;;
   *PARTUUID*)
     case "$target" in
       mmcblk0p1) printf '%s\\n' abcd1234-01 ;;
@@ -119,22 +125,52 @@ case "$*" in
     esac
     ;;
   *LABEL*)
-    case "$target" in
-      mmcblk0p1) printf '%s\\n' boot ;;
-      mmcblk0p2) printf '%s\\n' rootfs-A ;;
-      mmcblk0p3) printf '%s\\n' "${T586_P3_LABEL:-rootfs-B}" ;;
-      mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "${T586_P4_LABEL:-data}" ;;
-    esac
+    if [ -n "${T586_STATE_DIR:-}" ] && [ -f "$T586_STATE_DIR/$target.label" ]; then
+      cat "$T586_STATE_DIR/$target.label"
+    else
+      case "$target" in
+        mmcblk0p1) printf '%s\\n' boot ;;
+        mmcblk0p2) printf '%s\\n' rootfs-A ;;
+        mmcblk0p3) printf '%s\\n' "${T586_P3_LABEL:-rootfs-B}" ;;
+        mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "${T586_P4_LABEL:-data}" ;;
+      esac
+    fi
     ;;
   *UUID*)
-    case "$target" in
-      mmcblk0p1) printf '%s\\n' "$T586_BOOT_UUID" ;;
-      mmcblk0p2) printf '%s\\n' "$T586_A_UUID" ;;
-      mmcblk0p3) printf '%s\\n' "${T586_P3_UUID:-$T586_B_UUID}" ;;
-      mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "${T586_P4_UUID:-$T586_DATA_UUID}" ;;
-    esac
+    if [ -n "${T586_STATE_DIR:-}" ] && [ -f "$T586_STATE_DIR/$target.uuid" ]; then
+      cat "$T586_STATE_DIR/$target.uuid"
+    else
+      case "$target" in
+        mmcblk0p1) printf '%s\\n' "$T586_BOOT_UUID" ;;
+        mmcblk0p2) printf '%s\\n' "$T586_A_UUID" ;;
+        mmcblk0p3) printf '%s\\n' "${T586_P3_UUID-$T586_B_UUID}" ;;
+        mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "${T586_P4_UUID:-$T586_DATA_UUID}" ;;
+      esac
+    fi
     ;;
 esac
+exit 0
+""",
+    "tune2fs": """#!/bin/sh
+[ -z "${T586_TRACE:-}" ] || printf 'tune2fs %s\\n' "$*" >> "$T586_TRACE"
+if [ -n "${T586_STATE_DIR:-}" ]; then
+  mkdir -p "$T586_STATE_DIR"
+  label=; uuid=; dev=
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -L) label=$2; shift 2 ;;
+      -U) uuid=$2; shift 2 ;;
+      -f) shift ;;
+      *) dev=${1##*/}; shift ;;
+    esac
+  done
+  [ -z "$label" ] || printf '%s\\n' "$label" > "$T586_STATE_DIR/$dev.label"
+  if [ "$uuid" = random ]; then
+    printf 'r0000000-0000-4000-8000-000000000001\\n' > "$T586_STATE_DIR/$dev.uuid"
+  elif [ -n "$uuid" ]; then
+    printf '%s\\n' "$uuid" > "$T586_STATE_DIR/$dev.uuid"
+  fi
+fi
 exit 0
 """,
     "blockdev": """#!/bin/sh
@@ -291,6 +327,7 @@ exit 0
 }
 
 WRITER_PY = """#!/usr/bin/env python3
+import os
 import pathlib
 import sys
 
@@ -305,6 +342,13 @@ with open(target, "r+b") as disk:
         disk.seek(first * 4096)
         disk.write(data if mode != "verify" or first != 8192 else b"WRONG-BLOCK" + bytes(4096 - 11))
         written += 4096
+state_dir = os.environ.get("T586_STATE_DIR")
+if state_dir and mode != "verify":
+    sd = pathlib.Path(state_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    dev = pathlib.Path(target).name
+    (sd / (dev + ".uuid")).write_text("p0000000-0000-4000-8000-000000000001\\n")
+    (sd / (dev + ".label")).write_text("rootfs-duo\\n")
 pathlib.Path(bytes_path).write_text("%%d\\n" %% %d)
 pathlib.Path(mapped_path).write_text("%%d\\n" %% written)
 """
@@ -475,7 +519,7 @@ class UpgradeTest(unittest.TestCase):
         if options.get("overlay"):
             lower.mkdir(parents=True, exist_ok=True)
             (lower / "etc").mkdir(parents=True, exist_ok=True)
-            lower_id = options.get("lower_id", active + "-" + ("a" if active == "A" else "b") * 64)
+            lower_id = options.get("lower_id", "duo-" + "a" * 64)
             if not options.get("lower_id_missing"):
                 if options.get("lower_id_symlink"):
                     outside = case / "outside-lower-id"
@@ -518,8 +562,10 @@ class UpgradeTest(unittest.TestCase):
         write(case / "p1/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % active)
         write(case / "inactive/etc/albox-rootfs-layout", options.get("inactive_layout", "duo") + "\n")
         write(case / "inactive/etc/albox-build", options.get("inactive_stamp", STAMP) + "\n")
-        fstab = options.get("inactive_fstab", "PARTUUID=abcd1234-0%s / ext4 ro,noatime 0 1\n" % ("3" if inactive_slot == "B" else "2"))
+        fstab = options.get("inactive_fstab", "/dev/root / ext4 ro,noatime 0 1\n")
         write(case / "inactive/etc/fstab", fstab)
+        if options.get("overlay"):
+            write(case / "inactive/etc/albox-mp-lower-id", options.get("inactive_lower_id", "duo-" + "a" * 64) + "\n")
         write(case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive_slot)
         write(case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive_slot)
 
@@ -765,8 +811,7 @@ class UpgradeTest(unittest.TestCase):
     def test_preflight_refusals_leave_active_selector_and_data_byte_identical(self):
         scenarios = (
             ("wrong-layout", {"root_layout": "single"}, "layout stamp is not duo"),
-            ("single-url", {"url": URL_SINGLE}, "non-duo URL"),
-            ("wrong-slot", {"url": URL_A}, "does not match inactive slot"),
+            ("unsafe-url", {"url": "http://127.0.0.1:8080/../evil.rootfs.gz"}, "unsafe HTTP URL"),
             ("duplicate-cid", {"duplicate_cid": 1}, "CID .* matched 2 mmc disks"),
             ("target-mounted", {"mounts": ["@ALBOX_DEV@/mmcblk0p3 /mnt/check ext4 ro 0 0"]}, "inactive slot is mounted"),
             ("alias-mounted", {"mounts": ["PARTUUID=abcd1234-03 /mnt/check ext4 ro 0 0"]}, "inactive slot is mounted"),
@@ -775,8 +820,6 @@ class UpgradeTest(unittest.TestCase):
             ("legacy-p1-128", {"p1_size": 128 * 1024 * 1024},
              r"boot partition size mismatch: .*actual=134217728 expected=536870912 .*full bmaptool reflash"),
             ("slot-size", {"p3_size": SLOT_BYTES - 4096}, "size mismatch"),
-            ("slot-uuid", {"p3_uuid": "11111111-2222-4333-8444-555555555555"}, "UUID mismatch"),
-            ("slot-label", {"p3_label": "data"}, "LABEL mismatch"),
         )
         for name, options, message in scenarios:
             with self.subTest(name=name):
@@ -800,7 +843,7 @@ class UpgradeTest(unittest.TestCase):
             ("stage-copy", {"fail_stage_cp": 1}),
             ("preselect-sync", {"fail_sync_call": 4}),
             ("preselect-rename", {"fail_selector_mv": 1}),
-            ("post-write-stamp", {"inactive_stamp": "19990101000000"}),
+            ("post-write-stamp", {"inactive_stamp": "bad-stamp"}),
             ("post-write-layout", {"inactive_layout": "single"}),
             ("post-write-fstab", {"inactive_fstab": "PARTUUID=abcd1234-02 / ext4 ro 0 1\n"}),
         )
@@ -905,7 +948,6 @@ class UpgradeTest(unittest.TestCase):
             ("undersize", {"data_sectors": DATA_MIN_SECTORS - 1, "data_size": DATA_BYTES - 512}, "size too small"),
             ("overrun", {"data_sectors": overrun_sectors, "data_size": overrun_sectors * 512}, "data partition exceeds disk"),
             ("p3-overlap", {"p3_sectors": DATA_START_SECTOR - P3_START_SECTOR + 1}, "data partition overlaps rootfs-B"),
-            ("wrong-label", {"p4_label": "not-data"}, "LABEL mismatch"),
             ("missing-p4", {"missing_data": 1}, "cannot read size"),
         )
         for name, options, message in scenarios:
@@ -982,8 +1024,8 @@ class UpgradeTest(unittest.TestCase):
             ("selector", {"cmdline_partuuid": "abcd1234-03"}, "root selector PARTUUID does not match MP lower"),
             ("missing-id", {"lower_id_missing": True}, "MP lower ID is missing or not a regular file"),
             ("symlinked-id", {"lower_id_symlink": True}, "MP lower ID is missing or not a regular file"),
-            ("stale-id", {"lower_id": "B-" + "c" * 64}, "MP lower ID does not match slot A"),
-            ("short-id", {"lower_id": "A-" + "a" * 63}, "MP lower ID does not match slot A"),
+            ("stale-id", {"lower_id": "B-" + "c" * 64}, "MP lower ID is not slot-neutral duo-<digest>"),
+            ("short-id", {"lower_id": "A-" + "a" * 63}, "MP lower ID is not slot-neutral duo-<digest>"),
             ("duplicate-cid", {"duplicate_cid": True}, "CID .* matched 2 mmc disks"),
         )
         overrun_sectors = GROWN_DISK_SECTORS - DATA_START_SECTOR + 8
@@ -1021,6 +1063,70 @@ class UpgradeTest(unittest.TestCase):
         self.assertNotIn("writer ", "\n".join(self.trace(fixture)))
         self.assertEqual(self.state(fixture), before)
         print("PASS overlay A->B/B->A grown p4 --test; wrong lower and bad p4 refuse before write")
+
+
+    def test_slot_neutral_same_arbitrary_url_a_to_b_and_b_to_a(self):
+        same_url = "http://127.0.0.1:8080/solovox/this-is-a-good-file-A.rootfs.gz"
+        for active in ("A", "B"):
+            for overlay in (False, True):
+                fixture = self.make_case(
+                    "slot-neutral-%s-%s" % (active, "mp" if overlay else "plain"),
+                    active=active, overlay=overlay, url=same_url)
+                state_dir = fixture["path"] / "blkid-state"
+                fixture["env"]["T586_STATE_DIR"] = str(state_dir)
+                inactive = "B" if active == "A" else "A"
+                inactive_dev = "mmcblk0p3" if inactive == "B" else "mmcblk0p2"
+                expected_label = "rootfs-" + inactive
+                expected_uuid = B_UUID if inactive == "B" else A_UUID
+                before_uuid = subprocess.check_output(
+                    ["blkid", "-p", "-s", "UUID", "-o", "value", inactive_dev],
+                    env=fixture["env"], text=True).strip()
+                before_label = subprocess.check_output(
+                    ["blkid", "-p", "-s", "LABEL", "-o", "value", inactive_dev],
+                    env=fixture["env"], text=True).strip()
+                self.assertEqual(before_uuid, expected_uuid)
+                self.assertEqual(before_label, expected_label)
+                self.assertNotEqual(before_uuid, "p0000000-0000-4000-8000-000000000001")
+                self.assertNotEqual(before_label, "rootfs-duo")
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, inactive), output)
+                self.assertNotIn("generating random UUID", output)
+                after_uuid = subprocess.check_output(
+                    ["blkid", "-p", "-s", "UUID", "-o", "value", inactive_dev],
+                    env=fixture["env"], text=True).strip()
+                after_label = subprocess.check_output(
+                    ["blkid", "-p", "-s", "LABEL", "-o", "value", inactive_dev],
+                    env=fixture["env"], text=True).strip()
+                self.assertEqual(after_uuid, before_uuid)
+                self.assertEqual(after_label, before_label)
+        fallback = self.make_case("slot-neutral-fallback", active="A", url=same_url)
+        fallback["env"]["T586_P3_UUID"] = ""
+        fallback["env"]["T586_STATE_DIR"] = str(fallback["path"] / "blkid-state")
+        fb_result = self.run_upgrade(fallback)
+        fb_output = self.output(fb_result)
+        self.assertEqual(fb_result.returncode, 0, fb_output)
+        self.assertIn("generating random UUID", fb_output)
+        fb_uuid = subprocess.check_output(
+            ["blkid", "-p", "-s", "UUID", "-o", "value", "mmcblk0p3"],
+            env=fallback["env"], text=True).strip()
+        fb_label = subprocess.check_output(
+            ["blkid", "-p", "-s", "LABEL", "-o", "value", "mmcblk0p3"],
+            env=fallback["env"], text=True).strip()
+        self.assertEqual(fb_uuid, "r0000000-0000-4000-8000-000000000001")
+        self.assertEqual(fb_label, "rootfs-B")
+        for name, overrides, expected in (
+            ("non-duo-layout", {"inactive_layout": "single"}, "inactive layout stamp is not duo"),
+            ("bad-build-stamp", {"inactive_stamp": "bad-stamp"}, "inactive /etc/albox-build is missing or invalid"),
+            ("slot-pinned-fstab", {"inactive_fstab": "PARTUUID=abcd1234-02 / ext4 ro 0 1\n"}, "inactive fstab line 1 is not /dev/root / ext4"),
+            ("bad-mp-lower-id", {"overlay": True, "inactive_lower_id": "A-" + "a" * 64}, "inactive MP lower ID is not slot-neutral"),
+        ):
+            fixture = self.make_case("slot-neutral-refuse-" + name, active="A", url=same_url, **overrides)
+            result = self.run_upgrade(fixture)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected, self.output(result))
+        print("PASS slot-neutral duo upgrade: same arbitrary-name URL A->B and B->A, inactive UUID/label preserved, content checks enforced")
 
 
 if __name__ == "__main__":

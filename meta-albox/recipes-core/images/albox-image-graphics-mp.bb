@@ -12,7 +12,7 @@ PACKAGE_FEED_URIS = "${ALBOX_MP_APP_FEED_URI}"
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 ALBOX_MP_SOURCE_DIR := "${THISDIR}/files"
-ALBOX_MP_ID_SLOT = "${@'A' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo' else 'single'}"
+ALBOX_MP_ID_SLOT = "${@'duo' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo' else 'single'}"
 SRC_URI:append = " file://albox-root-mount-policy file://albox-mp-lower-id.py file://albox-mp-reset file://albox-mp-opkg"
 
 # T631: intentional default root password (1234), to be replaced by a generated one later

@@ -14,4 +14,4 @@ do_install() {
 }
 
 FILES:${PN} = "${sbindir}/albox-upgrade"
-RDEPENDS:${PN} += "albox-common-writer util-linux-blkid util-linux-blockdev util-linux-findmnt"
+RDEPENDS:${PN} += "albox-common-writer e2fsprogs-tune2fs util-linux-blkid util-linux-blockdev util-linux-findmnt"

@@ -171,7 +171,7 @@ def check_boot_partition():
     work = SCRATCH / "boot-work"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    helper("p1", wic, boot, work / "stage", work, BOOT_UUID, "boot", BOOT_MIB, SLOT_MIB, DATA_MIB)
+    helper("p1", wic, boot, work / "stage", work, BOOT_MIB, SLOT_MIB, DATA_MIB)
     assert mbr_entries(wic) == ("abcd1234", [
         (128, 131, START_P1, BOOT_MIB * 2048),
         (0, 131, START_P2, SLOT_MIB * 2048),
@@ -180,8 +180,7 @@ def check_boot_partition():
     ])
     copy = work / "p1-copy.ext4"
     container("dd if=%s of=%s bs=1M skip=1 count=%d status=none" % (wic, copy, BOOT_MIB))
-    assert ext4_value(copy, "Filesystem volume name") == "boot"
-    assert ext4_value(copy, "Filesystem UUID") == BOOT_UUID
+    assert ext4_value(copy, "Filesystem UUID") != ""
     assert ext4_cat(copy, "extlinux/extlinux.conf").startswith("DEFAULT bsp-A\n")
     assert "root=PARTUUID=abcd1234-02" in ext4_cat(copy, "extlinux/extlinux.conf")
     assert "root=PARTUUID=abcd1234-03" in ext4_cat(copy, "extlinux/extlinux.conf")
@@ -198,19 +197,19 @@ def check_slot_payloads(mp=False):
     (source / "etc").mkdir(parents=True)
     shutil.copytree(SCRATCH / "boot-source/boot", source / "boot", dirs_exist_ok=True)
     (source / "etc/fstab").write_text(
-        "PARTUUID=abcd1234-02 / ext4 noatime,errors=remount-ro 0 1\n"
+        "/dev/root / ext4 noatime,errors=remount-ro 0 1\n"
         "LABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n")
     (source / "etc/albox-rootfs-layout").write_text("duo\n")
     (source / "etc/albox-slot-size-bytes").write_text("%d\n" % SLOT_BYTES)
-    (source / "etc/albox-slot-marker").write_text("slot-A\n")
+    (source / "etc/albox-slot-marker").write_text("slot-neutral\n")
     if mp:
-        a_id = subprocess.check_output(
-            [sys.executable, str(MP_ID_HELPER), str(source), "A"], text=True).strip()
-        assert re.fullmatch(r"A-[0-9a-f]{64}", a_id), a_id
-        (source / "etc/albox-mp-lower-id").write_text(a_id + "\n")
-    a_image = SCRATCH / "rootfs-A.img"
-    ext4_file(a_image, SLOT_BYTES, "rootfs-A", A_UUID, source)
-    a_hash = sha256(a_image)
+        duo_id = subprocess.check_output(
+            [sys.executable, str(MP_ID_HELPER), str(source), "duo"], text=True).strip()
+        assert re.fullmatch(r"duo-[0-9a-f]{64}", duo_id), duo_id
+        (source / "etc/albox-mp-lower-id").write_text(duo_id + "\n")
+    duo_image = SCRATCH / "rootfs-A.img"
+    ext4_file(duo_image, SLOT_BYTES, "rootfs", A_UUID, source)
+    duo_hash = sha256(duo_image)
 
     deploy = SCRATCH / "deploy"
     shutil.rmtree(deploy, ignore_errors=True)
@@ -218,52 +217,39 @@ def check_slot_payloads(mp=False):
     work = SCRATCH / "payload-work"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    a_base = "albox-image-graphics-solovox-z8pro-duo-rootfs-A-20261202000000"
-    b_base = "albox-image-graphics-solovox-z8pro-duo-rootfs-B-20261202000000"
-    a_link = "albox-image-graphics-solovox-z8pro-duo-rootfs-A"
-    b_link = "albox-image-graphics-solovox-z8pro-duo-rootfs-B"
-    helper("payloads", a_image, deploy, work, a_base, b_base, a_link, b_link,
-           A_UUID, B_UUID, "rootfs-A", "rootfs-B", SLOT_BYTES,
-           "mp" if mp else "", MP_ID_HELPER if mp else "", bmaptool=True)
+    base = "albox-image-graphics-solovox-z8pro-duo-rootfs-20261202000000"
+    link_name = "albox-image-graphics-solovox-z8pro-duo-rootfs"
+    helper("payload", duo_image, deploy, work, base, link_name,
+           SLOT_BYTES, "mp" if mp else "", bmaptool=True)
 
-    assert sha256(a_image) == a_hash, "A slice was mutated"
-    b_image = work / "rootfs-B.img"
-    assert ext4_value(b_image, "Filesystem volume name") == "rootfs-B"
-    assert ext4_value(b_image, "Filesystem UUID") == B_UUID
-    assert "abcd1234-02" not in ext4_cat(b_image, "etc/fstab")
-    assert "PARTUUID=abcd1234-03 / ext4" in ext4_cat(b_image, "etc/fstab")
-    assert "LABEL=data /mnt/data" in ext4_cat(b_image, "etc/fstab")
-    assert "PARTUUID=abcd1234-02 / ext4" in ext4_cat(a_image, "etc/fstab")
-    assert ext4_cat(b_image, "etc/albox-slot-marker") == "slot-A\n"
-    for name in ("boot/extlinux/extlinux.conf", "boot/boot-extra.txt"):
-        assert ext4_cat(a_image, name) == ext4_cat(b_image, name), name
+    assert sha256(duo_image) == duo_hash, "duo slice was mutated"
+    assert ext4_value(duo_image, "Filesystem UUID") != ""
+    assert "abcd1234-02" not in ext4_cat(duo_image, "etc/fstab")
+    assert "abcd1234-03" not in ext4_cat(duo_image, "etc/fstab")
+    assert "/dev/root / ext4" in ext4_cat(duo_image, "etc/fstab")
+    assert "LABEL=data /mnt/data" in ext4_cat(duo_image, "etc/fstab")
 
-    for slot, base in (("A", a_base), ("B", b_base)):
-        packed = deploy / (base + ".rootfs.gz")
-        bmap = deploy / (base + ".rootfs.bmap")
-        assert packed.exists() and bmap.exists()
-        assert bmap_value(bmap, "ImageSize") == SLOT_BYTES
-        assert bmap_value(bmap, "BlockSize") == 4096
-        assert bmap_value(bmap, "BlocksCount") == SLOT_BYTES // 4096
-        assert bmap_value(bmap, "MappedBlocksCount") >= 8
-        target = deploy / (base + ".copied")
-        subprocess.run(["bmaptool", "-q", "copy", "--bmap", str(bmap), str(packed), str(target)],
-                       check=True)
-        assert target.stat().st_size == SLOT_BYTES
-        assert sha256(target) == sha256(a_image if slot == "A" else b_image), slot
-    link = deploy / (a_link + ".rootfs.gz")
-    assert link.is_symlink() and link.resolve().name == a_base + ".rootfs.gz"
-    assert sha256(deploy / (a_base + ".rootfs.gz")) != sha256(deploy / (b_base + ".rootfs.gz"))
+    packed = deploy / (base + ".rootfs.gz")
+    bmap = deploy / (base + ".rootfs.bmap")
+    assert packed.exists() and bmap.exists()
+    assert bmap_value(bmap, "ImageSize") == SLOT_BYTES
+    assert bmap_value(bmap, "BlockSize") == 4096
+    assert bmap_value(bmap, "BlocksCount") == SLOT_BYTES // 4096
+    assert bmap_value(bmap, "MappedBlocksCount") >= 8
+    target = deploy / (base + ".copied")
+    subprocess.run(["bmaptool", "-q", "copy", "--bmap", str(bmap), str(packed), str(target)],
+                   check=True)
+    assert target.stat().st_size == SLOT_BYTES
+    assert sha256(target) == duo_hash
+    link = deploy / (link_name + ".rootfs.gz")
+    assert link.is_symlink() and link.resolve().name == base + ".rootfs.gz"
     if mp:
-        final_a = ext4_cat(a_image, "etc/albox-mp-lower-id").strip()
-        final_b = ext4_cat(b_image, "etc/albox-mp-lower-id").strip()
-        assert final_a == a_id and re.fullmatch(r"A-[0-9a-f]{64}", final_a), final_a
-        assert re.fullmatch(r"B-[0-9a-f]{64}", final_b), final_b
-        assert final_a != final_b
-        print("PASS A/B lower IDs: slot-unique B ID after fstab/UUID edits; A payload untouched; non-MP unchanged")
+        final_id = ext4_cat(duo_image, "etc/albox-mp-lower-id").strip()
+        assert final_id == duo_id and re.fullmatch(r"duo-[0-9a-f]{64}", final_id), final_id
+        print("PASS duo payload: 2147483648-byte bmap, bmaptool copy match, auto UUID, /dev/root fstab, duo lower ID")
     else:
-        assert ext4_cat(b_image, "etc/albox-mp-lower-id") == ""
-    print("PASS A/B payloads: 2147483648-byte bmaps, bmaptool copy match, B fstab and boot bytes")
+        assert ext4_cat(duo_image, "etc/albox-mp-lower-id") == ""
+        print("PASS duo payload: 2147483648-byte bmap, bmaptool copy match, auto UUID, /dev/root fstab")
 
 
 def grow_case(name, layout="duo", missing_p3=False):
@@ -480,18 +466,17 @@ def check_mp_fixture_rejection():
     work = SCRATCH / "payload-reject"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    args = [str(HELPER), "payloads", str(a_image), str(deploy), str(work),
-            "reject-A", "reject-B", "reject-A", "reject-B", A_UUID, B_UUID,
-            "rootfs-A", "rootfs-B", str(SLOT_BYTES), "mp", str(MP_ID_HELPER)]
+    args = [str(HELPER), "payload", str(a_image), str(deploy), str(work),
+            "reject-duo", "reject-duo", str(SLOT_BYTES), "mp"]
     quoted = " ".join("'" + str(arg).replace("'", "'\\''") + "'" for arg in args)
     result = subprocess.run([str(DOCKER), "sh", "-c", "sh " + quoted],
                             text=True, capture_output=True)
-    assert result.returncode != 0 and "no valid A-<digest> lower ID" in result.stderr, result
+    assert result.returncode != 0 and "no valid duo-<digest> lower ID" in result.stderr, result
     container("printf 'bad\\n' > %s/id-bad; printf 'rm /etc/albox-mp-lower-id\\nwrite %s/id-bad /etc/albox-mp-lower-id\\n' > %s/debugfs-bad; debugfs -w -f %s/debugfs-bad %s >/dev/null 2>&1" %
               (work, work, work, work, a_image))
     result = subprocess.run([str(DOCKER), "sh", "-c", "sh " + quoted],
                             text=True, capture_output=True)
-    assert result.returncode != 0 and "no valid A-<digest> lower ID" in result.stderr, result
+    assert result.returncode != 0 and "no valid duo-<digest> lower ID" in result.stderr, result
     print("PASS MP finalizer rejects a missing or malformed A lower ID before publishing")
 
 

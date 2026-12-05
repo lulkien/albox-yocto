@@ -260,7 +260,7 @@ class TargetUpgradeTest(unittest.TestCase):
             (case / "active/etc/albox-build", STAMP + "\n"),
             (case / "inactive/etc/albox-rootfs-layout", "duo\n"),
             (case / "inactive/etc/albox-build", STAMP + "\n"),
-            (case / "inactive/etc/fstab", "PARTUUID=abcd1234-0%s / ext4 ro 0 1\n" % inactive_part),
+            (case / "inactive/etc/fstab", "/dev/root / ext4 ro 0 1\n"),
             (case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive),
             (case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive),
             (case / "p1/extlinux/extlinux.conf", selector_text(active, options.get("staged_active", False))),
@@ -274,8 +274,9 @@ class TargetUpgradeTest(unittest.TestCase):
         if options.get("overlay"):
             lower.mkdir(parents=True, exist_ok=True)
             (lower / "etc").mkdir(parents=True, exist_ok=True)
-            lower_id = options.get("lower_id", active + "-" + ("a" if active == "A" else "b") * 64)
+            lower_id = options.get("lower_id", "duo-" + "a" * 64)
             write(lower / "etc/albox-mp-lower-id", lower_id + "\n")
+            write(case / "inactive/etc/albox-mp-lower-id", options.get("inactive_lower_id", "duo-" + "a" * 64) + "\n")
             write(case / "proc/cmdline", "root=PARTUUID=abcd1234-0%s rw console=ttyS0,115200\n" % root_part)
             lower_opts = options.get("lower_opts", "ro,noload,relatime")
             super_opts = options.get("lower_super_opts", "ro,data=ordered")
@@ -347,6 +348,8 @@ for arg in "$@"; do
   case "$arg" in *mmcblk*p[1-4]) target=${arg##*/} ;; esac
 done
 case "$key:$target" in
+  TYPE:mmcblk0p1|TYPE:mmcblk0p2|TYPE:mmcblk0p3) printf 'ext4\\n' ;;
+  TYPE:mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf 'ext4\\n' ;;
   PARTUUID:mmcblk0p1) printf 'abcd1234-01\\n' ;;
   PARTUUID:mmcblk0p2) printf 'abcd1234-02\\n' ;;
   PARTUUID:mmcblk0p3) printf 'abcd1234-03\\n' ;;
@@ -360,6 +363,10 @@ case "$key:$target" in
   UUID:mmcblk0p3) printf '%s\\n' "$T586_B_UUID" ;;
   UUID:mmcblk0p4) [ "${T586_MISSING_P4:-0}" = 1 ] || printf '%s\\n' "$T586_DATA_UUID" ;;
 esac
+exit 0
+""",
+            "tune2fs": """#!/bin/sh
+printf 'tune2fs %s\\n' "$*" >> "$ALBOX_TRACE"
 exit 0
 """,
             "blockdev": """#!/bin/sh
@@ -542,8 +549,7 @@ exec %s -L %s %s mv "$@"
 
     def test_target_busybox_rejects_wrong_layout_payload_and_slot(self):
         scenarios = (
-            ("wrong-layout", {"url": self.urls["single"]}, "non-duo URL"),
-            ("wrong-slot", {"url": self.urls["A"]}, "does not match inactive slot"),
+            ("unsafe-url", {"url": "http://127.0.0.1:8080/../evil.rootfs.gz"}, "unsafe HTTP URL"),
             ("legacy-p1-128", {"boot_size": 128 * 1024 * 1024}, "full bmaptool reflash"),
         )
         for name, options, message in scenarios:
@@ -689,7 +695,6 @@ exec %s -L %s %s mv "$@"
             ("undersize", {"data_sectors": DATA_MIN_SECTORS - 1, "data_size": DATA_BYTES - 512}, "size too small"),
             ("overrun", {"data_sectors": overrun_sectors, "data_size": overrun_sectors * 512}, "data partition exceeds disk"),
             ("p3-overlap", {"p3_sectors": DATA_START_SECTOR - P3_START_SECTOR + 1}, "data partition overlaps rootfs-B"),
-            ("wrong-label", {"p4_label": "not-data"}, "LABEL mismatch"),
             ("missing-p4", {"missing_data": 1}, "cannot read size"),
         )
         for name, options, message in scenarios:
@@ -806,7 +811,7 @@ exec %s -L %s %s mv "$@"
              "MP overlay root is not bound to the verified lower mount"),
             ("root-lower-foreign-device", {"root_lowerdir": "/unrelated", "foreign_lower_mount": True},
              "MP overlay root is not bound to the verified lower mount"),
-            ("lower-id", {"lower_id": "B-" + "c" * 64}, "MP lower ID does not match slot A"),
+            ("lower-id", {"lower_id": "B-" + "c" * 64}, "MP lower ID is not slot-neutral duo-<digest>"),
             ("data-start", {"data_start": DATA_START_SECTOR + 512}, "data start mismatch"),
             ("data-size", {"data_sectors": DATA_MIN_SECTORS - 1, "data_size": DATA_BYTES - 512}, "size too small"),
             ("data-overrun", {"data_sectors": overrun_sectors, "data_size": overrun_sectors * 512},

@@ -270,8 +270,8 @@ verify_slot() {
 	target=$1
 	ranges=$2
 	work=$3
-	expected_label=${4:-rootfs}
-	expected_uuid=${5:-$WRITER_UUID}
+	expected_label=${4-rootfs}
+	expected_uuid=${5-$WRITER_UUID}
 	: > "$work/write.detail"
 	while read -r first last chksum; do
 		[ -n "${first:-}" ] || continue
@@ -285,6 +285,14 @@ verify_slot() {
 			return 1
 		fi
 	done < "$ranges"
+	if [ -z "$expected_label" ] && [ -z "$expected_uuid" ]; then
+		fstype=$(blkid -p -s TYPE -o value "$target" 2>/dev/null) || fstype=
+		if [ "$fstype" != ext4 ]; then
+			writer_step filesystem "$work" "type=${fstype:-none} expected_type=ext4"
+			return 1
+		fi
+		return 0
+	fi
 	label=$(blkid -p -s LABEL -o value "$target" 2>/dev/null) || label=
 	uuid=$(blkid -p -s UUID -o value "$target" 2>/dev/null | tr 'A-Z' 'a-z') || uuid=
 	if [ "$label" != "$expected_label" ] || [ "$uuid" != "$expected_uuid" ]; then
