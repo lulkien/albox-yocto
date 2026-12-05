@@ -222,6 +222,29 @@ Rows: T-numbers in the board.
   through the sandboxed qemu path.
 - **Do not guess a boot is clean.** The manager cannot see the serial console;
   ask the human to read the first lines of console output after each flash.
+- **Guard every bmap flash with the actual block device.** Check `lsblk` with the
+  card inserted to identify its device, then run
+  `test -b /dev/<disk> && sudo bmaptool copy --bmap <image>.wic.bmap <image>.wic /dev/<disk>`;
+  never write to `nvme0n1`. A typo or non-block target can make `bmaptool`
+  silently create a regular file in `/dev`, finish in a fraction of a second,
+  and leave the board on its old image. After flashing, verify `/etc/albox-build`
+  on the board. If `ls -l /dev/sd*` shows a disk-named entry beginning with `-`,
+  it is a regular file and should be removed.
+- **Inspect the deploy WIC before asking anyone to flash it.** Use `debugfs` to
+  stat files that must be present or absent and read `/etc/albox-build` from the
+  WIC root filesystem, so the requested flash is tied to the intended build.
+- **Treat `git diff --check` reports in patch files carefully.** Space-before-tab
+  on unified-diff context lines in `.patch` or patch-like files can be a false
+  positive because the leading space is part of the patch format.
+- **Write image metadata during rootfs postprocessing.** Writing a file inside
+  `do_image` can change a task input while BitBake reparses and cause basehash-
+  change errors; generate such files in rootfs postprocessing instead.
+- **Do not run the existing privileged QEMU/loop harnesses.** Their Docker
+  containers are privileged and can touch host `/dev`; use the safe replacement
+  tracked by T646.
+- **Keep the shared checkout single-writer.** Only one coder or reviewer may
+  work in `/home/kiewn/Projects/yocto` at a time. The manager keeps the checkout
+  on `main` whenever no row holds a task branch.
 
 ### Process (agentboard)
 - Implementation turn cap: it counts per analyst turn. Branch
