@@ -2,7 +2,9 @@
 
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MACHINE = ROOT / "meta-solovox/conf/machine/solovox-z8pro.conf"
@@ -22,6 +24,7 @@ FLASH_MODE_RECIPE = ROOT / "meta-solovox/recipes-core/flash-mode/flash-mode_1.0.
 HELPER = ROOT / "meta-solovox/recipes-core/images/files/albox-duo-finalize.sh"
 DUO_SELECTOR = ROOT / "meta-solovox/recipes-core/images/files/extlinux-duo.conf"
 IMAGE_APPEND = ROOT / "meta-solovox/recipes-core/images/albox-image-%.bbappend"
+IMAGE_COMMON = ROOT / "meta-solovox/recipes-core/images/solovox-image-common.inc"
 UPGRADE_RECIPE = ROOT / "meta-solovox/recipes-core/albox-upgrade/albox-upgrade_1.0.bb"
 GROW_DATA = ROOT / "meta-solovox/recipes-core/grow-data/files/grow-data"
 MP_RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
@@ -48,6 +51,35 @@ def check_wicvars(layout_inc, wic_class):
                  "ALBOX_DUO_BOOT_SIZE_MIB", "ALBOX_DUO_DATA_SIZE_MIB"):
         assert name in append.group(1).split(), name
     print("WICVARS default+append: RECIPE_SYSROOT_NATIVE + 5 ALBOX names")
+
+
+def check_duo_fstab_hook(append):
+    match = re.search(r"^albox_set_duo_fstab\(\) \{(.*?)^\}", append, re.M | re.S)
+    assert match, "missing albox_set_duo_fstab"
+    with tempfile.TemporaryDirectory() as temporary:
+        root = pathlib.Path(temporary)
+        (root / "etc").mkdir()
+        fstab = root / "etc/fstab"
+        fstab.write_text("LABEL=rootfs / ext4 defaults 0 1\nLABEL=data /mnt/data ext4 defaults 0 2\n")
+        script = (
+            'bbfatal() { echo "$*" >&2; exit 90; }\n'
+            f'IMAGE_ROOTFS="{root}"\n'
+            'albox_set_duo_fstab() {\n' + match.group(1) + '\n}\n'
+            'albox_set_duo_fstab\n'
+        )
+        result = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        contents = fstab.read_text()
+        assert contents.startswith("/dev/root / ext4 ")
+        assert contents.count("LABEL=boot /boot ext4 defaults 0 2\n") == 1
+        assert contents.count("LABEL=data /mnt/data ") == 1 and "/rootfs-B" not in contents
+        bad = fstab.read_text() + "LABEL=boot /boot ext4 defaults 0 2\n"
+        fstab.write_text(bad)
+        result = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+        assert result.returncode != 0 and "Duplicate /boot" in result.stderr, result
+    assert "WIC_CREATE_EXTRA_ARGS:append:solovox-z8pro" in append
+    assert "--no-fstab-update" in append
+    print("duo fstab hook keeps one slot-neutral root/data/boot set; WIC fstab rewrite disabled")
 
 
 def main():
@@ -93,6 +125,7 @@ def main():
     assert "--size ${ALBOX_DUO_BOOT_SIZE_MIB}M" in duo_wks
     assert "--size ${ALBOX_DUO_DATA_SIZE_MIB}M" in duo_wks
     assert "--no-fstab-update" in layout_class and "rootfs" in layout_class
+    assert 'if "--no-fstab-update" not in (d.getVar("WIC_CREATE_EXTRA_ARGS") or "")' in layout_class
     print("invalid-layout rejected; slot-neutral duo wks verified")
 
     slot_bytes = int(slot_mib) * 1024 * 1024
@@ -128,10 +161,12 @@ def main():
     print("distinct layout/slot basenames: %s" % ", ".join(sorted(names.values())))
 
     append = IMAGE_APPEND.read_text()
+    image_common = IMAGE_COMMON.read_text()
+    check_duo_fstab_hook(image_common)
     assert "albox-duo-finalize.sh" in append and "extlinux-duo.conf" in append
-    assert "'albox-flash util-linux-findmnt' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'single'" in append
-    assert "'albox-upgrade' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo'" in append
-    assert "albox_install_duo_selector" in append and "albox_set_duo_fstab" in append
+    assert "'albox-flash util-linux-findmnt' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'single'" in image_common
+    assert "'albox-upgrade' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo'" in image_common
+    assert "albox_install_duo_selector" in image_common and "albox_set_duo_fstab" in image_common
     selector = DUO_SELECTOR.read_text()
     assert selector.startswith("DEFAULT bsp-A")
     assert "root=PARTUUID=abcd1234-02" in selector and "root=PARTUUID=abcd1234-03" in selector
@@ -153,7 +188,10 @@ def main():
     grow = GROW_DATA.read_text()
     assert "/etc/albox-rootfs-layout" in grow and "/etc/albox-slot-size-bytes" in grow
     assert "expected_partno=4" in grow and "expected_partno=2" in grow
-    assert "sed -i '1s|^[^ ]* |/dev/root |'" in append
+    assert "ALBOX_OVERLAY_PAYLOAD_PROFILE" in layout_class and "ALBOX_BOOT_PROFILE" in layout_class
+    assert 'case "$boot_profile" in mp|dev)' in HELPER.read_text()
+    assert "duo payload has no valid duo-<digest> lower ID" in HELPER.read_text()
+    assert "sed -i '1s|^[^ ]* |/dev/root |'" in image_common
     print("duo selector, shared-writer updater, grow-data preflight and MP field-1 rule present")
     return 0
 

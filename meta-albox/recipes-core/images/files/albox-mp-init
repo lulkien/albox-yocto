@@ -4,6 +4,14 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 reason() { echo "albox-mp-init: $*" >/dev/console; }
 halt_boot() { reason "$*; halting"; while :; do sleep 60; done; }
+validate_boot_profile() {
+	profile_file=/oldroot/etc/albox-boot-profile
+	[ -f "$profile_file" ] && [ ! -L "$profile_file" ] || return 1
+	[ "$(wc -l < "$profile_file")" -eq 1 ] || return 1
+	BOOT_PROFILE=$(cat "$profile_file")
+	case "$BOOT_PROFILE" in mp|dev) ;; *) return 1 ;; esac
+	export BOOT_PROFILE
+}
 plain_boot() {
 	reason "$*; booting plain ext4,ro"
 	umount /data 2>/dev/null || true
@@ -66,6 +74,13 @@ parse_boot_mode
 if ! discover_root; then halt_boot "root selector invalid"; fi
 mount -t ext4 -o ro,noload "$ROOT_DEV" /oldroot || halt_boot "lower mount failed: $ROOT_DEV"
 [ -z "$MP_MODE_REASON" ] || plain_boot "$MP_MODE_REASON"
+validate_boot_profile || plain_boot "missing or invalid /etc/albox-boot-profile"
+if [ "$BOOT_PROFILE" = dev ] && [ -n "$MP_RESET_OP$MP_RESET_CONFIRM" ]; then
+	plain_boot "MP reset arguments are unavailable in dev profile"
+fi
+if [ "$BOOT_PROFILE" = dev ] && [ "$MP_SAFE" = 1 ]; then
+	plain_boot "MP safe mode is unavailable in dev profile"
+fi
 MP_LOWER=/oldroot
 MP_SLOT=$SLOT
 . /sbin/albox-mp-overlay-state
@@ -76,17 +91,19 @@ mp_read_lower_id || plain_boot "lower ID is unusable"
 if ! /sbin/grow-data --mp-initramfs "$DATA_DEV" /oldroot; then plain_boot "data growth preflight failed"; fi
 mount -t ext4 -o rw,nodev,nosuid "$DATA_DEV" /data || plain_boot "data mount failed"
 MP_DATA=/data
-if [ "$MP_RESET_OP" = factory ]; then
-	# The confirmed boot selector remains the intent even when data is full.
-	MP_FACTORY_BOOTARG=1
-	MP_REQUEST_OP=factory
-	MP_REQUEST_NONCE=$MP_RESET_NONCE
-	MP_REQUEST_CONFIRM=$MP_RESET_CONFIRM
-else
-    mp_read_request || plain_boot "reset request is invalid"
-fi
-if [ -n "$MP_REQUEST_OP" ]; then
-	mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM" || plain_boot "reset failed"
+if [ "$BOOT_PROFILE" = mp ]; then
+	if [ "$MP_RESET_OP" = factory ]; then
+		# The confirmed boot selector remains the intent even when data is full.
+		MP_FACTORY_BOOTARG=1
+		MP_REQUEST_OP=factory
+		MP_REQUEST_NONCE=$MP_RESET_NONCE
+		MP_REQUEST_CONFIRM=$MP_RESET_CONFIRM
+	else
+		mp_read_request || plain_boot "reset request is invalid"
+	fi
+	if [ -n "$MP_REQUEST_OP" ]; then
+		mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM" || plain_boot "reset failed"
+	fi
 fi
 { dd if=/dev/zero of=/data/.albox-write-probe bs=4096 count=1 >/dev/null 2>&1 && sync; } || plain_boot "data is unwritable or full"
 rm -f /data/.albox-write-probe || plain_boot "data write probe cleanup failed"
@@ -95,6 +112,15 @@ mkdir -p /merged || halt_boot "merged mountpoint unavailable"
 [ ! -e /data/overlay/etc ] || reason "old /etc overlay retained at /mnt/data/overlay/etc"
 mount -t overlay overlay -o "lowerdir=/oldroot,upperdir=$MP_UPPER,workdir=$MP_WORK" /merged || plain_boot "overlay mount failed"
 mkdir -p /merged/mnt/albox-lower /merged/mnt/data /merged/proc /merged/sys /merged/dev /merged/home /merged/root || halt_boot "merged mountpoints unavailable"
+mkdir -p /data/identity || plain_boot "persistent identity parent unavailable"
+[ -d /data/identity ] && [ ! -L /data/identity ] || plain_boot "persistent identity parent is unsafe"
+chmod 0700 /data/identity || plain_boot "cannot secure persistent identity parent"
+mkdir -p /data/identity/dropbear || plain_boot "persistent Dropbear identity directory unavailable"
+[ -d /data/identity/dropbear ] && [ ! -L /data/identity/dropbear ] || plain_boot "persistent Dropbear identity directory is unsafe"
+chmod 0700 /data/identity/dropbear || plain_boot "cannot secure persistent Dropbear identity directory"
+mkdir -p /merged/etc/dropbear || plain_boot "Dropbear identity mountpoint unavailable"
+[ -d /merged/etc/dropbear ] && [ ! -L /merged/etc/dropbear ] || plain_boot "Dropbear identity mountpoint is unsafe"
+mount --bind /data/identity/dropbear /merged/etc/dropbear || plain_boot "cannot bind persistent Dropbear identity"
 mount --move /oldroot /merged/mnt/albox-lower || halt_boot "cannot move lower"
 mount --move /data /merged/mnt/data || halt_boot "cannot move data"
 mount --move /proc /merged/proc || halt_boot "cannot move proc"

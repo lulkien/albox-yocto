@@ -98,23 +98,16 @@ def prepare_root(root_device, layout):
     run('mount', '-t', 'ext4', '-o', 'rw', str(root_device), str(mountpoint))
     try:
         inittab = (mountpoint / 'etc/inittab').read_text()
-        remount_line = None
-        for candidate in ('::sysinit:/bin/mount -o remount,ro /', '::sysinit:/bin/mount -o remount,rw /'):
-            if inittab.count(candidate) == 1:
-                remount_line = candidate
-                break
-        assert remount_line is not None
+        assert inittab.count('::sysinit:/sbin/albox-root-mount-policy') == 1
         assert inittab.count('::sysinit:/bin/mount -a') == 1
-        inittab = inittab.replace(remount_line,
-                                  '::sysinit:/sbin/albox-root-mount-policy')
-        inittab = inittab.replace('::sysinit:/bin/mount -a',
-                                  '::sysinit:/bin/mount -a\n::sysinit:/sbin/albox-root-mount-policy')
-        inittab = '\n'.join(
-            ('# ' + line if 'devtmpfs' in line and not line.lstrip().startswith('#') else line)
-            for line in inittab.splitlines()
-        ) + '\n'
-        assert not any('devtmpfs' in l and not l.lstrip().startswith('#') for l in inittab.splitlines())
+        assert not any(
+            line.startswith('::sysinit:') and any(mount in line for mount in
+                ('mount -t proc proc /proc', 'mount -t sysfs sysfs /sys', 'mount -t devtmpfs devtmpfs /dev',
+                 'mount -o remount,ro /', 'mount -o remount,rw /'))
+            for line in inittab.splitlines())
         (mountpoint / 'etc/inittab').write_text(inittab)
+        profile = mountpoint / 'etc/albox-boot-profile'
+        assert profile.is_file() and not profile.is_symlink() and profile.read_text() == 'mp\n'
         fstab = mountpoint / 'etc/fstab'
         lines = fstab.read_text().splitlines()
         if layout == 'single':
@@ -458,7 +451,7 @@ def check_initramfs_cpio(cpio_path):
     assert len(state_text) > 0 and len(discover_text) > 0 and len(grow_text) > 0
 
     required_cmds = (
-        'mdev', 'blkid', 'resize2fs', 'busybox', 'switch_root',
+        'mdev', 'blkid', 'resize2fs', 'busybox', 'switch_root', 'chmod',
         'mount', 'umount', 'awk', 'dd', 'fdisk', 'od', 'sed', 'grep',
         'find', 'stat', 'id', 'wc', 'cp', 'mv', 'rm', 'mkdir', 'cat',
         'readlink', 'basename', 'sleep', 'printf', 'sync',
@@ -723,6 +716,26 @@ def check_real_initramfs_safety(cpio_path):
         print('PASS MP real-initramfs safety: test copy strips devtmpfs/mdev, wrappers fail closed (rc=99), shipped /init intact')
 
 
+def check_shared_profile_contract():
+    init = (ROOT / 'meta-albox/recipes-core/images/files/albox-mp-init').read_text()
+    common = (ROOT / 'meta-albox/recipes-core/images/albox-image-common.inc').read_text()
+    mp_recipe = (ROOT / 'meta-albox/recipes-core/images/albox-image-graphics-mp.bb').read_text()
+    dev_recipe = (ROOT / 'meta-albox/recipes-core/images/albox-image-graphics.bb').read_text()
+    discover = (ROOT / 'meta-solovox/recipes-core/images/files/mp-initramfs/discover-root').read_text()
+    assert init.index('\nparse_boot_mode\n') < init.index('. /sbin/discover-root')
+    assert init.index('validate_boot_profile || plain_boot') < init.index('mp_read_request || plain_boot')
+    assert 'if [ "$BOOT_PROFILE" = mp ]; then' in init
+    assert 'MP reset arguments are unavailable in dev profile' in init
+    assert 'validate_boot_profile()' in init and '[ ! -L "$profile_file" ]' in init
+    assert '"${MP_SAFE:-0}" = 1' in discover
+    assert 'albox_overlay_rootfs()' in common and 'albox_mp_read_only_rootfs()' not in mp_recipe
+    assert 'ALBOX_BOOT_PROFILE = "mp"' in mp_recipe
+    assert 'ALBOX_BOOT_PROFILE:solovox-z8pro = "dev"' in dev_recipe
+    assert 'read-only-rootfs' in dev_recipe and 'IMAGE_FEATURES:remove:solovox-z8pro' in dev_recipe
+    assert 'mount --bind /data/identity/dropbear /merged/etc/dropbear' in init
+    print('PASS shared profile contract: same initramfs, validated MP/dev profile gate, data identity bind')
+
+
 def inside(layout, slot, fallback_only=False):
     assert_no_devtmpfs('inside start')
     prepare_runtime()
@@ -810,6 +823,7 @@ def inside(layout, slot, fallback_only=False):
 
 
 def main():
+    check_shared_profile_contract()
     if len(sys.argv) == 3 and sys.argv[1] == '--check-cpio':
         check_initramfs_cpio(Path(sys.argv[2]))
         return

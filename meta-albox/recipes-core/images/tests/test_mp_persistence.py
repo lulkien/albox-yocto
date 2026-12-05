@@ -11,6 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
 RECIPE = ROOT / 'meta-albox/recipes-core/images/albox-image-graphics-mp.bb'
+COMMON = ROOT / 'meta-albox/recipes-core/images/albox-image-common.inc'
 POLICY = ROOT / 'meta-albox/recipes-core/images/files/albox-root-mount-policy'
 INIT = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-init'
 STATE = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-overlay-state'
@@ -21,12 +22,14 @@ DISCOVER_RECIPE = ROOT / 'meta-solovox/recipes-core/mp-init/solovox-mp-discover_
 INITRAMFS_RECIPE = ROOT / 'meta-solovox/recipes-core/images/albox-mp-initramfs.bb'
 DISCOVER = ROOT / 'meta-solovox/recipes-core/images/files/mp-initramfs/discover-root'
 APPEND = ROOT / 'meta-solovox/recipes-core/images/albox-image-%.bbappend'
+SOLOVOX_IMAGE_COMMON = ROOT / 'meta-solovox/recipes-core/images/solovox-image-common.inc'
 SINGLE_CONF = ROOT / 'meta-solovox/recipes-kernel/linux/files/extlinux.conf'
 DUO_CONF = ROOT / 'meta-solovox/recipes-core/images/files/extlinux-duo.conf'
 GROW = ROOT / 'meta-solovox/recipes-core/grow-data/files/grow-data'
 INITTAB = ROOT / 'poky/meta/recipes-core/busybox/files/inittab'
 UDHCPC_SCRIPT = ROOT / 'poky/meta/recipes-core/busybox/files/simple.script'
 FSTAB = ROOT / 'meta-solovox/recipes-core/base-files/files/fstab'
+DROPBEAR_PATCH = ROOT / 'meta-albox/recipes-core/dropbear/files/dropbear-overlay-guard'
 FSTAB = ROOT / 'meta-solovox/recipes-core/base-files/files/fstab'
 
 
@@ -44,11 +47,17 @@ def check_policy(mounts, expected):
         return (path / 'console').read_text() if (path / 'console').exists() else ''
 
 
-def check_fallback(case, reason, mutation=None):
+def check_fallback(case, reason, mutation=None, profile='mp', fallback_reason=None):
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
-        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'data', 'merged', 'bin'):
+        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'lower/etc', 'data', 'merged', 'bin'):
             (path / name).mkdir(parents=True)
+        profile_path = path / 'lower/etc/albox-boot-profile'
+        if profile == 'symlink':
+            (path / 'lower/etc/profile-target').write_text('mp\n')
+            profile_path.symlink_to('profile-target')
+        elif profile is not None:
+            profile_path.write_text(('invalid' if profile == 'invalid' else profile) + '\n')
         marker = path / 'lower/etc-marker'
         marker.write_text('immutable\n')
         fakebin = path / 'bin'
@@ -74,7 +83,7 @@ def check_fallback(case, reason, mutation=None):
                                 'mp_read_lower_id() { MP_ID=single-0123456789abcdef; }; '
                                 'mp_read_request() { MP_REQUEST_OP=; }')
         source = source.replace('if ! discover_root; then halt_boot "root selector invalid"; fi',
-                                f'ROOT_DEV=/dev/fake-root; SLOT=single; DATA_DEV={"/dev/fake-data" if case in ("unformatted", "full") else ""}; DATA_REASON="{reason}"')
+                                f'ROOT_DEV=/dev/fake-root; SLOT=single; DATA_DEV={"/dev/fake-data" if case in ("unformatted", "full") else ""}; DATA_REASON="{fallback_reason or reason}"')
         source = source.replace('/sbin/grow-data --mp-initramfs', '/bin/true')
         source = source.replace('while :; do sleep 60; done', 'exit 90')
         source = source.replace('/dev/console', str(path / 'console'))
@@ -539,6 +548,7 @@ def check_soft_refused(state_mutation=None, init_mutation=None):
             lower = path / 'lower'
             data = path / 'data'
             (lower / 'etc').mkdir(parents=True)
+            (lower / 'etc/albox-boot-profile').write_text('mp\n')
             data.mkdir()
             (lower / 'etc/albox-mp-lower-id').write_text(id_a + '\n')
             state_prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
@@ -644,6 +654,127 @@ def check_boot_modes():
     print('PASS MP boot modes: exact safe, one-shot factory nonce; conflicts and unconfirmed factory plain ro')
 
 
+def check_dev_profile_boot():
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        for name in ('lower/etc', 'lower/home', 'lower/root', 'lower/proc', 'lower/sys', 'lower/dev', 'data/.mp-control', 'bin'):
+            (path / name).mkdir(parents=True, exist_ok=True)
+        for name in ('merged/mnt/albox-lower/home', 'merged/mnt/albox-lower/root'):
+            (path / name).mkdir(parents=True, exist_ok=True)
+        (lower / 'etc/albox-boot-profile').write_text('dev\n')
+        request = data / '.mp-control/reset-request'
+        request.write_text('op=factory\nnonce=queued\n')
+        fakebin = path / 'bin'
+        for name, body in {
+            'mount': f'#!/bin/sh\necho "$*" >> {path}/mount-log\nexit 0\n',
+            'umount': '#!/bin/sh\nexit 0\n',
+            'mdev': '#!/bin/sh\nexit 0\n',
+            'blkid': '#!/bin/sh\necho ext4\n',
+            'switch_root': f'#!/bin/sh\necho "$*" > {path}/switch-log\nexit 0\n',
+        }.items():
+            target = fakebin / name
+            target.write_text(body)
+            target.chmod(0o755)
+        source = INIT.read_text()
+        source = source.replace('PATH=/sbin:/bin:/usr/sbin:/usr/bin', f'PATH={fakebin}:/usr/bin:/bin')
+        (path / 'cmdline').write_text('console=ttyS0 root=PARTUUID=abcd1234-01 ro\n')
+        source = source.replace('/proc/cmdline', str(path / 'cmdline'))
+        source = source.replace('. /sbin/discover-root', ':')
+        source = source.replace('. /sbin/albox-mp-overlay-state', '''
+mp_read_lower_id() { MP_ID=single-0123456789abcdef; }
+mp_select_upper() { MP_UPPER=/data/overlay/root/upper; MP_WORK=/data/overlay/root/work; mkdir -p "$MP_UPPER" "$MP_WORK"; }
+mp_read_request() { echo called > "''' + str(path / 'read-request-called') + '''"; MP_REQUEST_OP=; }
+mp_process_reset() { echo called > "''' + str(path / 'reset-called') + '''"; }
+''')
+        source = source.replace('if ! discover_root; then halt_boot "root selector invalid"; fi',
+                                'ROOT_DEV=/dev/fake-root; SLOT=single; DATA_DEV=/dev/fake-data; DATA_REASON=')
+        source = source.replace('/sbin/grow-data --mp-initramfs', '/bin/true')
+        source = source.replace('while :; do sleep 60; done', 'exit 90')
+        source = source.replace('/dev/console', str(path / 'console'))
+        for old, new in (('/oldroot', str(lower)), ('/data', str(data)), ('/merged', str(path / 'merged'))):
+            source = source.replace(old, new)
+        (path / 'init').write_text(source)
+        result = subprocess.run(['/bin/sh', str(path / 'init')], capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, (result, (path / 'console').read_text())
+        assert not (path / 'read-request-called').exists(), 'dev profile read the queued MP reset request'
+        assert not (path / 'reset-called').exists(), 'dev profile processed an MP reset request'
+        assert request.read_text() == 'op=factory\nnonce=queued\n', 'dev profile changed the queued request'
+        mounts = (path / 'mount-log').read_text()
+        assert 'overlay overlay -o' in mounts and '--bind ' + str(data / 'identity/dropbear') in mounts, mounts
+        assert f'{path / "merged"} /sbin/init' in (path / 'switch-log').read_text()
+
+        (path / 'cmdline').write_text(
+            'console=ttyS0 root=PARTUUID=abcd1234-01 ro albox.mp.reset=factory:x albox.mp.confirm=ERASE-DATA\n')
+        result = subprocess.run(['/bin/sh', str(path / 'init')], capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0 and 'reset arguments are unavailable in dev profile' in (path / 'console').read_text()
+        assert request.read_text() == 'op=factory\nnonce=queued\n'
+    print('PASS overlay dev profile: queued reset stays untouched; explicit reset selector falls back plain ro')
+
+
+def check_dropbear_overlay_guard(mutation=None):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        init_dir = path / 'init.d'
+        init_dir.mkdir()
+        shutil.copyfile(ROOT / 'poky/meta/recipes-core/dropbear/dropbear/init', init_dir / 'dropbear')
+        subprocess.run(['patch', '--batch', '-p0', '-i', str(DROPBEAR_PATCH)], cwd=init_dir,
+                       check=True, capture_output=True, text=True)
+        etc = path / 'etc'
+        proc = path / 'proc/self'
+        bin_dir = path / 'bin'
+        for directory in (etc / 'default', etc / 'dropbear', proc, bin_dir, path / 'var/run'):
+            directory.mkdir(parents=True, exist_ok=True)
+        (etc / 'albox-boot-profile').write_text('dev\n')
+        mounts = path / 'proc/mounts'
+        mountinfo = proc / 'mountinfo'
+        mounts.write_text('overlay / overlay rw,relatime 0 0\n/dev/fake /mnt/data ext4 rw,nodev,nosuid 0 0\n')
+        mountinfo.write_text('36 25 179:4 /identity/dropbear /etc/dropbear rw,relatime - ext4 /dev/fake rw\n')
+        (etc / 'default/dropbear').write_text(f'DROPBEAR_RSAKEY_DIR={etc / "dropbear"}\n')
+        daemon_log = path / 'daemon.log'
+        (bin_dir / 'dropbear').write_text('#!/bin/sh\nexit 0\n')
+        (bin_dir / 'dropbear').chmod(0o755)
+        (bin_dir / 'dropbearkey').write_text('#!/bin/sh\nwhile [ "$#" -gt 0 ]; do if [ "$1" = -f ]; then f=$2; shift 2; else shift; fi; done\n: > "$f"\n')
+        (bin_dir / 'dropbearkey').chmod(0o755)
+        (bin_dir / 'start-stop-daemon').write_text(f'#!/bin/sh\necho "$*" >> {daemon_log}\nexit 0\n')
+        (bin_dir / 'start-stop-daemon').chmod(0o755)
+        init_script = init_dir / 'dropbear'
+        source = init_script.read_text()
+        source = source.replace('PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin',
+                                f'PATH={bin_dir}:/bin:/usr/bin')
+        source = source.replace('/etc/default/dropbear', str(etc / 'default/dropbear'))
+        source = source.replace('/etc/albox-boot-profile', str(etc / 'albox-boot-profile'))
+        source = source.replace('/proc/self/mountinfo', str(mountinfo)).replace('/proc/mounts', str(mounts))
+        source = source.replace('/usr/sbin/dropbear', str(bin_dir / 'dropbear'))
+        source = source.replace('/var/run/dropbear.pid', str(path / 'var/run/dropbear.pid'))
+        if mutation:
+            before, after = mutation
+            assert before in source
+            source = source.replace(before, after, 1)
+        init_script.write_text(source)
+        init_script.chmod(0o755)
+        valid = subprocess.run([str(init_script), 'start'], capture_output=True, text=True, timeout=5)
+        key = etc / 'dropbear/dropbear_rsa_host_key'
+        assert valid.returncode == 0 and key.exists() and (key.stat().st_mode & 0o777) == 0o600, valid
+        assert daemon_log.exists() and ' -r ' in daemon_log.read_text()
+
+        for case, mnt, info in (
+            ('plain-ro', '/dev/fake / ext4 ro,relatime 0 0\n/dev/fake /mnt/data ext4 rw,nodev,nosuid 0 0\n', ''),
+            ('missing-identity-bind', 'overlay / overlay rw,relatime 0 0\n/dev/fake /mnt/data ext4 rw,nodev,nosuid 0 0\n', ''),
+            ('readonly-data', 'overlay / overlay rw,relatime 0 0\n/dev/fake /mnt/data ext4 ro,nodev,nosuid 0 0\n', ''),
+        ):
+            mounts.write_text(mnt)
+            mountinfo.write_text(info)
+            daemon_log.unlink(missing_ok=True)
+            key.unlink(missing_ok=True)
+            refused = subprocess.run([str(init_script), 'start'], capture_output=True, text=True, timeout=5)
+            assert refused.returncode == 0 and 'Dropbear skipped: persistent identity unavailable' in refused.stderr, (case, refused)
+            assert not key.exists() and not daemon_log.exists(), case
+    if mutation is None:
+        print('PASS Solovox Dropbear guard: rw identity bind starts with 0600 key; plain-ro, unbound, or ro data skips')
+
+
 def mutation_killed(label, check):
     try:
         check()
@@ -667,22 +798,26 @@ def check_mount_present(source):
 
 
 def check_mp_mount_rewrite(source):
-    # Run the actual recipe shell through the fstab edit; later install steps
-    # belong to image assembly, not these inittab/fstab branch checks.
-    body = source.split('albox_mp_read_only_rootfs() {\n', 1)[1].split('\n}\n', 1)[0]
+    # Run the shared image shell through its common fstab/inittab rewrite.
+    body = source.split('albox_overlay_rootfs() {\n', 1)[1].split('\n}\n', 1)[0]
     body = body.split('\n\tinstall -d "$root/sbin"', 1)[0]
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         (root / 'etc').mkdir()
-        original_init = INITTAB.read_text().replace('mount -o remount,rw /', 'mount -o remount,ro /')
+        original_init = INITTAB.read_text()
         original_fstab = FSTAB.read_text()
-        script = 'bbfatal() { echo "$*" >&2; exit 90; }\nalbox_mp_read_only_rootfs() {\n' + body + '\n}\nalbox_mp_read_only_rootfs\n'
+        duo_fstab = original_fstab + 'LABEL=boot /boot ext4 defaults 0 2\n'
+        script = 'bbfatal() { echo "$*" >&2; exit 90; }\nalbox_overlay_rootfs() {\n' + body + '\n}\nalbox_overlay_rootfs\n'
 
-        def run(layout, init_text=original_init, fstab_text=original_fstab):
+        def run(layout, init_text=original_init, fstab_text=None):
+            if fstab_text is None:
+                fstab_text = duo_fstab if layout == 'duo' else original_fstab
             (root / 'etc/inittab').write_text(init_text)
             (root / 'etc/fstab').write_text(fstab_text)
             result = subprocess.run(['/bin/sh', '-c', script], env={**os.environ, 'IMAGE_ROOTFS': str(root),
-                                   'ALBOX_ROOTFS_LAYOUT': layout}, capture_output=True, text=True)
+                                   'ALBOX_ROOTFS_LAYOUT': layout, 'ALBOX_OVERLAY_ENABLED': '1',
+                                   'ALBOX_BOOT_PROFILE': 'mp', 'MACHINE': 'solovox-z8pro'},
+                                     capture_output=True, text=True)
             return result, (root / 'etc/inittab').read_text(), (root / 'etc/fstab').read_text()
 
         result, inittab, fstab = run('duo')
@@ -692,43 +827,68 @@ def check_mp_mount_rewrite(source):
         for entry in ('::sysinit:/bin/mount -t devpts devpts /dev/pts',
                       '::sysinit:/bin/mount -a', '::sysinit:/etc/init.d/rcS'):
             assert entry in inittab
+        assert inittab.count('::sysinit:/sbin/albox-root-mount-policy') == 1
         assert fstab.count('LABEL=boot /boot ext4 defaults 0 2') == 1
+        profile_file = root / 'etc/albox-boot-profile'
+        assert profile_file.exists() and profile_file.read_text() == 'mp\n'
         assert sum(line.startswith('LABEL=data ') for line in fstab.splitlines()) == 1
         assert '/rootfs-B' not in fstab
 
         result, _, single_fstab = run('single')
         assert result.returncode == 0 and 'LABEL=boot /boot' not in single_fstab, result
+        ro_init = original_init.replace('mount -o remount,rw /', 'mount -o remount,ro /')
+        result, ro_inittab, _ = run('single', ro_init)
+        assert result.returncode == 0 and ro_inittab.count('::sysinit:/sbin/albox-root-mount-policy') == 1
         for entry in ('::sysinit:/bin/mount -t proc proc /proc',
                       '::sysinit:/bin/mount -t sysfs sysfs /sys',
                       '::sysinit:/bin/mount -t devtmpfs devtmpfs /dev'):
             result, _, _ = run('duo', original_init.replace(entry + '\n', ''))
             assert result.returncode != 0 and 'mount anchor changed' in result.stderr, (entry, result)
-        result, _, _ = run('duo', fstab_text=original_fstab + 'LABEL=boot /boot ext4 defaults 0 2\n')
-        assert result.returncode != 0 and 'entry already exists' in result.stderr, result
+
+
+def check_profile_lower_id_separation():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        etc = root / 'etc'
+        etc.mkdir()
+        (etc / 'config').write_text('same lower contents\n')
+        helper = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-lower-id.py'
+        values = []
+        for profile in ('mp', 'dev'):
+            (etc / 'albox-boot-profile').write_text(profile + '\n')
+            result = subprocess.run([sys.executable, str(helper), str(root), 'duo'],
+                                    capture_output=True, text=True, check=True)
+            values.append(result.stdout.strip())
+        assert all(value.startswith('duo-') for value in values)
+        assert values[0] != values[1], 'MP and dev profiles reused the same lower ID'
+    print('PASS overlay lower ID: MP and dev profiles use the same format but different upper generations')
 
 
 def main():
     recipe = RECIPE.read_text()
+    common = COMMON.read_text()
     init = INIT.read_text()
     adapter = DISCOVER.read_text()
     append = APPEND.read_text()
+    solovox_common = SOLOVOX_IMAGE_COMMON.read_text()
     inittab = INITTAB.read_text()
     fstab = FSTAB.read_text()
     assert 'read-only-rootfs' in recipe and 'overlayfs-etc' not in recipe
-    assert '::sysinit:/bin/mount -o remount,ro /' in recipe
-    assert '::sysinit:/bin/mount -a' in recipe
+    assert 'ALBOX_BOOT_PROFILE = "mp"' in recipe
+    assert 'albox_overlay_rootfs' in common and 'albox_mp_read_only_rootfs' not in recipe
+    assert '::sysinit:/bin/mount -a' in inittab
     assert '::sysinit:/bin/mount -o remount,rw /' in inittab
     assert '::sysinit:/bin/mount -a' in inittab and '::sysinit:/etc/init.d/rcS' in inittab
-    assert 'noauto,ro' in recipe and 'defaults,noauto,nodev,nosuid' in recipe
+    assert 'noauto,ro' in common and 'defaults,noauto,nodev,nosuid' in common
     assert 'LABEL=rootfs / ext4' in fstab and 'LABEL=data /mnt/data ext4' in fstab
-    assert 'S06grow-data' in append and 'rm ${IMAGE_ROOTFS}/etc/rcS.d/S06grow-data' in append
+    assert 'S06grow-data' in solovox_common and 'rm ${IMAGE_ROOTFS}/etc/rcS.d/S06grow-data' in solovox_common
     assert 'exec switch_root /merged /sbin/init' in init
     assert 'exec switch_root /oldroot /sbin/init' in init
     assert 'ro,noload' in init and 'rw,nodev,nosuid' in init
     assert 'root=PARTUUID=' in adapter and all(x in adapter for x in ('abcd1234-01', 'abcd1234-02', 'abcd1234-03'))
-    assert 'INITRD /boot/albox-mp-initramfs.cpio.gz' in append
-    awk = re.search(r"\n\tawk '(.*?)' \"\$conf\" > \"\$conf.mp\"", append, re.S)
-    assert awk, 'MP selector rewrite missing'
+    assert 'INITRD /boot/albox-mp-initramfs.cpio.gz' in solovox_common
+    awk = re.search(r"\n\tawk '(.*?)' \"\$conf\" > \"\$conf.overlay\"", solovox_common, re.S)
+    assert awk, 'shared overlay selector rewrite missing'
     for layout, conf, expected in (('single', SINGLE_CONF, ('bsp',)),
                                    ('duo', DUO_CONF, ('bsp-A', 'bsp-B'))):
         output = subprocess.run(['awk', awk.group(1)], input=conf.read_text(),
@@ -747,15 +907,14 @@ def main():
     check_mount_present(init)
     mutation_killed('unreadable proc mounts guard', lambda: check_mount_present(
         init.replace('\t[ -r /proc/mounts ] || return 1\n', '', 1)))
-    check_mp_mount_rewrite(recipe)
+    check_mp_mount_rewrite(common)
+    check_profile_lower_id_separation()
     mutation_killed('MP inittab mount anchor guard', lambda: check_mp_mount_rewrite(
-        recipe.replace('\t\t[ "$(grep -Fxc "$entry" "$inittab")" -eq 1 ] || bbfatal "MP BusyBox inittab mount anchor changed: $entry"\n', '', 1)))
+        common.replace('\t\t[ "$(grep -Fxc "$entry" "$inittab")" -eq 1 ] || bbfatal "Overlay BusyBox mount anchor changed: $entry"\n', '', 1)))
     mutation_killed('MP duplicate mount removal', lambda: check_mp_mount_rewrite(
-        recipe.replace('\t\tsed -i "\\|^$entry$|d" "$inittab"\n', '', 1)))
-    mutation_killed('MP duo boot fstab guard', lambda: check_mp_mount_rewrite(
-        recipe.replace('\t\t[ "$(awk \'$2 == "/boot" { count++ } END { print count+0 }\' "$fstab")" -eq 0 ] || bbfatal "MP /boot fstab entry already exists"\n', '', 1)))
-    mutation_killed('MP duo-only boot entry', lambda: check_mp_mount_rewrite(
-        recipe.replace('if [ "${ALBOX_ROOTFS_LAYOUT}" = duo ]; then', 'if :; then', 1)))
+        common.replace('\t\tsed -i ', '\t\t: # sed -i ', 1)))
+    mutation_killed('shared profile installer', lambda: check_mp_mount_rewrite(
+        common.replace('printf \'%s\\n\' "${ALBOX_BOOT_PROFILE}" > "$profile" || bbfatal "Cannot write boot profile"', ':', 1)))
     print('PASS MP mount rewrite: silent early proc probe, MP-only inittab and duo boot fstab guards')
 
     overlay = 'overlay / overlay rw,relatime 0 0\n/dev/loop0 /mnt/albox-lower ext4 ro,relatime 0 0\n/dev/loop1 /mnt/data ext4 rw,nodev,nosuid 0 0\n'
@@ -771,6 +930,14 @@ def main():
         assert evidence in (init + adapter)
         check_fallback(case, evidence)
         print(f'PASS MP fallback: {case}; no data mount; lower unchanged')
+    check_fallback('missing-profile', 'missing or invalid /etc/albox-boot-profile', profile=None)
+    check_fallback('invalid-profile', 'missing or invalid /etc/albox-boot-profile', profile='invalid')
+    check_fallback('symlink-profile', 'missing or invalid /etc/albox-boot-profile', profile='symlink')
+    mutation_killed('profile validation', lambda: check_fallback(
+        'invalid-profile', 'missing or invalid /etc/albox-boot-profile',
+        ('case "$BOOT_PROFILE" in mp|dev) ;; *) return 1 ;; esac',
+         'case "$BOOT_PROFILE" in mp|dev|invalid) ;; *) return 1 ;; esac'), profile='invalid',
+        fallback_reason='missing LABEL=data'))
     for slot in ('single', 'A', 'B'):
         for case in ('healthy', 'missing', 'duplicate', 'unformatted'):
             check_discovery(slot, case)
@@ -795,10 +962,12 @@ def main():
     assert mutated_awk != awk.group(1)
     mutation_killed('selector ro', lambda: assert_selector_ro(mutated_awk, SINGLE_CONF.read_text().replace(' ro ', ' rw ')))
 
-    assert 'albox_mp_write_lower_id' in recipe and 'albox-mp-lower-id.py' in recipe
-    assert 'do_image[file-checksums] += "${ALBOX_MP_SOURCE_DIR}/albox-mp-lower-id.py:True"' in recipe
-    assert 'do_image[vardeps] += "ALBOX_MP_ID_SLOT"' not in recipe
-    assert 'albox-mp-reset' in recipe and '/sbin/albox-mp-overlay-state' in init
+    assert 'albox_overlay_write_lower_id' in common and 'albox-mp-lower-id.py' in common
+    assert 'ROOTFS_POSTPROCESS_COMMAND:append = " ${@\'albox_overlay_write_lower_id;' in common
+    assert 'do_rootfs[file-checksums] += "${ALBOX_OVERLAY_FILES_DIR}/albox-mp-lower-id.py:True"' in common
+    assert 'do_rootfs[vardeps] += "ALBOX_OVERLAY_ID_SLOT"' in common
+    assert 'IMAGE_PREPROCESS_COMMAND:append' not in common
+    assert 'albox-mp-reset' in common and '/sbin/albox-mp-overlay-state' in init
     assert 'mp_select_upper || plain_boot' in init and 'mp_process_reset' in init
     assert 'lowerdir=/oldroot,upperdir=$MP_UPPER,workdir=$MP_WORK' in init
     check_packaged_init()
@@ -850,9 +1019,13 @@ def main():
         ('[ "$op" = factory ] || fail "usage: albox-mp-reset --factory --confirm-erase-data"',
          'case "$op" in factory | soft) ;; *) fail "usage: albox-mp-reset --factory --confirm-erase-data" ;; esac'))))
     check_boot_modes()
+    check_dev_profile_boot()
     check_resolv_conf()
     mutation_killed('ro-rootfs resolv.conf symlink', lambda: check_resolv_conf(mutation='omit-symlink'))
     check_dropbear_key_path()
+    check_dropbear_overlay_guard()
+    mutation_killed('Dropbear persistent identity guard', lambda: check_dropbear_overlay_guard(
+        ('! albox_persistent_identity_ready', 'false')))
     mutation_killed('dropbear ro key-dir fallback', lambda: check_dropbear_key_path(mutation='ignore-ro'))
     check_dropbear_disabled_at_boot()
     mutation_killed('dropbear boot-disable postprocess', lambda: check_dropbear_disabled_at_boot(mutation='skip-rm'))
@@ -861,8 +1034,9 @@ def main():
 def _check_dd_conv_init(mutation=None):
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
-        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'data', 'merged', 'bin'):
+        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'lower/etc', 'data', 'merged', 'bin'):
             (path / name).mkdir(parents=True)
+        (path / 'lower/etc/albox-boot-profile').write_text('mp\n')
         fakebin = path / 'bin'
         (fakebin / 'mount').write_text('#!/bin/sh\nexit 0\n')
         (fakebin / 'umount').write_text('#!/bin/sh\nexit 0\n')
@@ -901,7 +1075,7 @@ def _check_dd_conv_init(mutation=None):
 
 
 def check_resolv_conf(mutation=None):
-    recipe = RECIPE.read_text()
+    recipe = COMMON.read_text()
     assert 'ln -snf /run/resolv.conf "$root/etc/resolv.conf"' in recipe
     assert 'tmpfs' in FSTAB.read_text() and '/run' in FSTAB.read_text()
     script_src = UDHCPC_SCRIPT.read_text()

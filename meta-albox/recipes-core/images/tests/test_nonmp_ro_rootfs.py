@@ -32,6 +32,11 @@ def check_recipes_and_configs() -> None:
     assert 'ROOTFS_RO_UNNEEDED = ""' in headless, "albox-image-headless.bb missing ROOTFS_RO_UNNEEDED"
     assert "albox_nonmp_read_only_rootfs" in headless, "missing albox_nonmp_read_only_rootfs"
     assert "ROOTFS_POSTPROCESS_COMMAND:append" in headless
+    graphics = read_text("meta-albox/recipes-core/images/albox-image-graphics.bb")
+    common = read_text("meta-albox/recipes-core/images/albox-image-common.inc")
+    assert 'ALBOX_BOOT_PROFILE:solovox-z8pro = "dev"' in graphics
+    assert 'IMAGE_FEATURES:remove:solovox-z8pro = "read-only-rootfs"' in graphics
+    assert 'albox_overlay_rootfs()' in common
 
     albox_conf = read_text("meta-albox/conf/distro/albox.conf")
     assert 'CMDLINE_ROOTFS:append:rpi = " ro"' in albox_conf, "albox.conf missing rpi ro cmdline"
@@ -47,15 +52,16 @@ def check_recipes_and_configs() -> None:
             assert " ro " in line and " rw " not in line, f"extlinux-duo.conf not ro: {line}"
 
     qemu_test = read_text("meta-solovox/tests/test_mp_boot_qemu.py")
-    assert "::sysinit:/bin/mount -o remount,ro /" in qemu_test, "test_mp_boot_qemu.py not updated for remount,ro"
+    assert "::sysinit:/sbin/albox-root-mount-policy" in qemu_test, "test_mp_boot_qemu.py missing shared overlay policy"
 
 
-def run_postprocess_sim(root: Path) -> subprocess.CompletedProcess[str]:
+def run_postprocess_sim(root: Path, machine: str = "", profile: str = "") -> subprocess.CompletedProcess[str]:
     headless = read_text("meta-albox/recipes-core/images/albox-image-headless.bb")
     fn_body = extract_shell_fn(headless, "albox_nonmp_read_only_rootfs")
     script = (
         "set -eu\n"
         "bbfatal() { echo \"BBFATAL: $*\" >&2; exit 1; }\n"
+        f'MACHINE="{machine}"\nALBOX_BOOT_PROFILE="{profile}"\n'
         f'IMAGE_ROOTFS="{root}"\n'
         + fn_body
     )
@@ -97,6 +103,18 @@ def check_postprocess_and_mutations() -> None:
         assert "DROPBEAR_RSAKEY_DIR=/run/dropbear" in db
         assert 'DROPBEAR_EXTRA_ARGS="-B"' in db
         assert "ROOTFS_READ_ONLY=yes" in (root / "etc/default/rcS").read_text()
+
+        # Solovox dev graphics delegates root policy to the shared overlay boot.
+        (root / "etc/inittab").write_text("::sysinit:/bin/mount -o remount,ro /\n::sysinit:/bin/mount -a\n")
+        (root / "etc/fstab").write_text("PARTUUID=abcd1234-02 / ext4 noatime,errors=remount-ro 0 1\n")
+        (root / "etc/default/dropbear").write_text('DROPBEAR_EXTRA_ARGS="-B"\nDROPBEAR_RSAKEY_DIR=/etc/dropbear\n')
+        direct_root_fstab = (root / "etc/fstab").read_text()
+        direct_root_inittab = (root / "etc/inittab").read_text()
+        result = run_postprocess_sim(root, "solovox-z8pro", "dev")
+        assert result.returncode == 0
+        assert (root / "etc/fstab").read_text() == direct_root_fstab
+        assert (root / "etc/inittab").read_text() == direct_root_inittab
+        assert "DROPBEAR_RSAKEY_DIR=/run/dropbear" not in (root / "etc/default/dropbear").read_text()
 
         # Mutation: missing remount,ro in inittab must fail
         (root / "etc/inittab").write_text("::sysinit:/bin/mount -o remount,rw /\n")

@@ -1,0 +1,39 @@
+--- dropbear
++++ dropbear
+@@ -31,5 +31,14 @@
+ test -x "$DAEMON" || exit 0
+ test ! -h /var/service/dropbear || exit 0
+
++albox_persistent_identity_ready() {
++    awk '$2 == "/" && $3 == "overlay" && $4 ~ /(^|,)rw(,|$)/ { root=1 }
++         $2 == "/mnt/data" && $3 == "ext4" && $4 ~ /(^|,)rw(,|$)/ { data=1 }
++         END { exit !(root && data) }' /proc/mounts || return 1
++    awk '$5 == "/etc/dropbear" && $4 ~ /\/identity\/dropbear$/ &&
++         $6 ~ /(^|,)rw(,|$)/ { found=1 }
++         END { exit !found }' /proc/self/mountinfo
++}
++
+ test -z "$DROPBEAR_BANNER" || \
+   DROPBEAR_EXTRA_ARGS="$DROPBEAR_EXTRA_ARGS -b $DROPBEAR_BANNER"
+@@ -39,3 +48,4 @@
+ gen_keys() {
++    umask 077
+     if [ -f "$DROPBEAR_RSAKEY" -a ! -s "$DROPBEAR_RSAKEY" ]; then
+         rm $DROPBEAR_RSAKEY || true
+@@ -49,4 +59,8 @@
+ case "$1" in
+   start)
++    if [ -f /etc/albox-boot-profile ] && ! albox_persistent_identity_ready; then
++        echo "Dropbear skipped: persistent identity unavailable" >&2
++        exit 0
++    fi
+ 	echo -n "Starting $DESC: "
+ 	gen_keys
+@@ -63,3 +77,7 @@
+   restart|force-reload)
++    if [ -f /etc/albox-boot-profile ] && ! albox_persistent_identity_ready; then
++        echo "Dropbear skipped: persistent identity unavailable" >&2
++        exit 0
++    fi
+ 	echo -n "Restarting $DESC: "
+ 	start-stop-daemon -K -x "$DAEMON" -p $PIDFILE

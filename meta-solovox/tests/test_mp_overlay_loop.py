@@ -40,6 +40,7 @@ def inside():
     lower_dev = subprocess.check_output(['losetup', '--find', '--show', str(lower_img)], text=True).strip()
     run('mount', '-t', 'ext4', '-o', 'rw', lower_dev, str(work / 'lower'))
     (work / 'lower/etc').mkdir()
+    (work / 'lower/etc/dropbear').mkdir()
     (work / 'lower/etc/albox-mp-lower-id').write_text('single-' + 'a' * 64 + '\n')
     run('umount', str(work / 'lower'))
     shutil.copyfile(lower_img, lower_b_img)
@@ -47,10 +48,12 @@ def inside():
     lower_b_dev = subprocess.check_output(['losetup', '--find', '--show', str(lower_b_img)], text=True).strip()
     run('mount', '-t', 'ext4', '-o', 'rw', lower_b_dev, str(work / 'lower-b'))
     (work / 'lower-b/etc/albox-mp-lower-id').write_text('single-' + 'b' * 64 + '\n')
+    (work / 'lower-b/etc/dropbear').mkdir()
     run('umount', str(work / 'lower-b'))
     ensure_loop_device()
     data_dev = subprocess.check_output(['losetup', '--find', '--show', str(data_img)], text=True).strip()
     lower_mounted = lower_b_mounted = data_mounted = overlay_mounted = False
+    identity_mounted = False
     try:
         before = hashlib.sha256(lower_img.read_bytes()).hexdigest()
         before_b = hashlib.sha256(lower_b_img.read_bytes()).hexdigest()
@@ -60,6 +63,12 @@ def inside():
         lower_b_mounted = True
         run('mount', '-t', 'ext4', '-o', 'rw,nodev,nosuid', data_dev, str(work / 'data'))
         data_mounted = True
+        identity = work / 'data/identity/dropbear'
+        identity.mkdir(parents=True)
+        os.chmod(identity, 0o700)
+        host_key = identity / 'dropbear_rsa_host_key'
+        host_key.write_text('persistent-host-key\n')
+        os.chmod(host_key, 0o600)
         helper = '/repo/meta-albox/recipes-core/images/files/albox-mp-overlay-state'
 
         def select(lower, expect_success=True):
@@ -89,9 +98,16 @@ def inside():
         run('mount', '-t', 'overlay', 'overlay', '-o', options, str(work / 'merged'))
         overlay_mounted = True
         assert 'rw' in subprocess.check_output(['findmnt', '-no', 'OPTIONS', str(work / 'merged')], text=True)
+        (work / 'merged/etc/dropbear').mkdir(parents=True, exist_ok=True)
+        run('mount', '--bind', str(identity), str(work / 'merged/etc/dropbear'))
+        identity_mounted = True
+        assert host_key.read_text() == 'persistent-host-key\n'
+        assert 'rw' in subprocess.check_output(['findmnt', '-no', 'OPTIONS', str(work / 'merged/etc/dropbear')], text=True)
         marker = work / 'merged/var/lib/opkg/status'
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text('A-installed\n')
+        run('umount', str(work / 'merged/etc/dropbear'))
+        identity_mounted = False
         run('umount', str(work / 'merged'))
         overlay_mounted = False
 
@@ -100,9 +116,15 @@ def inside():
         b_options = f'lowerdir={work}/lower-b,upperdir={b_upper},workdir={b_work}'
         run('mount', '-t', 'overlay', 'overlay', '-o', b_options, str(work / 'merged'))
         overlay_mounted = True
+        (work / 'merged/etc/dropbear').mkdir(parents=True, exist_ok=True)
+        run('mount', '--bind', str(identity), str(work / 'merged/etc/dropbear'))
+        identity_mounted = True
+        assert host_key.read_text() == 'persistent-host-key\n', 'lower ID change lost persistent SSH identity'
         assert not marker.exists(), 'changed ID reused old upper'
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text('B-installed\n')
+        run('umount', str(work / 'merged/etc/dropbear'))
+        identity_mounted = False
         run('umount', str(work / 'merged'))
         overlay_mounted = False
 
@@ -110,6 +132,10 @@ def inside():
         assert rolled_upper == a_upper and rolled_work == a_work
         run('mount', '-t', 'overlay', 'overlay', '-o', options, str(work / 'merged'))
         overlay_mounted = True
+        (work / 'merged/etc/dropbear').mkdir(parents=True, exist_ok=True)
+        run('mount', '--bind', str(identity), str(work / 'merged/etc/dropbear'))
+        identity_mounted = True
+        assert host_key.read_text() == 'persistent-host-key\n', 'rollback changed persistent SSH identity'
         assert marker.read_text() == 'A-installed\n', 'rollback did not restore exact A upper'
         (work / 'merged/mnt/albox-lower').mkdir(parents=True, exist_ok=True)
         (work / 'merged/mnt/data').mkdir(parents=True, exist_ok=True)
@@ -118,6 +144,8 @@ def inside():
         assert 'ro' in subprocess.check_output(['findmnt', '-no', 'OPTIONS', str(work / 'merged/mnt/albox-lower')], text=True)
         run('mount', '--move', str(work / 'merged/mnt/data'), str(work / 'data'))
         run('mount', '--move', str(work / 'merged/mnt/albox-lower'), str(work / 'lower'))
+        run('umount', str(work / 'merged/etc/dropbear'))
+        identity_mounted = False
         run('umount', str(work / 'merged'))
         overlay_mounted = False
         run('umount', str(work / 'data'))
@@ -128,6 +156,8 @@ def inside():
         assert before == after and before_b == hashlib.sha256(lower_b_img.read_bytes()).hexdigest(), 'lower image changed'
         print('PASS MP loop: per-ID upper isolation, exact-ID rollback, lower ro,noload and unchanged')
     finally:
+        if identity_mounted:
+            subprocess.run(['umount', str(work / 'merged/etc/dropbear')])
         if overlay_mounted:
             subprocess.run(['umount', str(work / 'merged')])
         if data_mounted:

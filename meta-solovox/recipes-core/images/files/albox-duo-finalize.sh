@@ -117,7 +117,7 @@ build_slot_payload() {
 	base=$4
 	link=$5
 	slot_bytes=$6
-	mp_mode=${7:-}
+	boot_profile=${7:-}
 
 	[ -f "$image" ] || fail "missing duo rootfs payload: $image"
 	[ "$(stat -c %s "$image")" -eq "$slot_bytes" ] || fail "duo payload is not ${slot_bytes} bytes"
@@ -135,11 +135,14 @@ build_slot_payload() {
 	esac
 
 	lower_id=
-	if [ "$mp_mode" = mp ]; then
+	case "$boot_profile" in mp|dev)
 		lower_id=$(debugfs -R 'cat /etc/albox-mp-lower-id' "$image" 2>/dev/null || true)
 		printf '%s\n' "$lower_id" | grep -Eq '^duo-[0-9a-f]{64}$' ||
-			fail "MP duo payload has no valid duo-<digest> lower ID: ${lower_id:-missing}"
-	fi
+			fail "$boot_profile duo payload has no valid duo-<digest> lower ID: ${lower_id:-missing}"
+		;;
+	'') ;;
+	*) fail "unknown overlay boot profile: $boot_profile" ;;
+	esac
 
 	e2fsck -fn "$image" >/dev/null 2>&1 || fail "duo payload filesystem check failed"
 
@@ -164,8 +167,8 @@ if int(root.findtext("BlockSize")) != 4096:
 if int(root.findtext("BlocksCount")) != expected // 4096:
     raise SystemExit("duo-finalize: %s BlocksCount mismatch" % bmap)
 PY
-	if [ "$mp_mode" = mp ]; then
-		printf 'duo-finalize: MP lower ID=%s\n' "$lower_id"
+	if [ -n "$boot_profile" ]; then
+		printf 'duo-finalize: %s lower ID=%s\n' "$boot_profile" "$lower_id"
 	fi
 	printf 'duo-finalize: slot-neutral payload %d bytes, bmap+gzip pair deployed\n' "$slot_bytes"
 }

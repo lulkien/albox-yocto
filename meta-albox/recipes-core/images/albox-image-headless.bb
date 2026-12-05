@@ -7,6 +7,11 @@ IMAGE_FEATURES += "read-only-rootfs empty-root-password allow-empty-password all
 ROOTFS_RO_UNNEEDED = ""
 
 albox_nonmp_read_only_rootfs() {
+    # Solovox graphics uses the shared early-init overlay; this direct-root
+    # policy remains for headless and Raspberry Pi images.
+    if [ "${MACHINE:-}" = solovox-z8pro ] && [ "${ALBOX_BOOT_PROFILE:-}" = dev ]; then
+        return
+    fi
     root="${IMAGE_ROOTFS}"
     inittab="$root/etc/inittab"
     fstab="$root/etc/fstab"
@@ -69,4 +74,5 @@ albox_nonmp_read_only_rootfs() {
     fi
 }
 
-ROOTFS_POSTPROCESS_COMMAND:append = " albox_nonmp_read_only_rootfs;"
+ALBOX_NONMP_READ_ONLY_POSTPROCESS = "${@'albox_nonmp_read_only_rootfs;' if not (d.getVar('MACHINE') == 'solovox-z8pro' and d.getVar('ALBOX_BOOT_PROFILE') == 'dev') else ''}"
+ROOTFS_POSTPROCESS_COMMAND:append = " ${ALBOX_NONMP_READ_ONLY_POSTPROCESS}"
