@@ -2,7 +2,7 @@ SUMMARY = "Minimal Albox embedded Linux image"
 LICENSE = "MIT"
 require recipes-core/images/albox-image-common.inc
 
-IMAGE_INSTALL:append = " dropbear openssh-ssh openssh-keygen dosfstools shadow"
+IMAGE_INSTALL:append = " dropbear openssh-ssh openssh-keygen dosfstools shadow rsync"
 IMAGE_FEATURES += "read-only-rootfs empty-root-password allow-empty-password allow-root-login package-management tools-debug dbg-pkgs"
 ROOTFS_RO_UNNEEDED = ""
 
