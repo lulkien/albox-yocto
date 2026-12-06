@@ -3,9 +3,8 @@ LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=01edcebaebf0388288bbee3bd28a2456"
 
 SRC_URI = "git://github.com/lulkien/albox-install.git;protocol=https;branch=main \
-           file://0001-read-symlink-target-from-tar-header.patch \
            "
-SRCREV = "7b054766926a7edbde9442aa9f77451ad174da6a"
+SRCREV = "7db865423f4fc419a1c0bae1408c433382031132"
 S = "${WORKDIR}/git"
 
 inherit cargo cargo-update-recipe-crates
