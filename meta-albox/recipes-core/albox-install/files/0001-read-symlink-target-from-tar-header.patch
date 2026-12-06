@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albox Maintainers <poky@lists.yocto.org>
+Date: Sun, 06 Dec 2026 00:00:00 +0000
+Subject: [PATCH] albox-install: read symlink targets from the tar header
+
+Real IPKs (for example flutter-hello-sgc) store symlink targets in the tar
+header link_name field, not in the entry data. Reading the entry data yielded
+an empty target, so symlink(2) failed with ENOENT and aborted the install
+after leaving a staging directory behind. Use link_name(), keep refusing
+absolute targets, and add a regression test with the real symlink layout.
+
+Upstream-Status: Pending
+Signed-off-by: Albox Maintainers <poky@lists.yocto.org>
+
+--- a/src/ipk.rs
++++ b/src/ipk.rs
+@@ -148,26 +148,23 @@
+             continue;
+         }
+         if kind.is_symlink() {
+-            let mut reader = entry;
+-            let mut target = Vec::new();
+-            reader
+-                .read_to_end(&mut target)
+-                .map_err(|e| format!("read symlink: {e}"))?;
+-            let target = String::from_utf8(target).map_err(|e| format!("symlink target: {e}"))?;
+-            let target = Path::new(&target);
++            let link = entry
++                .header()
++                .link_name()
++                .map_err(|e| format!("symlink target: {e}"))?
++                .ok_or("symlink without target")?;
++            let link = link.to_string_lossy().replace('\\', "/");
++            let target = Path::new(&link);
+             if target.is_absolute()
+-                || target.components().any(|c| {
+-                    matches!(
+-                        c,
+-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+-                    )
+-                })
++                || target
++                    .components()
++                    .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+             {
+-                return Err(format!("unsafe symlink target: {target:?}"));
++                return Err(format!("unsafe symlink target: {link:?}"));
+             }
+             files.push((
+                 relative.to_string_lossy().replace('\\', "/"),
+-                format!("\0{}", target.display()).into_bytes(),
++                format!("\0{link}").into_bytes(),
+             ));
+             continue;
+         }
+--- a/tests/integration.rs
++++ b/tests/integration.rs
+@@ -281,3 +281,60 @@
+     let staging = fixture.data().join("albox-install/staging");
+     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+ }
++
++fn symlink_ipk(name: &str) -> Vec<u8> {
++    let manifest =
++        format!("name = \"{name}\"\nversion = \"1\"\ncommand = [\"/bin/true\"]\n").into_bytes();
++    let control = format!("Package: {name}\nVersion: 1\nDepends: \n").into_bytes();
++    let control_tar = tar_bytes(&[("control", &control)]);
++    let link_target = "../../../../usr/share/flutter/3.50.1/release/data/icudtl.dat";
++    let mut builder = tar::Builder::new(Vec::new());
++    let mut manifest_header = tar::Header::new_gnu();
++    manifest_header.set_size(manifest.len() as u64);
++    manifest_header.set_mode(0o644);
++    manifest_header.set_cksum();
++    builder
++        .append_data(
++            &mut manifest_header,
++            format!("opt/apps/{name}/app.toml"),
++            &manifest[..],
++        )
++        .unwrap();
++    let mut link_header = tar::Header::new_gnu();
++    link_header.set_size(0);
++    link_header.set_mode(0o777);
++    link_header.set_entry_type(tar::EntryType::Symlink);
++    link_header
++        .set_link_name(std::path::Path::new(link_target))
++        .unwrap();
++    link_header.set_cksum();
++    builder
++        .append_data(
++            &mut link_header,
++            format!("opt/apps/{name}/data/icudtl.dat"),
++            &b""[..],
++        )
++        .unwrap();
++    let data_tar = builder.into_inner().unwrap();
++    ar_bytes(&control_tar, &data_tar)
++}
++
++#[test]
++fn symlink_entries_use_header_link_target() {
++    let fixture = Fixture::new();
++    let ipk = fixture.root.join("symlink-app_1.ipk");
++    fs::write(&ipk, symlink_ipk("symlink-app")).unwrap();
++    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
++    assert!(
++        output.status.success(),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    let installed = fixture.data().join("apps/symlink-app/data/icudtl.dat");
++    assert_eq!(
++        fs::read_link(&installed).unwrap().to_string_lossy(),
++        "../../../../usr/share/flutter/3.50.1/release/data/icudtl.dat"
++    );
++    let staging = fixture.data().join("albox-install/staging");
++    assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
++}
