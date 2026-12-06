@@ -130,4 +130,8 @@ for tree in home root; do
 	[ -d "/merged/mnt/data/$tree" ] || cp -a "/merged/mnt/albox-lower/$tree" "/merged/mnt/data/$tree" || halt_boot "$tree seed failed"
 	mount --bind "/merged/mnt/data/$tree" "/merged/$tree" || halt_boot "$tree bind failed"
 done
+[ -d /merged/mnt/data/apps ] || mkdir -p /merged/mnt/data/apps || halt_boot "apps data directory failed"
+[ -d /merged/mnt/data/apps ] && [ ! -L /merged/mnt/data/apps ] || halt_boot "apps data directory is unsafe"
+[ -d /merged/opt/apps ] && [ ! -L /merged/opt/apps ] || halt_boot "apps mountpoint is unsafe"
+mount --bind /merged/mnt/data/apps /merged/opt/apps || halt_boot "apps bind failed"
 exec switch_root /merged /sbin/init

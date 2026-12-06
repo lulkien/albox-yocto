@@ -1077,6 +1077,24 @@ class UpgradeTest(unittest.TestCase):
         )
         print("PASS post-rename read-back failure reports armed selector and never reboots")
 
+    def test_albox_install_data_is_not_migrated_or_written(self):
+        script = (ROOT / "meta-solovox/recipes-core/albox-upgrade/files/albox-upgrade").read_text()
+        self.assertNotIn("albox-install", script)
+        self.assertNotIn("/mnt/data/apps", script)
+        self.assertNotIn("overlay migration", script)
+        fixture = self.make_case("install-data-preserve")
+        data_root = fixture["path"] / "data"
+        (data_root / "apps/flutter-hello-sgc").mkdir(parents=True)
+        (data_root / "apps/flutter-hello-sgc/app.toml").write_text("name = \"Flutter Hello\"\n")
+        (data_root / "albox-install/info").mkdir(parents=True)
+        (data_root / "albox-install/status").write_text("Package: flutter-hello-sgc\n")
+        before = self.state(fixture)["data"]
+        self.assertEqual(self.run_upgrade(fixture).returncode, 0)
+        self.assertEqual(self.state(fixture)["data"], before)
+        self.assertEqual((data_root / "apps/flutter-hello-sgc/app.toml").read_text(), "name = \"Flutter Hello\"\n")
+        self.assertEqual((data_root / "albox-install/status").read_text(), "Package: flutter-hello-sgc\n")
+        print("PASS albox-upgrade: user apps and database stay byte-identical on /mnt/data")
+
     def test_writer_target_is_inactive_slot_only(self):
         fixture = self.make_case("writer-target")
         result = self.run_upgrade(fixture)

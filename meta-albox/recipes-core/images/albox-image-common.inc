@@ -22,7 +22,28 @@ ROOTFS_POSTPROCESS_COMMAND:append = " ${ALBOX_OVERLAY_ROOTFS_POSTPROCESS}"
 # IMAGE_PREPROCESS_COMMAND makes do_image alter an input to its own basehash.
 ROOTFS_POSTPROCESS_COMMAND:append = " ${@'albox_overlay_write_lower_id;' if d.getVar('ALBOX_OVERLAY_ENABLED') else ''}"
 do_rootfs[file-checksums] += "${ALBOX_OVERLAY_FILES_DIR}/albox-mp-lower-id.py:True"
-do_rootfs[vardeps] += "ALBOX_OVERLAY_ID_SLOT"
+do_rootfs[file-checksums] += "${@'${ALBOX_OVERLAY_FILES_DIR}/albox-mp-opkg:True' if d.getVar('ALBOX_OVERLAY_ENABLED') else ''}"
+do_rootfs[vardeps] += "ALBOX_OVERLAY_ID_SLOT ALBOX_OVERLAY_ENABLED"
+
+python albox_mp_install_opkg_guard() {
+    import os
+
+    root = d.getVar('IMAGE_ROOTFS')
+    wrapper = os.path.join(root, 'usr/bin/opkg')
+    real_dir = os.path.join(root, 'usr/libexec/albox-mp')
+    real = os.path.join(real_dir, 'opkg')
+    if not os.path.isfile(wrapper):
+        bb.fatal('MP opkg binary missing')
+    os.makedirs(real_dir, exist_ok=True)
+    os.replace(wrapper, real)
+    source = os.path.join(d.getVar('ALBOX_OVERLAY_FILES_DIR'), 'albox-mp-opkg')
+    with open(source, 'rb') as stream:
+        data = stream.read()
+    with open(wrapper, 'wb') as stream:
+        stream.write(data)
+    os.chmod(wrapper, 0o755)
+}
+ROOTFS_POSTPROCESS_COMMAND:append = " ${@'albox_mp_install_opkg_guard;' if d.getVar('ALBOX_OVERLAY_ENABLED') else ''}"
 
 albox_overlay_write_lower_id() {
 	helper="${ALBOX_OVERLAY_FILES_DIR}/albox-mp-lower-id.py"
@@ -60,7 +81,7 @@ albox_overlay_rootfs() {
 	' "$fstab" > "$fstab.overlay" || bbfatal "Overlay fstab anchors changed"
 	mv "$fstab.overlay" "$fstab"
 	printf '%s\n' "${ALBOX_BOOT_PROFILE}" > "$profile" || bbfatal "Cannot write boot profile"
-	install -d "$root/sbin" "$root/mnt/data" "$root/mnt/albox-lower" "$root/home" "$root/root" "$root/proc" "$root/sys" "$root/dev/pts" "$root/run"
+	install -d "$root/sbin" "$root/mnt/data" "$root/mnt/albox-lower" "$root/opt/apps" "$root/home" "$root/root" "$root/proc" "$root/sys" "$root/dev/pts" "$root/run"
 	ln -snf /run/resolv.conf "$root/etc/resolv.conf"
 	install -m 0755 "${ALBOX_OVERLAY_FILES_DIR}/albox-root-mount-policy" "$root/sbin/albox-root-mount-policy"
 	if [ "${ALBOX_BOOT_PROFILE}" = mp ]; then

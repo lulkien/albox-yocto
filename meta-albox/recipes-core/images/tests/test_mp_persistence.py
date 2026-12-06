@@ -50,7 +50,7 @@ def check_policy(mounts, expected):
 def check_fallback(case, reason, mutation=None, profile='mp', fallback_reason=None):
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
-        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'lower/etc', 'data', 'merged', 'bin'):
+        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'lower/etc', 'data', 'merged/opt/apps', 'bin'):
             (path / name).mkdir(parents=True)
         profile_path = path / 'lower/etc/albox-boot-profile'
         if profile == 'symlink':
@@ -161,8 +161,8 @@ def check_discovery(slot, case, mutation=None):
             assert 'unformatted' in fields[2], fields
 
 
-def state_script(path, body, mutation=None):
-    source = STATE.read_text().replace('>/dev/console', f'>>{path}/console')
+def state_script(path, body, mutation=None, source_path=None):
+    source = (source_path or STATE).read_text().replace('>/dev/console', f'>>{path}/console')
     if mutation:
         before, after = mutation
         assert before in source
@@ -661,7 +661,7 @@ def check_dev_profile_boot():
         data = path / 'data'
         for name in ('lower/etc', 'lower/home', 'lower/root', 'lower/proc', 'lower/sys', 'lower/dev', 'data/.mp-control', 'bin'):
             (path / name).mkdir(parents=True, exist_ok=True)
-        for name in ('merged/mnt/albox-lower/home', 'merged/mnt/albox-lower/root'):
+        for name in ('merged/mnt/albox-lower/home', 'merged/mnt/albox-lower/root', 'merged/opt/apps'):
             (path / name).mkdir(parents=True, exist_ok=True)
         (lower / 'etc/albox-boot-profile').write_text('dev\n')
         request = data / '.mp-control/reset-request'
@@ -711,6 +711,94 @@ mp_process_reset() { echo called > "''' + str(path / 'reset-called') + '''"; }
         assert result.returncode == 0 and 'reset arguments are unavailable in dev profile' in (path / 'console').read_text()
         assert request.read_text() == 'op=factory\nnonce=queued\n'
     print('PASS overlay dev profile: queued reset stays untouched; explicit reset selector falls back plain ro')
+
+
+def check_apps_bind_mount(mutation=None):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        merged = path / 'merged'
+        for name in ('lower/etc', 'lower/home', 'lower/root', 'lower/proc', 'lower/sys', 'lower/dev',
+                     'data/.mp-control', 'data/apps', 'bin', 'merged/mnt/albox-lower/home', 'merged/mnt/albox-lower/root',
+                     'merged/opt/apps'):
+            (path / name).mkdir(parents=True, exist_ok=True)
+        (merged / 'opt/apps/seed').mkdir()
+        (lower / 'etc/albox-boot-profile').write_text('mp\n')
+        fakebin = path / 'bin'
+        for name, body in {
+            'mount': f'#!/bin/sh\necho "$*" >> {path}/mount-log\nexit 0\n',
+            'umount': '#!/bin/sh\nexit 0\n',
+            'mdev': '#!/bin/sh\nexit 0\n',
+            'blkid': '#!/bin/sh\necho ext4\n',
+            'switch_root': f'#!/bin/sh\necho "$*" > {path}/switch-log\nexit 0\n',
+        }.items():
+            target = fakebin / name
+            target.write_text(body)
+            target.chmod(0o755)
+        source = INIT.read_text()
+        if mutation:
+            before, after = mutation
+            assert before in source
+            source = source.replace(before, after, 1)
+        source = source.replace('PATH=/sbin:/bin:/usr/sbin:/usr/bin', f'PATH={fakebin}:/usr/bin:/bin')
+        (path / 'cmdline').write_text('console=ttyS0 root=PARTUUID=abcd1234-01 ro\n')
+        source = source.replace('/proc/cmdline', str(path / 'cmdline'))
+        source = source.replace('. /sbin/discover-root', ':')
+        source = source.replace('. /sbin/albox-mp-overlay-state', '''
+mp_read_lower_id() { MP_ID=single-0123456789abcdef; }
+mp_select_upper() { MP_UPPER=/data/overlay/root/upper; MP_WORK=/data/overlay/root/work; mkdir -p "$MP_UPPER" "$MP_WORK"; }
+mp_read_request() { MP_REQUEST_OP=; }
+''')
+        source = source.replace('if ! discover_root; then halt_boot "root selector invalid"; fi',
+                                'ROOT_DEV=/dev/fake-root; SLOT=single; DATA_DEV=/dev/fake-data; DATA_REASON=')
+        source = source.replace('/sbin/grow-data --mp-initramfs', '/bin/true')
+        source = source.replace('while :; do sleep 60; done', 'exit 90')
+        source = source.replace('/dev/console', str(path / 'console'))
+        for old, new in (('/oldroot', str(lower)), ('/merged', str(merged)), ('/data', str(data))):
+            source = source.replace(old, new)
+        (path / 'init').write_text(source)
+        result = subprocess.run(['/bin/sh', str(path / 'init')], capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, (result, (path / 'console').read_text())
+        mounts = (path / 'mount-log').read_text()
+        assert f'--bind {merged}/mnt/{str(data).lstrip("/")}/apps {merged}/opt/apps' in mounts, mounts
+        assert (data / 'apps').is_dir() and not (data / 'apps').is_symlink()
+    print('PASS MP apps bind: /mnt/data/apps -> /opt/apps after home and root')
+
+
+def check_factory_apps_wipe(mutation=None):
+    id_a = 'single-' + 'a' * 64
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)
+        lower = path / 'lower'
+        data = path / 'data'
+        (lower / 'etc').mkdir(parents=True)
+        data.mkdir()
+        (lower / 'etc/albox-mp-lower-id').write_text(id_a + '\n')
+        prefix = f'MP_DATA={data}; MP_LOWER={lower}; MP_SLOT=single\n'
+        if mutation:
+            before, after = mutation
+            assert before in STATE.read_text()
+            state_source = STATE.read_text().replace(before, after, 1)
+            (path / 'state-mutant').write_text(state_source)
+            state_path = path / 'state-mutant'
+        else:
+            state_path = STATE
+        setup = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_select_upper; '
+                             'mkdir -p "$MP_DATA/apps/flutter-hello-sgc" "$MP_DATA/albox-install/info"; '
+                             'printf code >"$MP_DATA/apps/flutter-hello-sgc/app.toml"; '
+                             'printf pkg >"$MP_DATA/albox-install/status"', source_path=state_path)
+        assert setup.returncode == 0, setup
+        assert (data / 'apps/flutter-hello-sgc/app.toml').read_text() == 'code'
+        factory = state_script(path, prefix + '. ./state; mp_read_lower_id; mp_write_request factory wipe-apps ERASE-DATA; '
+                               'mp_read_request; '
+                               'mp_process_reset "$MP_REQUEST_OP" "$MP_REQUEST_NONCE" "$MP_REQUEST_CONFIRM"',
+                               source_path=state_path)
+        assert factory.returncode == 0, factory
+        assert not (data / 'apps').exists()
+        assert not (data / 'albox-install').exists()
+        assert (data / '.mp-control/consumed/wipe-apps').exists()
+    print('PASS MP factory reset: albox-install apps and database are removed with data')
 
 
 def check_dropbear_overlay_guard(mutation=None):
@@ -965,7 +1053,7 @@ def main():
     assert 'albox_overlay_write_lower_id' in common and 'albox-mp-lower-id.py' in common
     assert 'ROOTFS_POSTPROCESS_COMMAND:append = " ${@\'albox_overlay_write_lower_id;' in common
     assert 'do_rootfs[file-checksums] += "${ALBOX_OVERLAY_FILES_DIR}/albox-mp-lower-id.py:True"' in common
-    assert 'do_rootfs[vardeps] += "ALBOX_OVERLAY_ID_SLOT"' in common
+    assert 'do_rootfs[vardeps] += "ALBOX_OVERLAY_ID_SLOT ALBOX_OVERLAY_ENABLED"' in common
     assert 'IMAGE_PREPROCESS_COMMAND:append' not in common
     assert 'albox-mp-reset' in common and '/sbin/albox-mp-overlay-state' in init
     assert 'mp_select_upper || plain_boot' in init and 'mp_process_reset' in init
@@ -1020,6 +1108,13 @@ def main():
          'case "$op" in factory | soft) ;; *) fail "usage: albox-mp-reset --factory --confirm-erase-data" ;; esac'))))
     check_boot_modes()
     check_dev_profile_boot()
+    check_apps_bind_mount()
+    mutation_killed('apps bind mount', lambda: check_apps_bind_mount(
+        ('mount --bind /merged/mnt/data/apps /merged/opt/apps || halt_boot "apps bind failed"', ':')))
+    check_factory_apps_wipe()
+    mutation_killed('factory wipe of apps and database', lambda: check_factory_apps_wipe(
+        ('find "$MP_DATA" -xdev -mindepth 1 -maxdepth 1 ! -path "$control" -exec rm -rf -- {} + || { mp_fail "factory wipe scan or deletion failed"; return 1; }',
+         ':')))
     check_resolv_conf()
     mutation_killed('ro-rootfs resolv.conf symlink', lambda: check_resolv_conf(mutation='omit-symlink'))
     check_dropbear_key_path()
@@ -1034,7 +1129,7 @@ def main():
 def _check_dd_conv_init(mutation=None):
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
-        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'lower/etc', 'data', 'merged', 'bin'):
+        for name in ('lower/proc', 'lower/sys', 'lower/dev', 'lower/etc', 'data', 'merged/opt/apps', 'bin'):
             (path / name).mkdir(parents=True)
         (path / 'lower/etc/albox-boot-profile').write_text('mp\n')
         fakebin = path / 'bin'

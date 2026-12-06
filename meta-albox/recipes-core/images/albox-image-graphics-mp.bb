@@ -18,18 +18,8 @@ ALBOX_BOOT_PROFILE = "mp"
 inherit extrausers
 EXTRA_USERS_PARAMS = "usermod -p '\$6\$oT5HY/M1IMCeNuPb\$0iXILTNgzSBPqczO0Rvz1tH5JzbCaU9CUlMTLBAZclkceWa7bpuQxlSXgnHlMKvlxIMNpt58Qa0uVluR7Be9l/' root;"
 
-# The shared include installs the overlay profile, root policy, and lower ID.
-ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_install_opkg_guard; albox_mp_disable_dropbear_boot;"
-
-albox_mp_install_opkg_guard() {
-	root=${IMAGE_ROOTFS}
-	wrapper="$root/usr/bin/opkg"
-	real="$root/usr/libexec/albox-mp/opkg"
-	[ -f "$wrapper" ] || bbfatal "MP opkg binary missing"
-	install -d "$root/usr/libexec/albox-mp"
-	mv "$wrapper" "$real"
-	install -m 0755 "${ALBOX_MP_SOURCE_DIR}/albox-mp-opkg" "$wrapper"
-}
+# The shared include installs the overlay profile, root policy, opkg guard, and lower ID.
+ROOTFS_POSTPROCESS_COMMAND:append = " albox_mp_disable_dropbear_boot;"
 
 albox_mp_disable_dropbear_boot() {
 	rm -f "${IMAGE_ROOTFS}"/etc/rc*.d/*dropbear*

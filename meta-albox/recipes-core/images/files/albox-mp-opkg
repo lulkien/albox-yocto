@@ -5,33 +5,61 @@ real=${ALBOX_MP_OPKG_REAL:-/usr/libexec/albox-mp/opkg}
 mounts=${ALBOX_MP_OPKG_MOUNTS:-/proc/mounts}
 
 fail() {
-	echo "opkg install refused: $1" >&2
+	echo "opkg $1 refused: ${2:-unsupported rootfs}" >&2
 	exit 1
 }
 
-if [ "$#" -lt 1 ] || [ "$1" != install ]; then
+is_readonly_cmd() {
+	case "${1:-}" in
+		list | list-installed | list-upgradable | list-changed-conffiles | find | info | status | search | files | depends | rdepends | whatdepends | whatdependsrec | whatprovides | whatrequires | print-packages | version | compare-versions) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+subcommand=
+for arg do
+	case "$arg" in
+		-*)
+			case "$arg" in
+				--force-depends | --force-depends-version | --force-reinstall | --force-downgrade | --force-checksum | --force-remove-reinstreq | --force-space | --nodeps | --noaction | --download-only | --cache | --verbosity=* | --logfile=* | --conf=* | --offline | --online | --volatile-cache | --no-check-certificate | --check-certificate)
+					;;
+				*force*)
+					if is_readonly_cmd "$subcommand"; then
+						fail "$subcommand" "unsafe force option"
+					fi
+					;;
+			esac
+			;;
+		*)
+			subcommand=$arg
+			break
+			;;
+	esac
+done
+
+if is_readonly_cmd "$subcommand"; then
 	exec "$real" "$@"
 fi
 
 root_fs=$(awk '$2 == "/" { print $3; exit }' "$mounts")
 root_opts=$(awk '$2 == "/" { print $4; exit }' "$mounts")
-[ "$root_fs" = overlay ] || fail "root is not a verified writable overlay"
 case ",$root_opts," in
 	*,rw,*) ;;
-	*) fail "overlay root is not writable" ;;
+	*) fail "${subcommand:-mutation}" "root is not writable" ;;
 esac
-awk '$2 == "/mnt/albox-lower" && $3 == "ext4" && $4 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }' "$mounts" || fail "MP ext4 lower is not mounted read-only"
+[ "$root_fs" != overlay ] || fail "${subcommand:-mutation}" "overlay root is read-only; use albox-install for user apps"
+[ "$root_fs" = ext4 ] || fail "${subcommand:-mutation}" "unexpected root filesystem $root_fs"
 
 blocks=$(df -P / 2>/dev/null | awk 'NR == 2 { print $4; exit }')
 inodes=$(stat -f -c %f / 2>/dev/null)
 case "$blocks" in
-	''|*[!0-9]*) fail "cannot read free bytes on /" ;;
+	'' | *[!0-9]*) fail "${subcommand:-mutation}" "cannot read free bytes on /" ;;
 esac
 bytes=$((blocks * 1024))
 case "$inodes" in
-	''|*[!0-9]*) fail "cannot read free inodes on /" ;;
+	'' | *[!0-9]*) fail "${subcommand:-mutation}" "cannot read free inodes on /" ;;
 esac
-[ "$bytes" -ge 16777216 ] || fail "only $bytes free bytes on / (need 16777216)"
-[ "$inodes" -ge 128 ] || fail "only $inodes free inodes on / (need 128)"
+[ "$bytes" -ge 16777216 ] || fail "${subcommand:-mutation}" "only $bytes free bytes on / (need 16777216)"
+[ "$inodes" -ge 128 ] || fail "${subcommand:-mutation}" "only $inodes free inodes on / (need 128)"
 
 exec "$real" "$@"
