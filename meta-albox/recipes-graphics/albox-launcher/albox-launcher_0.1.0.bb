@@ -4,7 +4,7 @@ LICENSE = "CLOSED"
 SRC_URI = "git://git@github.com/sg-project/albox-launcher.git;protocol=ssh;branch=main;name=launcher;destsuffix=git \
            git://github.com/sg-project/slint.git;protocol=https;nobranch=1;name=slint;destsuffix=slint \
            file://albox-launcher"
-SRCREV_launcher = "18150adc274b38a13e31e5565ce9ae1ac274ca78"
+SRCREV_launcher = "a0f20dc37ea1fdb4e75f541beedb3236e3371778"
 SRCREV_slint = "6ad7b01768df168db6ae7d2ae76fcdae76db9200"
 SRCREV_FORMAT = "launcher_slint"
 
