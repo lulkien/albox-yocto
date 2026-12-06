@@ -13,19 +13,24 @@ through [`CLAUDE.md`](CLAUDE.md).
 ## First setup
 
 The host needs Docker and Git. Yocto is built in a Debian 12 container so its
-host dependencies do not need to be installed on the workstation. From this
-directory:
+host dependencies do not need to be installed on the workstation. Clone this
+workspace with its pinned layers and start the build container:
 
 ```sh
+git clone --recurse-submodules --shallow-submodules <this-repository-url>
+cd yocto
 ./scripts/setup-layers.sh
 ./scripts/yocto-docker.sh bash
 ```
 
-The first command checks out the Yocto Project `scarthgap` release,
-`meta-openembedded`, and `meta-raspberrypi` at fixed commits. The clones are
-ignored by this repository.
-The Docker wrapper builds the host image on first use, mounts this workspace at
-the same path inside the container, and runs as your host UID/GID.
+An existing clone can skip `--recurse-submodules`: `setup-layers.sh` initializes
+the six external layers from the pinned gitlinks in `.gitmodules`, and absorbs
+any standalone clone in place without re-downloading it. `poky`,
+`meta-openembedded`, `meta-raspberrypi`, `meta-lts-mixins`, `meta-clang` and
+`meta-flutter` are submodules; after switching branches that change a gitlink,
+run `git submodule update --init --depth 1` (or `setup-layers.sh`) again. The
+Docker wrapper builds the host image on first use, mounts this workspace at the
+same path inside the container, and runs as your host UID/GID.
 
 Inside the container, use the repository root as the build directory:
 

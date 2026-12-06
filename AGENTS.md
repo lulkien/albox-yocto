@@ -18,10 +18,13 @@ and image overview is in [`README.md`](README.md).
 - `scripts/` contains `setup-layers.sh`, `yocto-docker.sh`, and
   `bitbake-mcp-init.sh`. `docker/Dockerfile` defines the Debian Bookworm host
   image `solovox-yocto-host:scarthgap`.
-- `poky/`, `meta-openembedded/`, and `meta-raspberrypi/` are pinned external
-  checkouts managed by `scripts/setup-layers.sh`. The repository root is also
-  the BitBake build directory: `conf/`, `downloads/`, `sstate-cache/`, `tmp/`,
-  `cache/`, and `workspace/` live here and are ignored by git.
+- `poky/`, `meta-openembedded/`, `meta-raspberrypi/`, `meta-lts-mixins/`,
+  `meta-clang/`, and `meta-flutter/` are git submodules: `.gitmodules` holds
+  their URLs and the gitlinks hold the exact commits used by the build.
+  `scripts/setup-layers.sh` only initializes/updates them; it has no pin table.
+  The repository root is also the BitBake build directory: `conf/`,
+  `downloads/`, `sstate-cache/`, `tmp/`, `cache/`, and `workspace/` live here
+  and are ignored by git.
 - `/home/kiewn/Projects/alpine-build` is a separate repository; do not modify it
   from this workspace.
 
@@ -99,6 +102,24 @@ Build an image through MCP with `bitbake_recipe(recipe="albox-image-graphics")`
 manifest names GBM `libgbm1` (renamed by `debian.bbclass`); expected graphics
 packages also include `libegl-mesa`, `libgles2-mesa`, `mesa-megadriver`, and
 `ttf-dejavu-sans`. Check repository changes with `git status --short`.
+
+## Submodule workflow
+
+Clone with `git clone --recurse-submodules --shallow-submodules`, or clone and
+run `./scripts/setup-layers.sh` once. The wrapper absorbs any standalone layer
+clone in place, syncs the configured URLs and checks out the pinned gitlinks;
+it does not re-download existing clones. Set local config
+`git config status.submodulesummary true` to see submodule state in `git status`.
+
+After `git switch` or `git merge --squash` changes a gitlink, run
+`git submodule update --init --depth 1` (or `./scripts/setup-layers.sh`) before
+building or checking `git status --short`. A stale submodule shows as
+`M <layer>` until updated. `ignore = dirty` in `.gitmodules` keeps untracked
+build output inside a layer out of the superproject status. Switching to a
+branch predating T658 may need `git submodule deinit --all -f` first. To point a
+layer at a fork, change its `url =` line in `.gitmodules`, run
+`git submodule sync -- <layer>` (or the wrapper), then update that gitlink on the
+branch.
 
 ## Known constraints and caveats
 

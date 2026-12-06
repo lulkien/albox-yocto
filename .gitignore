@@ -1,13 +1,9 @@
-poky/
-meta-openembedded/
-meta-raspberrypi/
 /conf/
 /tmp/
 /downloads/
 /sstate-cache/
 /cache/
 /workspace/
-/meta-lts-mixins/
 /t494-proof/
 /bitbake-build.log
 /bitbake-cookerdaemon.log

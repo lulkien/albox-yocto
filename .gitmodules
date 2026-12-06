@@ -1,0 +1,24 @@
+[submodule "poky"]
+	path = poky
+	url = https://git.yoctoproject.org/poky
+	ignore = dirty
+[submodule "meta-openembedded"]
+	path = meta-openembedded
+	url = https://git.openembedded.org/meta-openembedded
+	ignore = dirty
+[submodule "meta-raspberrypi"]
+	path = meta-raspberrypi
+	url = https://git.yoctoproject.org/meta-raspberrypi
+	ignore = dirty
+[submodule "meta-lts-mixins"]
+	path = meta-lts-mixins
+	url = https://git.yoctoproject.org/meta-lts-mixins
+	ignore = dirty
+[submodule "meta-clang"]
+	path = meta-clang
+	url = https://github.com/kraj/meta-clang.git
+	ignore = dirty
+[submodule "meta-flutter"]
+	path = meta-flutter
+	url = https://github.com/meta-flutter/meta-flutter.git
+	ignore = dirty
