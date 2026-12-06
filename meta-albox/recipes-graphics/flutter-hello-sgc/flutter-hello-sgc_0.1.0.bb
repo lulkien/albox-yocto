@@ -11,6 +11,10 @@ SRC_URI = " \
 
 S = "${WORKDIR}"
 
+PR = "r1"
+
 PUBSPEC_APPNAME = "flutter_hello_sgc"
 
-inherit flutter-app
+ALBOX_APP_TITLE = "Flutter Hello"
+
+inherit albox-flutter-app
