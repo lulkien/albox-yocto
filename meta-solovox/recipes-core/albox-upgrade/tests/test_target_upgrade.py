@@ -384,23 +384,25 @@ exit 0
 """,
             "mount": """#!/bin/sh
 printf 'mount %s\\n' "$*" >> "$ALBOX_TRACE"
-case "$*" in
-  *"-o rw"*)
+options=
+src=
+dst=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -t) shift 2 ;;
+    -o) options=$2; shift 2 ;;
+    -*) shift ;;
+    *)
+      if [ -z "$src" ]; then src=$1; else dst=$1; fi
+      shift
+      ;;
+  esac
+done
+case ",$options," in
+  *",rw,"*)
     printf '/dev/mmcblk0p1 %s ext4 rw 0 0\\n' "$ALBOX_P1_MNT" >> "$ALBOX_MOUNTS"
     ;;
-  *"ro,noload"*)
-    src=
-    dst=
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        -t|-o) shift 2 ;;
-        -*) shift ;;
-        *)
-          if [ -z "$src" ]; then src=$1; else dst=$1; fi
-          shift
-          ;;
-      esac
-    done
+  *",ro,"*)
     while read -r mounted_source mounted_point mounted_type mounted_options rest; do
       [ "$mounted_source" = "$src" ] || continue
       case ",${mounted_options}," in
@@ -410,7 +412,7 @@ case "$*" in
           ;;
       esac
     done < "$ALBOX_MOUNTS"
-    printf '%s %s ext4 ro,noload 0 0\\n' "$ALBOX_DEV/mmcblk0p$T586_INACTIVE_PART" "$ALBOX_INACTIVE_MNT" >> "$ALBOX_MOUNTS"
+    printf '%s %s ext4 %s 0 0\\n' "$ALBOX_DEV/mmcblk0p$T586_INACTIVE_PART" "$ALBOX_INACTIVE_MNT" "$options" >> "$ALBOX_MOUNTS"
     [ -z "${T586_LATE_MOUNT:-}" ] || printf '%s /mnt/late ext4 ro 0 0\\n' "$T586_LATE_MOUNT" >> "$ALBOX_MOUNTS"
     [ -z "${T586_MOUNT_LINES:-}" ] || printf '%s\\n' "$T586_MOUNT_LINES" >> "$ALBOX_MOUNTS"
     ;;
@@ -577,6 +579,30 @@ exec %s -L %s %s mv "$@"
         self.assertEqual(self.state(fixture), before)
         print("TARGET-UPGRADE selection fault: qemu BusyBox leaves selector, active slot and p4 unchanged")
 
+    def test_target_busybox_inactive_ro_mount_stages_consistent_boot_assets(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case("target-ro-stage-" + active, active=active)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
+                self.assertNotIn("staged boot asset differs", output)
+                inactive_dev = "%s/mmcblk0p%s" % (
+                    fixture["env"]["ALBOX_DEV"], "2" if fixture["inactive"] == "A" else "3")
+                self.assertIn("mount -t ext4 -o ro %s %s" % (
+                    inactive_dev, fixture["env"]["ALBOX_INACTIVE_MNT"]), "\n".join(self.trace(fixture)))
+                stage = fixture["case"] / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))
+                for suffix in ("vmlinuz-6.18.53-ophub", "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb"):
+                    self.assertEqual(
+                        (stage / suffix).read_bytes(),
+                        (fixture["case"] / "inactive/boot" / suffix).read_bytes(),
+                    )
+                self.assertEqual(self.state(fixture)["active"], before["active"])
+                self.assertEqual(self.state(fixture)["data"], before["data"])
+        print("TARGET-UPGRADE ro inactive mount stages consistent boot assets under qemu BusyBox")
+
     def test_target_busybox_final_preflight_sees_own_mount_and_external_mount(self):
         fixture = self.make_case("target-late-mount", late_mount="PARTUUID=abcd1234-03")
         before = self.state(fixture)
@@ -586,10 +612,10 @@ exec %s -L %s %s mv "$@"
         self.assertIn("inactive slot is mounted", output)
         self.assertNotIn("REBOOT-REQUEST", output)
         self.assertEqual(self.state(fixture), before)
-        self.assertIn("mount -t ext4 -o ro,noload", "\n".join(self.trace(fixture)))
+        self.assertIn("mount -t ext4 -o ro ", "\n".join(self.trace(fixture)))
         mounts = (fixture["case"] / "proc/mounts").read_text()
         self.assertIn("PARTUUID=abcd1234-03", mounts)
-        print("TARGET-UPGRADE preflight: owned ro,noload mount allowed, late external mount rejected")
+        print("TARGET-UPGRADE preflight: owned ro mount allowed, late external mount rejected")
 
     def test_target_busybox_rejects_foreign_same_basename_source_at_inactive_path(self):
         for active in ("A", "B"):

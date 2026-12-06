@@ -242,22 +242,24 @@ exec /bin/dd "$@"
 """,
     "mount": """#!/bin/sh
 printf 'mount %s\\n' "$*" >> "$ALBOX_TRACE"
-case "$*" in
-  *"-o rw"*) [ "${T586_FAIL_P1_RW:-0}" = 0 ] || exit 1 ;;
-  *"ro,noload"*)
+options=
+src=
+dst=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -t) shift 2 ;;
+    -o) options=$2; shift 2 ;;
+    -*) shift ;;
+    *)
+      if [ -z "$src" ]; then src=$1; else dst=$1; fi
+      shift
+      ;;
+  esac
+done
+case ",$options," in
+  *",rw,"*) [ "${T586_FAIL_P1_RW:-0}" = 0 ] || exit 1 ;;
+  *",ro,"*)
     [ "${T586_FAIL_RO:-0}" = 0 ] || exit 1
-    src=
-    dst=
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        -t|-o) shift 2 ;;
-        -*) shift ;;
-        *)
-          if [ -z "$src" ]; then src=$1; else dst=$1; fi
-          shift
-          ;;
-      esac
-    done
     while read -r mounted_source mounted_point mounted_type mounted_options rest; do
       [ "$mounted_source" = "$src" ] || continue
       case ",${mounted_options}," in
@@ -268,8 +270,8 @@ case "$*" in
       esac
     done < "$ALBOX_MOUNTS"
     if [ "${T586_OWN_MOUNT:-0}" = 1 ]; then
-      printf '%s %s ext4 ro,noload 0 0\\n' \
-        "$ALBOX_DEV/mmcblk0p${T586_INACTIVE_PART:-3}" "$ALBOX_INACTIVE_MNT" >> "$ALBOX_MOUNTS"
+      printf '%s %s ext4 %s 0 0\\n' \
+        "$ALBOX_DEV/mmcblk0p${T586_INACTIVE_PART:-3}" "$ALBOX_INACTIVE_MNT" "$options" >> "$ALBOX_MOUNTS"
     fi
     if [ -n "${T586_LATE_MOUNT:-}" ]; then
       printf '%s /mnt/late ext4 ro 0 0\\n' "$T586_LATE_MOUNT" >> "$ALBOX_MOUNTS"
@@ -300,6 +302,26 @@ exit 0
     "cp": """#!/bin/sh
 printf 'cp %s\\n' "$*" >> "$ALBOX_TRACE"
 [ "${T586_FAIL_STAGE_CP:-0}" = 0 ] || exit 1
+exec /bin/cp "$@"
+""",
+    "stale-cp": """#!/bin/sh
+printf 'cp %s\\n' "$*" >> "$ALBOX_TRACE"
+src=
+dst=
+for arg in "$@"; do
+  case "$arg" in
+    -*) continue ;;
+    *)
+      if [ -z "$src" ]; then src=$arg; else dst=$arg; fi
+      ;;
+  esac
+done
+if grep -q " $ALBOX_INACTIVE_MNT ext4 .*noload" "$ALBOX_MOUNTS" && [ "$src" = "${ALBOX_INACTIVE_MNT}/boot/." ]; then
+  mkdir -p "$dst/dtbs/allwinner"
+  printf 'stale-kernel\\n' > "$dst/vmlinuz-6.18.53-ophub"
+  printf 'stale-dtb\\n' > "$dst/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb"
+  exit 0
+fi
 exec /bin/cp "$@"
 """,
     "mv": """#!/bin/sh
@@ -578,6 +600,10 @@ class UpgradeTest(unittest.TestCase):
             stub = case / "bin" / name
             write(stub, body)
             stub.chmod(0o755)
+        if options.get("stale_noload_copy"):
+            stub = case / "bin/cp"
+            write(stub, STUBS["stale-cp"])
+            stub.chmod(0o755)
         writer_py = case / "bin/writer-stub.py"
         write(writer_py, WRITER_PY % (BLOCK_DATA, SLOT_BYTES))
         writer_py.chmod(0o755)
@@ -631,6 +657,7 @@ class UpgradeTest(unittest.TestCase):
             "T586_FAIL_SYNC_CALL": str(options.get("fail_sync_call", "")),
             "T586_FAIL_DISK_ID": "1" if options.get("fail_disk_id") else "0",
             "T586_OWN_MOUNT": "1" if options.get("own_mount") else "0",
+            "T586_STALE_NOLOAD": "1" if options.get("stale_noload_copy") else "",
             "T586_INACTIVE_PART": "2" if inactive_slot == "A" else "3",
             "T586_LATE_MOUNT": options.get("late_mount", ""),
             "T586_MOUNT_LINES": mount_lines,
@@ -658,8 +685,9 @@ class UpgradeTest(unittest.TestCase):
         }
 
     def run_upgrade(self, fixture, *args):
+        script = fixture.get("script", str(UPGRADE))
         return subprocess.run(
-            ["/bin/sh", str(UPGRADE), fixture["url"], *args],
+            ["/bin/sh", script, fixture["url"], *args],
             env=fixture["env"], cwd=str(fixture["path"]),
             capture_output=True, text=True, timeout=60,
         )
@@ -716,6 +744,61 @@ class UpgradeTest(unittest.TestCase):
                 self.assertIn("writer ", "\n".join(self.trace(fixture)))
                 print("PASS live %s->%s: DEFAULT selects inactive, staged boot assets, reboot after success" % (active, fixture["inactive"]))
 
+    def test_inactive_ro_mount_avoids_noload_stage_copy_mismatch(self):
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                fixture = self.make_case(
+                    "stale-noload-" + active, active=active, own_mount=True,
+                    stale_noload_copy=True,
+                )
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = self.output(result)
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
+                self.assertNotIn("staged boot asset differs", output)
+                inactive = fixture["inactive"]
+                stage = fixture["path"] / ("p1/slots/%s/%s/boot" % (inactive, STAMP))
+                for suffix in ("vmlinuz-6.18.53-ophub", "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb"):
+                    self.assertEqual(
+                        (stage / suffix).read_bytes(),
+                        (fixture["path"] / "inactive/boot" / suffix).read_bytes(),
+                    )
+                self.assertIn(
+                    "mount -t ext4 -o ro %s %s" % (
+                        fixture["env"]["ALBOX_DEV"] + "/mmcblk0p%s" % ("2" if inactive == "A" else "3"),
+                        fixture["env"]["ALBOX_INACTIVE_MNT"],
+                    ),
+                    "\n".join(self.trace(fixture)),
+                )
+                mounts = (fixture["path"] / "proc/mounts").read_text()
+                self.assertIn("%s %s ext4 ro 0 0" % (
+                    fixture["env"]["ALBOX_DEV"] + "/mmcblk0p%s" % ("2" if inactive == "A" else "3"),
+                    fixture["env"]["ALBOX_INACTIVE_MNT"],
+                ), mounts)
+                self.assertEqual(self.state(fixture)["active"], before["active"])
+                self.assertEqual(self.state(fixture)["data"], before["data"])
+        print("PASS inactive ro mount: staged boot assets match source, no noload stale-copy mismatch")
+
+        stale = self.make_case("stale-noload-source", own_mount=True, stale_noload_copy=True)
+        source = FILES / "albox-upgrade"
+        original = source.read_text()
+        self.assertIn('mount -t ext4 -o ro "$INACTIVE" "$INACTIVE_MNT"', original)
+        old_script = stale["path"] / "albox-upgrade-noload"
+        write(old_script, original.replace(
+            'mount -t ext4 -o ro "$INACTIVE" "$INACTIVE_MNT"',
+            'mount -t ext4 -o ro,noload "$INACTIVE" "$INACTIVE_MNT"',
+        ))
+        old_script.chmod(0o755)
+        stale["script"] = str(old_script)
+        result = self.run_upgrade(stale)
+        output = self.output(result)
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("staged boot asset differs: vmlinuz-6.18.53-ophub", output)
+        self.assertNotIn("UPGRADE-OK", output)
+        self.assertNotIn("REBOOT-REQUEST", output)
+        print("PASS regression: ro,noload reproduces staged boot asset differs")
+
     def test_final_preflight_ignores_owned_mount_but_rejects_external_mount(self):
         for active in ("A", "B"):
             with self.subTest(active=active):
@@ -733,9 +816,9 @@ class UpgradeTest(unittest.TestCase):
                 self.assertNotIn("UPGRADE-OK", output)
                 self.assertEqual(self.state(fixture), before)
                 mounts = (fixture["path"] / "proc/mounts").read_text()
-                self.assertIn("ro,noload", mounts)
+                self.assertIn("ext4 ro 0 0", mounts)
                 self.assertIn(alias, mounts)
-        print("PASS final preflight: own ro,noload mount allowed, external alias rejected, selector unchanged")
+        print("PASS final preflight: own ro mount allowed, external alias rejected, selector unchanged")
 
     def test_final_preflight_rejects_wrong_source_and_rw_mounts_at_inactive_path(self):
         for active in ("A", "B"):

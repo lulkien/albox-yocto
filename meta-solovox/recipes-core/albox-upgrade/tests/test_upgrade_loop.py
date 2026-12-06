@@ -369,7 +369,7 @@ if [ "@SHORT_MODE@" = 1 ]; then
   echo "CID_NOISE=$(grep -Eci 'can.t open|cannot open' "$CASE/upgrade.out" || true)"
   echo "REBOOT_CALLS=$(grep -c '^REBOOT ' "$CALLS" || true)"
   echo "WRITER_CALLS=$(grep -c '^WRITER ' "$CALLS" || true)"
-  echo "MOUNT_RO_CALLS=$(grep -c '^MOUNT -t ext4 -o ro,noload ' "$CALLS" || true)"
+  echo "MOUNT_RO_CALLS=$(grep -cE '^MOUNT -t ext4 -o ro(,noload)? ' "$CALLS" || true)"
 
   rm -f /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p4
   chmod -R a+rwX "$CASE" 2>/dev/null || true
@@ -398,7 +398,7 @@ echo "GAP_PRESERVED=$GAP_PRESERVED"
 echo "FSCK_RC=$?"
 cat "$CASE/fsck.out"
 
-mount -t ext4 -o ro,noload "${LOOP}p@INACTIVE_PART@" "$CASE/inactive" || exit 1
+mount -t ext4 -o ro "${LOOP}p@INACTIVE_PART@" "$CASE/inactive" || exit 1
 cmp -s "@BOOT_SOURCE@/boot/vmlinuz-6.18.53-ophub" "$CASE/inactive/boot/vmlinuz-6.18.53-ophub"
 echo "STAGED_SOURCE_MATCH=$?"
 

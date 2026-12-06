@@ -369,9 +369,8 @@ own_inactive_mount() {
 		*) return 1 ;;
 	esac
 	case ",${4:-}," in
-		*,noload,*) return 0 ;;
-		*,norecovery,*) return 0 ;;
-		*) return 1 ;;
+		*,rw,*) return 1 ;;
+		*) return 0 ;;
 	esac
 }
 
@@ -479,7 +478,7 @@ restore_inactive_identity() {
 
 check_inactive() {
 	mkdir -p "$INACTIVE_MNT" || die "cannot create inactive mount point"
-	mount -t ext4 -o ro,noload "$INACTIVE" "$INACTIVE_MNT" || die "inactive ro,noload mount failed"
+	mount -t ext4 -o ro "$INACTIVE" "$INACTIVE_MNT" || die "inactive ro mount failed"
 	INACTIVE_MOUNTED=1
 	layout=$(cat "$INACTIVE_MNT/etc/albox-rootfs-layout" 2>/dev/null) || layout=
 	[ "$layout" = duo ] || die "inactive layout stamp is not duo: actual=${layout:-none}"
