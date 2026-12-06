@@ -487,6 +487,8 @@ def deployed_payload(slot, directory, rootfs, bmap):
         ("boot/vmlinuz-6.18.53-ophub", "boot/vmlinuz-6.18.53-ophub"),
         ("boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb",
          "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb"),
+        ("boot/albox-mp-initramfs.cpio.gz", "boot/albox-mp-initramfs.cpio.gz"),
+        ("boot/extlinux/extlinux.conf", "boot/extlinux/extlinux.conf"),
     ):
         path = stage / target
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -496,6 +498,26 @@ def deployed_payload(slot, directory, rootfs, bmap):
 
 def payload_name(slot):
     return "solovox-albox-image-graphics-duo-rootfs-%s-%s.rootfs" % (slot, STAMP)
+
+
+def selector_text(slot, initrd=True, append_mode="ro"):
+    other = "B" if slot == "A" else "A"
+    partuuid = "02" if slot == "A" else "03"
+    other_uuid = "03" if slot == "A" else "02"
+    initrd_line = "  INITRD /boot/albox-mp-initramfs.cpio.gz\n" if initrd else ""
+    return """DEFAULT bsp-%s
+TIMEOUT 30
+
+LABEL bsp-%s
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+  APPEND root=PARTUUID=abcd1234-%s rw
+
+LABEL bsp-%s
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+%s  APPEND root=PARTUUID=abcd1234-%s %s
+""" % (other, other, other_uuid, slot, initrd_line, partuuid, append_mode)
 
 
 def slot_payload(slot, directory):
@@ -510,6 +532,8 @@ def slot_payload(slot, directory):
         (stage / "etc/fstab", "PARTUUID=abcd1234-%s / ext4 ro,noatime 0 1\n" % part),
         (stage / "boot/vmlinuz-6.18.53-ophub", ("kernel-%s-%s\n" % (slot, STAMP)).encode() + b"K" * (42 * MIB)),
         (stage / "boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", ("dtb-%s-%s\n" % (slot, STAMP)).encode() + b"D" * (3 * MIB)),
+        (stage / "boot/albox-mp-initramfs.cpio.gz", ("initramfs-%s-%s\n" % (slot, STAMP)).encode() + b"I" * (2 * MIB)),
+        (stage / "boot/extlinux/extlinux.conf", selector_text(slot)),
     ):
         write(path, content)
     subprocess.run(["truncate", "-s", str(SLOT_BYTES), str(payload)], check=True)

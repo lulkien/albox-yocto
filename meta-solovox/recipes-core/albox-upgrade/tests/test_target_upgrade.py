@@ -86,6 +86,26 @@ def selector_text(active, staged=False):
     return "".join(lines)
 
 
+def inactive_selector(slot, initrd=True, append_mode="ro"):
+    other = "B" if slot == "A" else "A"
+    target_uuid = "abcd1234-0%s" % ("2" if slot == "A" else "3")
+    other_uuid = "abcd1234-0%s" % ("3" if slot == "A" else "2")
+    initrd_line = "  INITRD /boot/albox-mp-initramfs.cpio.gz\n" if initrd else ""
+    return """DEFAULT bsp-%s
+TIMEOUT 30
+
+LABEL bsp-%s
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+  APPEND root=PARTUUID=%s rw rootfstype=ext4 rootwait console=ttyS0,115200
+
+LABEL bsp-%s
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+%s  APPEND root=PARTUUID=%s %s rootfstype=ext4 rootwait console=ttyS0,115200
+""" % (other, other, other_uuid, slot, initrd_line, target_uuid, append_mode)
+
+
 def write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content.encode() if isinstance(content, str) else content)
@@ -232,7 +252,7 @@ class TargetUpgradeTest(unittest.TestCase):
         shutil.rmtree(case, ignore_errors=True)
         for directory in (
             case / "bin", case / "work", case / "active/etc", case / "inactive/etc",
-            case / "inactive/boot/dtbs/allwinner", case / "p1/extlinux",
+            case / "inactive/boot/dtbs/allwinner", case / "inactive/boot/extlinux", case / "p1/extlinux",
             case / "p1/boot/vmlinuz", case / "p1/boot/dtbs/allwinner",
             case / "sys/block/mmcblk0/device", case / "sys/block/mmcblk1/device",
             case / "sys/block/mmcblk1boot0/device", case / "sys/block/mmcblk1boot1/device",
@@ -263,6 +283,8 @@ class TargetUpgradeTest(unittest.TestCase):
             (case / "inactive/etc/fstab", "/dev/root / ext4 ro 0 1\n"),
             (case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive),
             (case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive),
+            (case / "inactive/boot/extlinux/extlinux.conf", inactive_selector(inactive)),
+            (case / "inactive/boot/albox-mp-initramfs.cpio.gz", "initramfs-%s\n" % inactive),
             (case / "p1/extlinux/extlinux.conf", selector_text(active, options.get("staged_active", False))),
             (case / "p1/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active),
             (case / "p1/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % active),
@@ -548,6 +570,31 @@ exec %s -L %s %s mv "$@"
                 self.assertEqual(self.state(fixture)["active"], before["active"])
                 self.assertEqual(self.state(fixture)["data"], before["data"])
         print("TARGET-UPGRADE A->B/B->A: qemu BusyBox, compiled writer, DEFAULT inactive, reboot after success")
+
+    def test_target_busybox_new_image_selector_drives_initrd_transition(self):
+        for active in ("A", "B"):
+            for initrd in (True, False):
+                with self.subTest(active=active, initrd=initrd):
+                    fixture = self.make_case("target-selector-%s-%s" % (active, initrd), active=active)
+                    selector_name = "inactive/boot/extlinux/extlinux.conf"
+                    (fixture["case"] / selector_name).write_text(
+                        inactive_selector(fixture["inactive"], initrd=initrd,
+                                          append_mode="ro" if initrd else "rw"))
+                    result = self.run_upgrade(fixture)
+                    output = result.stdout + result.stderr
+                    self.assertEqual(result.returncode, 0, output)
+                    self.assertIn("UPGRADE-OK active=%s selected=%s" % (
+                        active, fixture["inactive"]), output)
+                    staged = (fixture["case"] / (
+                        "p1/slots/%s/%s/boot/extlinux/extlinux.conf" % (fixture["inactive"], STAMP)
+                    )).read_text()
+                    self.assertEqual("  INITRD /boot/albox-mp-initramfs.cpio.gz" in staged, initrd)
+                    entry = re.search(r"LABEL bsp-%s\n((?:  .*\n)+)" % fixture["inactive"],
+                                      fixture["selector"].read_text())
+                    self.assertIsNotNone(entry)
+                    self.assertEqual("  INITRD " in entry.group(1), initrd)
+                    self.assertEqual(" ro rootfstype=ext4" in entry.group(1), initrd)
+        print("TARGET-UPGRADE new-image selector drives INITRD/APPEND under qemu BusyBox")
 
     def test_target_busybox_rejects_wrong_layout_payload_and_slot(self):
         scenarios = (

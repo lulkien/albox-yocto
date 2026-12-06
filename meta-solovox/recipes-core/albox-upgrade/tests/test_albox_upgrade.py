@@ -58,6 +58,25 @@ LABEL bsp-B
   APPEND root=PARTUUID=abcd1234-03 rw rootfstype=ext4 rootwait console=ttyS0,115200
 """
 
+def inactive_selector(slot, initrd=True, append_mode="ro", partuuid=None):
+    other = "B" if slot == "A" else "A"
+    target_uuid = partuuid or ("abcd1234-0%s" % ("2" if slot == "A" else "3"))
+    other_uuid = "abcd1234-0%s" % ("3" if slot == "A" else "2")
+    initrd_line = "  INITRD /boot/albox-mp-initramfs.cpio.gz\n" if initrd else ""
+    return """DEFAULT bsp-%s
+TIMEOUT 30
+
+LABEL bsp-%s
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+  APPEND root=PARTUUID=%s rw rootfstype=ext4 rootwait console=ttyS0,115200
+
+LABEL bsp-%s
+  LINUX /boot/vmlinuz-6.18.53-ophub
+  FDT /boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb
+%s  APPEND root=PARTUUID=%s %s rootfstype=ext4 rootwait console=ttyS0,115200
+""" % (other, other, other_uuid, slot, initrd_line, target_uuid, append_mode)
+
 
 def write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -497,7 +516,7 @@ class UpgradeTest(unittest.TestCase):
             case / "dev", case / "proc", case / "active/etc", case / "p1/extlinux",
             case / "p1/boot/vmlinuz", case / "p1/boot/dtbs/allwinner",
             case / "inactive/etc", case / "inactive/boot",
-            case / "inactive/boot/dtbs/allwinner", case / "work",
+            case / "inactive/boot/dtbs/allwinner", case / "inactive/boot/extlinux", case / "work",
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -590,6 +609,10 @@ class UpgradeTest(unittest.TestCase):
             write(case / "inactive/etc/albox-mp-lower-id", options.get("inactive_lower_id", "duo-" + "a" * 64) + "\n")
         write(case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive_slot)
         write(case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive_slot)
+        selector_text = options.get("inactive_selector", inactive_selector(inactive_slot))
+        write(case / "inactive/boot/extlinux/extlinux.conf", selector_text)
+        if "INITRD /boot/albox-mp-initramfs.cpio.gz" in selector_text:
+            write(case / "inactive/boot/albox-mp-initramfs.cpio.gz", "initramfs-%s\n" % inactive_slot)
 
         mounts = "LABEL=rootfs / ext4 rw 0 0\n"
         mounts += "".join(line + "\n" for line in options.get("mounts", []))
@@ -714,6 +737,101 @@ class UpgradeTest(unittest.TestCase):
         match = re.search(r"LABEL bsp-%s\n((?:  .*\n)+)" % label, text)
         self.assertIsNotNone(match, text)
         return match.group(1)
+
+    def test_new_image_selector_drives_staged_entry_in_both_directions(self):
+        for active in ("A", "B"):
+            for profile in ("mp", "non-mp"):
+                with self.subTest(active=active, profile=profile):
+                    initrd = profile == "mp"
+                    mode = "ro" if initrd else "rw"
+                    inactive = "B" if active == "A" else "A"
+                    selector = inactive_selector(inactive, initrd=initrd, append_mode=mode)
+                    fixture = self.make_case(
+                        "profile-%s-%s" % (active, profile), active=active,
+                        inactive_selector=selector, overlay=initrd,
+                    )
+                    before = self.state(fixture)
+                    result = self.run_upgrade(fixture)
+                    output = self.output(result)
+                    self.assertEqual(result.returncode, 0, output)
+                    self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
+                    staged = self.selector_label(fixture["selector"].read_text(), fixture["inactive"])
+                    if initrd:
+                        self.assertIn("  INITRD /slots/%s/%s/boot/albox-mp-initramfs.cpio.gz" % (
+                            fixture["inactive"], STAMP), staged)
+                        self.assertIn("root=PARTUUID=abcd1234-0%s ro " % (
+                            "2" if fixture["inactive"] == "A" else "3"), staged)
+                    else:
+                        self.assertNotIn("INITRD", staged)
+                        self.assertIn("root=PARTUUID=abcd1234-0%s rw " % (
+                            "2" if fixture["inactive"] == "A" else "3"), staged)
+                    self.assertEqual(
+                        self.selector_label(fixture["selector"].read_text(), active),
+                        self.selector_label(SELECTOR.replace("DEFAULT bsp-A", "DEFAULT bsp-" + active), active),
+                    )
+                    self.assertEqual(self.state(fixture)["active"], before["active"])
+                    self.assertEqual(self.state(fixture)["data"], before["data"])
+        print("PASS MP<->non-MP: inactive entry, INITRD presence and APPEND mode follow the new image")
+
+    def test_selector_transition_follows_new_image_both_ways(self):
+        for active in ("A", "B"):
+            for new_initrd in (True, False):
+                with self.subTest(active=active, new_initrd=new_initrd):
+                    inactive = "B" if active == "A" else "A"
+                    selector = inactive_selector(
+                        inactive, initrd=new_initrd, append_mode="ro" if new_initrd else "rw")
+                    fixture = self.make_case(
+                        "initrd-transition-%s-%s" % (active, new_initrd),
+                        active=active, inactive_selector=selector,
+                    )
+                    before = self.state(fixture)
+                    result = self.run_upgrade(fixture)
+                    output = self.output(result)
+                    self.assertEqual(result.returncode, 0, output)
+                    staged = self.selector_label(fixture["selector"].read_text(), fixture["inactive"])
+                    self.assertEqual("INITRD" in staged, new_initrd)
+                    self.assertEqual(" ro rootfstype=ext4" in staged, new_initrd)
+                    self.assertEqual(" rw rootfstype=ext4" in staged, not new_initrd)
+                    self.assertEqual(self.state(fixture)["active"], before["active"])
+                    self.assertEqual(self.state(fixture)["data"], before["data"])
+        print("PASS INITRD add/remove: staged entry and APPEND mode switch with the new image")
+
+    def test_invalid_new_image_selector_aborts_before_pruning_or_selection(self):
+        scenarios = (
+            ("missing-conf", lambda f: (f["path"] / "inactive/boot/extlinux/extlinux.conf").unlink(),
+             "inactive selector is missing or not a readable regular file"),
+            ("missing-label", lambda f: write(
+                f["path"] / "inactive/boot/extlinux/extlinux.conf",
+                re.sub(r"LABEL bsp-%s(?=\n  LINUX)" % f["inactive"], "LABEL bsp-X",
+                       inactive_selector(f["inactive"]), count=1)),
+             "unsafe inactive selector entry"),
+            ("wrong-partuuid", lambda f: write(
+                f["path"] / "inactive/boot/extlinux/extlinux.conf",
+                inactive_selector(f["inactive"], partuuid="abcd1234-02" if f["inactive"] == "B" else "abcd1234-03")),
+             "unsafe inactive selector entry"),
+            ("missing-asset", lambda f: write(
+                f["path"] / "inactive/boot/extlinux/extlinux.conf",
+                inactive_selector(f["inactive"]).replace(
+                    "LINUX /boot/vmlinuz-6.18.53-ophub", "LINUX /boot/missing-kernel")),
+             "missing inactive boot asset"),
+        )
+        for active in ("A", "B"):
+            for name, mutate, expected in scenarios:
+                with self.subTest(active=active, name=name):
+                    fixture = self.make_case("invalid-selector-%s-%s" % (active, name), active=active)
+                    mutate(fixture)
+                    before = self.state(fixture)
+                    result = self.run_upgrade(fixture)
+                    output = self.output(result)
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertIn(expected, output)
+                    self.assertNotIn("UPGRADE-OK", output)
+                    self.assertNotIn("REBOOT-REQUEST", output)
+                    self.assertEqual(self.state(fixture), before)
+                    self.assertFalse(list((fixture["path"] / "p1/slots").rglob(".boot.*")))
+                    self.assertFalse((fixture["path"] / (
+                        "p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))).exists())
+        print("PASS invalid new-image selector: missing conf/label, wrong PARTUUID and missing asset abort without selection")
 
     def test_a_to_b_and_b_to_a_success(self):
         for active in ("A", "B"):

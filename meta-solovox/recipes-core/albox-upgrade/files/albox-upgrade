@@ -476,10 +476,42 @@ restore_inactive_identity() {
 	blockdev --flushbufs "$INACTIVE" || die "blockdev --flushbufs failed on $INACTIVE"
 }
 
+validate_inactive_selector() {
+	conf=$1
+	[ -f "$conf" ] && [ ! -L "$conf" ] && [ -r "$conf" ] ||
+		die "inactive selector is missing or not a readable regular file: $conf"
+	conf_path=$(canonical_path "$conf") || die "cannot resolve inactive selector: $conf"
+	inactive_root=$(canonical_path "$INACTIVE_MNT") || die "cannot resolve inactive mount: $INACTIVE_MNT"
+	case "$conf_path" in
+		"$inactive_root"/*) ;;
+		*) die "inactive selector is outside the inactive mount: $conf" ;;
+	esac
+	case "$conf" in *..*|*//*|*'\\'*) die "unsafe inactive selector path: $conf" ;; esac
+	awk -v label="bsp-$INACTIVE_SLOT" -v partuuid="$INACTIVE_PARTUUID" '
+		$1 == "LABEL" { inside = ($2 == label); if (inside) count++; next }
+		!inside || NF == 0 || $1 ~ /^#/ { next }
+		$1 == "LINUX" || $1 == "FDT" || $1 == "INITRD" {
+			if (NF != 2 || $2 !~ /^\/boot\// || directives[$1]++) bad = 1
+			else if ($2 ~ /\.\.|\\|\/\//) bad = 1
+			next
+		}
+		$1 == "APPEND" {
+			if (append++ || !index($0, "root=PARTUUID=" partuuid)) bad = 1
+			for (i = 2; i <= NF; i++)
+				if ($i ~ /^\// || $i ~ /=\// || $i ~ /\/boot\// || $i ~ /\/slots\//) bad = 1
+			next
+		}
+		{ bad = 1 }
+		END { if (count != 1 || !("LINUX" in directives) || !append || bad) exit 1 }
+	' "$conf" || die "unsafe inactive selector entry: $conf"
+}
+
 check_inactive() {
 	mkdir -p "$INACTIVE_MNT" || die "cannot create inactive mount point"
 	mount -t ext4 -o ro "$INACTIVE" "$INACTIVE_MNT" || die "inactive ro mount failed"
 	INACTIVE_MOUNTED=1
+	INACTIVE_CONF="$INACTIVE_MNT/boot/extlinux/extlinux.conf"
+	validate_inactive_selector "$INACTIVE_CONF"
 	layout=$(cat "$INACTIVE_MNT/etc/albox-rootfs-layout" 2>/dev/null) || layout=
 	[ "$layout" = duo ] || die "inactive layout stamp is not duo: actual=${layout:-none}"
 	STAMP=$(cat "$INACTIVE_MNT/etc/albox-build" 2>/dev/null) || STAMP=
@@ -647,20 +679,42 @@ stage_boot() {
 
 rewrite_selector() {
 	conf=$1
+	new_image_conf=$2
 	[ "$(grep -c '^DEFAULT bsp-' "$conf")" = 1 ] || die "unexpected selector DEFAULT"
 	grep -q "^DEFAULT bsp-$ACTIVE_SLOT\$" "$conf" || die "selector DEFAULT does not name active slot"
 	NEW_CONF="$WORK/extlinux.conf.$$.new"
 	awk -v label="bsp-$INACTIVE_SLOT" -v prefix="$STAGE_PREFIX" -v selected="bsp-$INACTIVE_SLOT" '
-		$1 == "DEFAULT" { print "DEFAULT " selected; next }
-		$1 == "LABEL" { inside = ($2 == label) }
-		inside && ($1 == "LINUX" || $1 == "FDT" || $1 == "INITRD") {
-			ref = $2
-			sub(/^.*\/boot\//, "", ref)
-			print "  " $1 " " prefix "/" ref
+		FILENAME == ARGV[1] {
+			if ($1 == "LABEL") { capture = ($2 == label); next }
+			if (!capture || NF == 0 || $1 ~ /^#/) next
+			if ($1 == "LINUX" || $1 == "FDT" || $1 == "INITRD") {
+				ref = $2
+				sub(/^.*\/boot\//, "", ref)
+				new_lines[++count] = "  " $1 " " prefix "/" ref
+			} else {
+				new_lines[++count] = $0
+			}
 			next
 		}
-		{ print }
-	' "$conf" > "$NEW_CONF" || die "cannot stage selector"
+		$1 == "LABEL" && $2 == label {
+			print "LABEL " label
+			for (i = 1; i <= count; i++) print new_lines[i]
+			skip = 1
+			next
+		}
+		$1 == "LABEL" { skip = 0 }
+		skip && NF && $1 !~ /^#/ { next }
+		$1 == "DEFAULT" { print "DEFAULT " selected; next }
+		!skip { print }
+	' "$new_image_conf" "$conf" > "$NEW_CONF" || die "cannot stage selector"
+	inactive_replaced=$(grep -c "^LABEL bsp-$INACTIVE_SLOT\$" "$NEW_CONF")
+	[ "$inactive_replaced" = 1 ] || die "new image selector entry was not staged"
+	inactive_selector=$(awk -v label="bsp-$INACTIVE_SLOT" '
+		$1 == "LABEL" { if (inside) exit; inside = ($2 == label) }
+		inside { print; next }
+	' "$NEW_CONF")
+	printf '%s\n' "$inactive_selector" | grep -q "root=PARTUUID=$INACTIVE_PARTUUID" ||
+		die "staged selector does not target inactive slot"
 	for ref in $(selector_label "$INACTIVE_SLOT" "$NEW_CONF"); do
 		case "$ref" in
 			"$STAGE_PREFIX"/*) ;;
@@ -678,7 +732,6 @@ rewrite_selector() {
 	' "$NEW_CONF")
 	[ "$active_before" = "$active_after" ] || die "active selector entry changed"
 	grep -q "^DEFAULT bsp-$INACTIVE_SLOT\$" "$NEW_CONF" || die "staged selector does not select inactive slot"
-	[ "$(grep -c 'root=PARTUUID=' "$conf")" = "$(grep -c 'root=PARTUUID=' "$NEW_CONF")" ] || die "selector root entries changed"
 }
 
 select_slot() {
@@ -760,8 +813,8 @@ P1_MOUNTED=1
 P1_CONF="$P1_MNT/extlinux/extlinux.conf"
 [ -f "$P1_CONF" ] && [ -r "$P1_CONF" ] || die "p1 selector is missing"
 boot_space_and_prune
-stage_boot "$P1_CONF" "$STAMP"
-rewrite_selector "$P1_CONF"
+stage_boot "$INACTIVE_CONF" "$STAMP"
+rewrite_selector "$P1_CONF" "$INACTIVE_CONF"
 preflight postwrite || die "state changed before selector replacement"
 select_slot "$P1_CONF"
 
