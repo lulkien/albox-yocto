@@ -11,6 +11,7 @@ SRC_URI += " \
     file://flutter_window.h \
     file://flutter_window.cc \
     file://command_options.h \
+    file://bundle_path.h \
     file://flutter_embedder_options.h \
     file://moonfin_video_plugin.h \
     file://moonfin_video_plugin.cc \
@@ -37,7 +38,7 @@ LDFLAGS:append = " -Wl,-rpath,${datadir}/flutter/${FLUTTER_SDK_VERSION}/release/
 do_configure:prepend() {
     install -d ${WORKDIR}/moonfin-runner/cmake ${WORKDIR}/moonfin-runner/flutter
     install -m 0644 ${WORKDIR}/main.cc ${WORKDIR}/flutter_window.h ${WORKDIR}/flutter_window.cc \
-        ${WORKDIR}/command_options.h ${WORKDIR}/flutter_embedder_options.h \
+        ${WORKDIR}/command_options.h ${WORKDIR}/bundle_path.h ${WORKDIR}/flutter_embedder_options.h \
         ${WORKDIR}/moonfin_video_plugin.h ${WORKDIR}/moonfin_video_plugin.cc \
         ${WORKDIR}/moonfin-runner
     install -m 0644 ${WORKDIR}/generated_plugin_registrant.h \

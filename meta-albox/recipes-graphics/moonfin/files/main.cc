@@ -10,6 +10,7 @@
 #include <string>
 #include <csignal>
 
+#include "bundle_path.h"
 #include "flutter_embedder_options.h"
 #include "flutter_window.h"
 
@@ -25,7 +26,7 @@ int main(int argc, char** argv) {
   }
 
   // Creates the Flutter project.
-  const auto bundle_path = options.BundlePath();
+  const auto bundle_path = ResolveBundlePath(options.BundlePath());
   const std::wstring fl_path(bundle_path.begin(), bundle_path.end());
   flutter::DartProject project(fl_path);
   auto command_line_arguments = std::vector<std::string>();
