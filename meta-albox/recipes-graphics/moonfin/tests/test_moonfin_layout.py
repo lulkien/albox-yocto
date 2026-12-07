@@ -167,7 +167,13 @@ def test_ipk_layout():
     manifest = app_toml(path)
     assert manifest["name"] == "Moonfin"
     assert manifest["version"] == "3.1.1"
-    assert manifest["command"] == ["moonfin-runner", "-b", "."]
+    assert manifest["command"] == ["moonfin-runner", "-b", "${ALBOX_APP_DIR}"]
+    assert manifest["env"] == {
+        "HOME": "${ALBOX_DATA_DIR}",
+        "XDG_DATA_HOME": "${ALBOX_DATA_DIR}",
+        "XDG_CONFIG_HOME": "${ALBOX_DATA_DIR}",
+        "XDG_CACHE_HOME": "${ALBOX_DATA_DIR}",
+    }
 
 
 def test_albox_install_relocates_moonfin(tmp_path):
@@ -196,8 +202,14 @@ def test_albox_install_relocates_moonfin(tmp_path):
 
     installed_manifest = data / "apps/moonfin/app.toml"
     assert installed_manifest.is_file()
-    assert tomllib.loads(installed_manifest.read_text(encoding="utf-8"))["command"] == [
-        "moonfin-runner", "-b", "."]
+    installed = tomllib.loads(installed_manifest.read_text(encoding="utf-8"))
+    assert installed["command"] == ["moonfin-runner", "-b", "${ALBOX_APP_DIR}"]
+    assert installed["env"] == {
+        "HOME": "${ALBOX_DATA_DIR}",
+        "XDG_DATA_HOME": "${ALBOX_DATA_DIR}",
+        "XDG_CONFIG_HOME": "${ALBOX_DATA_DIR}",
+        "XDG_CACHE_HOME": "${ALBOX_DATA_DIR}",
+    }
     bundle_lib = "usr/apps/moonfin/lib/libapp.so"
     assert (data / "apps/moonfin/lib/libapp.so").read_bytes() == ipk_file(ipk, bundle_lib)
 

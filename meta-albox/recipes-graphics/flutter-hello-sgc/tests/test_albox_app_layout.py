@@ -116,6 +116,7 @@ def fixture(base, prefix="/opt/apps", app_id="hello", values=None):
         "ALBOX_APP_TITLE": "Hello App",
         "ALBOX_APP_VERSION": "1.0.0",
         "ALBOX_APP_COMMAND": "runner -b /opt/apps/hello",
+        "ALBOX_APP_ENV": "",
         "ALBOX_APP_ICON": "",
         "ALBOX_APP_COLOR": "",
         "PN": "hello",
@@ -124,9 +125,9 @@ def fixture(base, prefix="/opt/apps", app_id="hello", values=None):
     return Data(defaults), app_dir
 
 
-def expect_fatal(namespace, data, message):
+def expect_fatal(namespace, data, message, function="albox_app_check_layout"):
     try:
-        namespace["albox_app_check_layout"](data)
+        namespace[function](data)
     except BB.Fatal as error:
         return str(error)
     raise AssertionError(message)
@@ -173,6 +174,48 @@ def check_manifests():
         namespace["albox_app_write_manifest"](data)
         namespace["albox_app_check_layout"](data)
 
+        data, app_dir = fixture(base, app_id="expanded", values={
+            "ALBOX_APP_DIR": "/opt/apps/expanded",
+            "ALBOX_APP_COMMAND": r"runner -b $\{ALBOX_APP_DIR}",
+            "ALBOX_APP_ENV": (r"HOME=$\{ALBOX_DATA_DIR} "
+                              r'XDG_DATA_HOME="$\{ALBOX_DATA_DIR}" '
+                              r"XDG_CONFIG_HOME='$\{ALBOX_DATA_DIR}' "
+                              r'LABEL="a label with spaces"'),
+        })
+        namespace["albox_app_write_manifest"](data)
+        parsed = tomllib.loads((app_dir / "app.toml").read_text())
+        require(parsed["command"] == ["runner", "-b", "${ALBOX_APP_DIR}"],
+                f"escaped command is {parsed['command']!r}")
+        require(parsed["env"] == {
+            "HOME": "${ALBOX_DATA_DIR}",
+            "XDG_DATA_HOME": "${ALBOX_DATA_DIR}",
+            "XDG_CONFIG_HOME": "${ALBOX_DATA_DIR}",
+            "LABEL": "a label with spaces",
+        }, f"env table is {parsed['env']!r}")
+        namespace["albox_app_check_layout"](data)
+
+        data, app_dir = fixture(base, app_id="emptyenv", values={
+            "ALBOX_APP_COMMAND": "runner",
+            "ALBOX_APP_ENV": "   ",
+        })
+        namespace["albox_app_write_manifest"](data)
+        parsed = tomllib.loads((app_dir / "app.toml").read_text())
+        require("env" not in parsed, "blank ALBOX_APP_ENV produced an env table")
+
+        for label, value, expected in (
+            ("missing equals", "HOME", "invalid ALBOX_APP_ENV entry"),
+            ("invalid key", "9HOME=value", "invalid ALBOX_APP_ENV key"),
+            ("duplicate key", "HOME=a HOME=b", "duplicate ALBOX_APP_ENV key"),
+            ("unclosed quote", 'HOME="value', "invalid ALBOX_APP_ENV"),
+        ):
+            data, app_dir = fixture(base, app_id="badenv-" + str(len(label)), values={
+                "ALBOX_APP_COMMAND": "runner",
+                "ALBOX_APP_ENV": value,
+            })
+            error = expect_fatal(namespace, data, f"{label} was accepted",
+                                 "albox_app_write_manifest")
+            require(expected in error, f"{label}: {error!r} lacks {expected!r}")
+
         cases = [
             ("missing", None, "app.toml missing"),
             ("invalid toml", "name = [", "invalid app.toml"),
@@ -192,6 +235,18 @@ def check_manifests():
             ("absolute exec", 'name = "x"\nversion = "1"\ncommand = ["/usr/bin/nope"]\n', "command[0] must be a relative path"),
             ("escaping exec", 'name = "x"\nversion = "1"\ncommand = ["../nope"]\n', "escapes"),
             ("missing exec", 'name = "x"\nversion = "1"\ncommand = ["./nope"]\n', "command[0] executable missing"),
+            ("env not table", 'name = "x"\nversion = "1"\ncommand = ["runner"]\nenv = 3\n', "env must be a table"),
+            ("env bad key", 'name = "x"\nversion = "1"\ncommand = ["runner"]\n[env]\n"9HOME" = "v"\n', "invalid env key"),
+            ("env nonstring", 'name = "x"\nversion = "1"\ncommand = ["runner"]\n[env]\nHOME = 3\n', "env value for HOME must be a string"),
+            ("env command substitution", 'name = "x"\nversion = "1"\ncommand = ["runner"]\n[env]\nHOME = "$(id)"\n', "contains a $("),
+            ("env backtick", 'name = "x"\nversion = "1"\ncommand = ["runner"]\n[env]\nHOME = "`id`"\n', "contains a backtick"),
+            ("env bare variable", 'name = "x"\nversion = "1"\ncommand = ["runner"]\n[env]\nHOME = "$HOME"\n', "unsupported $ expansion"),
+            ("env unclosed", 'name = "x"\nversion = "1"\ncommand = ["runner"]\n[env]\nHOME = "${ALBOX_DATA_DIR"\n', "unclosed"),
+            ("env invalid name", 'name = "x"\nversion = "1"\ncommand = ["runner"]\n[env]\nHOME = "${123}"\n', "invalid ${123} expansion"),
+            ("command substitution", 'name = "x"\nversion = "1"\ncommand = ["runner", "$(id)"]\n', "contains a $("),
+            ("command bare variable", 'name = "x"\nversion = "1"\ncommand = ["runner", "$HOME"]\n', "unsupported $ expansion"),
+            ("command unclosed", 'name = "x"\nversion = "1"\ncommand = ["runner", "${DIR"]\n', "unclosed"),
+            ("command invalid name", 'name = "x"\nversion = "1"\ncommand = ["runner", "${123}"]\n', "invalid ${123} expansion"),
         ]
         for label, text, expected in cases:
             data, app_dir = fixture(base, app_id="broken", values={
@@ -202,6 +257,8 @@ def check_manifests():
             error = expect_fatal(namespace, data, f"{label} was accepted")
             require(expected in error, f"{label}: {error!r} lacks {expected!r}")
 
+        (app_dir / "app.toml").write_text(
+            'name = "x"\nversion = "1"\ncommand = ["./nope"]\n')
         (app_dir / "nope").write_text("#!/bin/sh\n")
         error = expect_fatal(namespace, data, "non-executable command was accepted")
         require("not executable" in error, f"bad non-exec error: {error}")
@@ -231,10 +288,14 @@ def check_install_script():
 def check_command_argv():
     with tempfile.TemporaryDirectory(prefix="albox-argv-", dir=SCRATCH) as tmp:
         base = pathlib.Path(tmp)
-        data, app_dir = fixture(base)
+        data, app_dir = fixture(base, values={
+            "ALBOX_APP_COMMAND": r"runner -b $\{ALBOX_APP_DIR}",
+        })
         namespace = load_bbclass(APP_CLASS, "albox_app")
         namespace["albox_app_write_manifest"](data)
         parsed = tomllib.loads((app_dir / "app.toml").read_text())
+        require(parsed["command"][1:] == ["-b", "${ALBOX_APP_DIR}"],
+                f"escaped argv is {parsed['command']!r}")
         bin_dir = base / "bin"
         bin_dir.mkdir()
         runner = bin_dir / parsed["command"][0]
@@ -245,9 +306,9 @@ def check_command_argv():
         env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
         result = subprocess.run(parsed["command"], env=env, capture_output=True, text=True)
         require(result.returncode == 0, f"runner failed: {result.stderr}")
-        require(marker.read_text() == "-b /opt/apps/hello\n", "wrong argv passed to runner")
+        require(marker.read_text() == "-b ${ALBOX_APP_DIR}\n", "wrong argv passed to runner")
         require(not (app_dir / "bin").exists(), "Flutter bundle unexpectedly has a bin wrapper")
-    print("argv: parsed command runs directly with -b /opt/apps/hello")
+    print("argv: parsed command runs directly with -b ${ALBOX_APP_DIR}")
 
 
 def main():

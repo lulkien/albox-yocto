@@ -7,7 +7,9 @@
 #   name (required nonblank string), version (required nonblank string),
 #   command (required argv array of strings, or a nonblank command-line string
 #   parsed with shlex.split), icon (optional relative .png/.svg inside the
-#   bundle), color (optional #RRGGBB/#RRGGBBAA). Unknown keys are ignored.
+#   bundle), color (optional #RRGGBB/#RRGGBBAA), env (optional table of strings
+#   expanded by albox-launcher, e.g. ${ALBOX_APP_DIR}, ${ALBOX_APP_ID},
+#   ${ALBOX_DATA_DIR}). Unknown keys are ignored.
 # The command runs directly, without a shell; a bare command[0] may come from
 # PATH and an absolute executable outside the bundle is permitted when a
 # dependency package supplies it. Icon lookup falls back to icon.png, then
@@ -20,6 +22,7 @@ ALBOX_APP_DIR = "${ALBOX_APP_PREFIX}/${ALBOX_APP_NAME}"
 ALBOX_APP_TITLE ?= "${BPN}"
 ALBOX_APP_VERSION ?= "${PV}"
 ALBOX_APP_COMMAND ?= ""
+ALBOX_APP_ENV ?= ""
 ALBOX_APP_ICON ?= ""
 ALBOX_APP_COLOR ?= ""
 
@@ -27,6 +30,7 @@ FILES:${PN} = "${ALBOX_APP_DIR}"
 
 python albox_app_write_manifest() {
     import os
+    import re
     import shlex
 
     def quote(value):
@@ -41,15 +45,40 @@ python albox_app_write_manifest() {
     if not command:
         bb.fatal(f'{d.getVar("PN")}: ALBOX_APP_COMMAND must not be empty')
     try:
-        argv = shlex.split(command)
+        argv = shlex.split(command.replace(r'$\{', '${'))
     except ValueError as error:
         bb.fatal(f'{d.getVar("PN")}: invalid ALBOX_APP_COMMAND: {error}')
+    argv = [arg.replace(r'$\{', '${') for arg in argv]
+
+    env_text = (d.getVar('ALBOX_APP_ENV') or '').strip()
+    entries = []
+    if env_text:
+        try:
+            tokens = shlex.split(env_text.replace(r'$\{', '${'))
+        except ValueError as error:
+            bb.fatal(f'{d.getVar("PN")}: invalid ALBOX_APP_ENV: {error}')
+        tokens = [token.replace(r'$\{', '${') for token in tokens]
+        seen = set()
+        for token in tokens:
+            key, separator, value = token.partition('=')
+            if not separator:
+                bb.fatal(f'{d.getVar("PN")}: invalid ALBOX_APP_ENV entry: {token!r}')
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+                bb.fatal(f'{d.getVar("PN")}: invalid ALBOX_APP_ENV key: {key!r}')
+            if key in seen:
+                bb.fatal(f'{d.getVar("PN")}: duplicate ALBOX_APP_ENV key: {key!r}')
+            seen.add(key)
+            entries.append((key, value))
 
     lines = [
         'name = ' + quote(d.getVar('ALBOX_APP_TITLE') or ''),
         'version = ' + quote(d.getVar('ALBOX_APP_VERSION') or ''),
         'command = [' + ', '.join(quote(arg) for arg in argv) + ']',
     ]
+    if entries:
+        lines.append('')
+        lines.append('[env]')
+        lines.extend(f'{key} = {quote(value)}' for key, value in entries)
     icon = (d.getVar('ALBOX_APP_ICON') or '').strip()
     color = (d.getVar('ALBOX_APP_COLOR') or '').strip()
     if icon:
@@ -110,6 +139,41 @@ python albox_app_check_layout() {
         bb.fatal(f'{manifest}: command must be a string or argv array')
     if not argv or any(not isinstance(arg, str) for arg in argv) or not argv[0].strip():
         bb.fatal(f'{manifest}: command must be a nonempty argv array of strings')
+
+    def check_expand(value, field):
+        index = 0
+        while index < len(value):
+            if value[index] == '`':
+                bb.fatal(f'{manifest}: {field} contains a backtick')
+            if value[index] != '$':
+                index += 1
+                continue
+            index += 1
+            if index < len(value) and value[index] == '(':
+                bb.fatal(f'{manifest}: {field} contains a $( substitution')
+            if index >= len(value) or value[index] != '{':
+                bb.fatal(f'{manifest}: {field} has an unsupported $ expansion')
+            end = value.find('}', index + 1)
+            if end < 0:
+                bb.fatal(f'{manifest}: {field} has an unclosed ${{')
+            name = value[index + 1:end]
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                bb.fatal(f'{manifest}: {field} has an invalid ${{{name}}} expansion')
+            index = end + 1
+
+    for index, arg in enumerate(argv):
+        check_expand(arg, f'command[{index}]')
+
+    env = data.get('env')
+    if env is not None:
+        if not isinstance(env, dict):
+            bb.fatal(f'{manifest}: env must be a table')
+        for key, value in env.items():
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+                bb.fatal(f'{manifest}: invalid env key {key!r}')
+            if not isinstance(value, str):
+                bb.fatal(f'{manifest}: env value for {key} must be a string')
+            check_expand(value, f'env[{key}]')
 
     def relative_path(value, field):
         if not isinstance(value, str) or not value or value.startswith('/'):
