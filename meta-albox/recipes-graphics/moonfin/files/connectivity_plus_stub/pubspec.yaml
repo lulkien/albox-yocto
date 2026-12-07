@@ -1,0 +1,21 @@
+name: connectivity_plus
+description: Local dart:io stub of connectivity_plus for the embedded SGC build.
+version: 0.0.0
+publish_to: none
+
+environment:
+  sdk: ">=3.13.0 <4.0.0"
+  flutter: ">=3.47.0"
+
+flutter:
+  plugin:
+    implements: connectivity_plus
+    platforms:
+      linux:
+        dartPluginClass: ConnectivityPlusLinuxPlugin
+
+dependencies:
+  flutter:
+    sdk: flutter
+  connectivity_plus_platform_interface: ^2.1.0
+  collection: ^1.19.1

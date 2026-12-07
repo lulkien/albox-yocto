@@ -83,6 +83,18 @@ def bundle_sources():
     return sources
 
 
+def bundle_pubspecs():
+    if not BUNDLE.exists():
+        return {}
+    pubspecs = {}
+    with tarfile.open(BUNDLE, "r:bz2") as archive:
+        for member in archive.getmembers():
+            if member.isfile() and member.name.endswith("/pubspec.yaml"):
+                pubspecs[member.name] = archive.extractfile(member).read().decode(
+                    "utf-8", "replace")
+    return pubspecs
+
+
 def moonfin_sources():
     if not MOONFIN_GIT.exists():
         return {}
@@ -283,3 +295,93 @@ def test_startup_channels_have_non_null_replies():
     assert '{"plugins.flutter.io/shared_preferences", &SharedPreferencesStubs()}' in registrant
     shared = registrant.split("SharedPreferencesStubs() {", 1)[1].split("\n}", 1)[0]
     assert '{"", {}, EncodableValue(true)}' in shared
+
+
+def section(text, name):
+    return text.split(f"{name}() {{", 1)[1].split("\n}", 1)[0]
+
+
+def test_screen_retriever_reply_shapes_match_dart_converters():
+    sources = bundle_sources()
+    assert sources, "bundle sources are needed for source-derived coverage"
+    interface = sources[
+        "./hosted/pub.dev/screen_retriever_platform_interface-0.2.2/lib/src/display.dart"
+    ]
+    channel = sources[
+        "./hosted/pub.dev/screen_retriever_platform_interface-0.2.2/lib/src/screen_retriever_method_channel.dart"
+    ]
+    assert "Offset(map['dx'], map['dy'])" in interface
+    assert "Offset(result['dx'], result['dy'])" in channel
+    assert "result['displays']" in channel
+
+    registrant = (FILES / "generated_plugin_registrant.cc").read_text(encoding="utf-8")
+    assert 'EncodableValue Offset(double dx, double dy)' in registrant
+    assert 'return Map({{"dx", EncodableValue(dx)}, {"dy", EncodableValue(dy)}});' in registrant
+    screen = section(registrant, "ScreenRetrieverStubs")
+    assert '{"visiblePosition", Offset(0.0, 0.0)}' in screen
+    assert '{"getCursorScreenPoint", {{"", Offset(0.0, 0.0)}}' in screen
+    assert 'Map({{"displays", EncodableValue(EncodableList{display})}})' in screen
+    assert '{"getAllDisplays",\n       {{"", EncodableValue(EncodableList{display})}},' not in screen
+
+
+def test_other_channel_reply_shapes_match_dart_converters():
+    registrant = (FILES / "generated_plugin_registrant.cc").read_text(encoding="utf-8")
+    window = section(registrant, "WindowManagerStubs")
+    assert '{"position", EncodableValue(0.0, 0.0)}' not in window
+    assert '{"getPosition", {}, Position(0.0, 0.0)}' in window
+    assert '{"getBounds", {}, Rect(0.0, 0.0, 1280.0, 720.0)}' in window
+    for name in ("FullscreenWindowStubs", "VolumeControllerStubs", "AudioSessionStubs",
+                 "SecureStorageStubs", "GamepadsStubs"):
+        assert f"const std::vector<MethodStub>& {name}()" in registrant
+    pigeon = registrant.split("RegisterStubPlugins(", 1)[1]
+    for channel in (
+        "dev.flutter.pigeon.url_launcher_linux.UrlLauncherApi.canLaunchUrl",
+        "dev.flutter.pigeon.url_launcher_linux.UrlLauncherApi.launchUrl",
+        "dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle",
+        "dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.isEnabled",
+    ):
+        assert f'"{channel}"' in pigeon
+
+
+RUNTIME_NEEDS = {
+    "path_provider_linux": ("xdg_directories", "path_provider_linux_stub"),
+    "connectivity_plus": ("package:nm/nm.dart", "connectivity_plus_stub"),
+    "flutter_local_notifications_linux": ("package:dbus/dbus.dart", "flutter_local_notifications_linux_stub"),
+    "wakelock_plus": ("package:dbus/dbus.dart", "wakelock_plus_stub"),
+}
+
+
+def test_dart_only_linux_plugins_with_runtime_needs_are_overridden():
+    sources = bundle_pubspecs()
+    assert sources, "bundle pubspecs are needed for source-derived coverage"
+    override = (FILES / "pubspec_stub.patch").read_text(encoding="utf-8")
+    recipe = (FILES.parent / "moonfin-bundle_3.1.1.bb").read_text(encoding="utf-8")
+    found = set()
+    for path, text in sources.items():
+        if "hosted/pub.dev/" not in path or not path.endswith("/pubspec.yaml"):
+            continue
+        remainder = path.split("hosted/pub.dev/", 1)[1].removeprefix("./")
+        if remainder.count("/") != 1:
+            continue
+        if "dartPluginClass:" not in text:
+            continue
+        package = re.sub(r"-\d[\w.+]*$", "", remainder.split("/", 1)[0])
+        if package in RUNTIME_NEEDS:
+            found.add(package)
+    assert found == set(RUNTIME_NEEDS), f"unexpected plugin set: {sorted(found)}"
+    library_sources = bundle_sources()
+    for package, (need, stub) in RUNTIME_NEEDS.items():
+        assert any(
+            need in text
+            for path, text in library_sources.items()
+            if f"/{package}-" in path
+        ), f"{package} has no {need} dependency in the bundle"
+        pubspec = (FILES / stub / "pubspec.yaml").read_text(encoding="utf-8")
+        assert f"name: {package}" in pubspec
+        assert "dartPluginClass:" in pubspec
+        assert f"  {package}:" in override
+        assert f"    path: {stub}" in override
+        assert f"file://{stub}/pubspec.yaml" in recipe
+        assert f"'{stub}':" in recipe
+        library = next((FILES / stub / "lib").glob("*.dart"))
+        assert need not in library.read_text(encoding="utf-8")

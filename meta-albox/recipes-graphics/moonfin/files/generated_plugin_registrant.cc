@@ -56,6 +56,10 @@ EncodableValue Position(double x, double y) {
   return Map({{"x", EncodableValue(x)}, {"y", EncodableValue(y)}});
 }
 
+EncodableValue Offset(double dx, double dy) {
+  return Map({{"dx", EncodableValue(dx)}, {"dy", EncodableValue(dy)}});
+}
+
 EncodableValue Size(double width, double height) {
   return Map({{"width", EncodableValue(width)}, {"height", EncodableValue(height)}});
 }
@@ -97,16 +101,16 @@ const std::vector<MethodStub>& ScreenRetrieverStubs() {
       {"id", EncodableValue("0")},
       {"name", EncodableValue("default")},
       {"size", Size(1920.0, 1080.0)},
-      {"visiblePosition", Position(0.0, 0.0)},
+      {"visiblePosition", Offset(0.0, 0.0)},
       {"visibleSize", Size(1920.0, 1080.0)},
       {"scaleFactor", EncodableValue(1.0)},
   });
   static const std::vector<MethodStub> stubs = {
       {"getPrimaryDisplay", {{"", display}}, EncodableValue()},
       {"getAllDisplays",
-       {{"", EncodableValue(EncodableList{display})}},
+       {{"", Map({{"displays", EncodableValue(EncodableList{display})}})}},
        EncodableValue()},
-      {"getCursorScreenPoint", {{"", Position(0.0, 0.0)}}, EncodableValue()},
+      {"getCursorScreenPoint", {{"", Offset(0.0, 0.0)}}, EncodableValue()},
       {"", {}, EncodableValue()},
   };
   return stubs;

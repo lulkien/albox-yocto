@@ -9,6 +9,14 @@ SRC_URI = " \
     file://pubspec_stub.patch \
     file://pdfrx_stub/pubspec.yaml;subdir=pdfrx_stub \
     file://pdfrx_stub/lib/pdfrx.dart;subdir=pdfrx_stub/lib \
+    file://path_provider_linux_stub/pubspec.yaml \
+    file://path_provider_linux_stub/lib/path_provider_linux.dart \
+    file://connectivity_plus_stub/pubspec.yaml \
+    file://connectivity_plus_stub/lib/connectivity_plus.dart \
+    file://flutter_local_notifications_linux_stub/pubspec.yaml \
+    file://flutter_local_notifications_linux_stub/lib/flutter_local_notifications_linux.dart \
+    file://wakelock_plus_stub/pubspec.yaml \
+    file://wakelock_plus_stub/lib/wakelock_plus.dart \
 "
 SRCREV_moonfin = "d71d84604fbacfb5f2deb0589b1486cb22f43244"
 
@@ -21,12 +29,25 @@ python do_patch:append() {
 
     workdir = d.getVar('WORKDIR')
     source = d.getVar('S')
-    stub = os.path.join(source, 'pdfrx_stub')
-    os.makedirs(os.path.join(stub, 'lib'), exist_ok=True)
+    os.makedirs(os.path.join(source, 'pdfrx_stub', 'lib'), exist_ok=True)
     shutil.copy(os.path.join(workdir, 'pdfrx_stub', 'pdfrx_stub', 'pubspec.yaml'),
-                os.path.join(stub, 'pubspec.yaml'))
+                os.path.join(source, 'pdfrx_stub', 'pubspec.yaml'))
     shutil.copy(os.path.join(workdir, 'pdfrx_stub', 'lib', 'pdfrx_stub', 'lib', 'pdfrx.dart'),
-                os.path.join(stub, 'lib', 'pdfrx.dart'))
+                os.path.join(source, 'pdfrx_stub', 'lib', 'pdfrx.dart'))
+
+    stubs = {
+        'path_provider_linux_stub': 'path_provider_linux.dart',
+        'connectivity_plus_stub': 'connectivity_plus.dart',
+        'flutter_local_notifications_linux_stub': 'flutter_local_notifications_linux.dart',
+        'wakelock_plus_stub': 'wakelock_plus.dart',
+    }
+    for stub, library in stubs.items():
+        destination = os.path.join(source, stub, 'lib')
+        os.makedirs(destination, exist_ok=True)
+        shutil.copy(os.path.join(workdir, stub, 'pubspec.yaml'),
+                    os.path.join(source, stub, 'pubspec.yaml'))
+        shutil.copy(os.path.join(workdir, stub, 'lib', library),
+                    os.path.join(destination, library))
 }
 
 PUBSPEC_APPNAME = "moonfin"
