@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[4]
-FILES = REPO / "meta-albox/recipes-graphics/moonfin/files"
+FILES = REPO / "meta-albox/recipes-albox/moonfin/files"
 DEPLOY = REPO / "tmp/deploy/ipk/cortexa53"
 APP_IPK = "moonfin_3.1.1-r0_cortexa53.ipk"
 USR_IPK = "moonfin-usr_3.1.1-r0_cortexa53.ipk"

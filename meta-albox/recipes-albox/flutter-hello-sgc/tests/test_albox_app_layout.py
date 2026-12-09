@@ -14,7 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[4]
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch")
 APP_CLASS = ROOT / "meta-albox/classes/albox-app.bbclass"
 FLUTTER_CLASS = ROOT / "meta-albox/classes/albox-flutter-app.bbclass"
-RECIPE = ROOT / "meta-albox/recipes-graphics/flutter-hello-sgc/flutter-hello-sgc_0.1.0.bb"
+RECIPE = ROOT / "meta-albox/recipes-albox/flutter-hello-sgc/flutter-hello-sgc_0.1.0.bb"
 IMAGE_COMMON = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-common.inc"
 
 
@@ -99,7 +99,7 @@ def check_static():
         require(package in image_text, f"graphics image lost {package}")
     allowlist = (ROOT / "scripts/mp-app-feed-allowlist.txt").read_text().splitlines()
     require("flutter-hello-sgc" in allowlist, "MP app feed allowlist misses flutter-hello-sgc")
-    launcher = ROOT / "meta-albox/recipes-graphics/albox-launcher"
+    launcher = ROOT / "meta-albox/recipes-albox/albox-launcher"
     require((launcher / "files/usr/bin/albox-launcher").is_file() or
             any(launcher.rglob("albox-launcher")), "launcher tree unexpectedly changed")
     print("static: classes, recipe, image and allowlist agree")
