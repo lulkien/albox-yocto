@@ -1,0 +1,39 @@
+#!/bin/sh
+#
+
+PROTO=${IR_PROTO:-nec}
+IR_KEYTABLE=${IR_KEYTABLE:-/usr/bin/ir-keytable}
+RC_MAPS=${RC_MAPS:-/etc/rc_maps.cfg}
+RC_DEV_DIR=${RC_DEV_DIR:-/sys/class/rc/rc0}
+MODPROBE=${MODPROBE:-modprobe}
+
+case "$PROTO" in
+    rc-5|rc-5-sz) DECODER="ir-rc5-decoder" ;;
+    rc-6)         DECODER="ir-rc6-decoder" ;;
+    rc-mm)        DECODER="ir-rcmm-decoder" ;;
+    *)            DECODER="ir-${PROTO}-decoder" ;;
+esac
+
+start() {
+    [ -x "$IR_KEYTABLE" ] || return 0
+    [ -d "$RC_DEV_DIR" ] || return 0
+
+    "$MODPROBE" "$DECODER" 2>/dev/null || true
+    "$IR_KEYTABLE" -a "$RC_MAPS"
+}
+
+stop() {
+    :
+}
+
+restart() {
+    stop
+    start
+}
+
+case "${1:-start}" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) restart ;;
+    *)       echo "usage: $0 {start|stop|restart}" >&2; exit 2 ;;
+esac
