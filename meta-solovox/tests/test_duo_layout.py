@@ -118,6 +118,11 @@ def boot_tree(path):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(("boot-asset:" + reference + "\n").encode())
     (path / "boot/boot-extra.txt").write_text("extra-boot-asset\n")
+    (path / "boot/albox-slot-boot.env").write_text(
+        "albox_kernel=/boot/vmlinuz-6.18.53-ophub\n"
+        "albox_fdt=/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n"
+        "albox_bootargs_tail=ro rootfstype=ext4 rootwait console=ttyS0,115200 console=tty0 panic=30 clk_ignore_unused\n"
+    )
     return path
 
 
@@ -170,8 +175,13 @@ def check_boot_partition():
     boot = boot_tree(SCRATCH / "boot-source")
     work = SCRATCH / "boot-work"
     shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
-    helper("p1", wic, boot, work / "stage", work, BOOT_MIB, SLOT_MIB, DATA_MIB)
+    (work / "bin").mkdir(parents=True)
+    stub_mkimage = work / "bin/mkimage"
+    stub_mkimage.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in -d) src=$2; shift 2;; *) out=$1; shift;; esac; done\nprintf '%64s' '' > \"$out\" && cat \"$src\" >> \"$out\"\n")
+    stub_mkimage.chmod(0o755)
+    container("PATH=%s:$PATH sh %s p1 %s %s %s %s %d %d %d" % (
+        work / "bin", HELPER, wic, boot, work / "stage", work, BOOT_MIB, SLOT_MIB, DATA_MIB
+    ))
     assert mbr_entries(wic) == ("abcd1234", [
         (128, 131, START_P1, BOOT_MIB * 2048),
         (0, 131, START_P2, SLOT_MIB * 2048),
@@ -181,14 +191,98 @@ def check_boot_partition():
     copy = work / "p1-copy.ext4"
     container("dd if=%s of=%s bs=1M skip=1 count=%d status=none" % (wic, copy, BOOT_MIB))
     assert ext4_value(copy, "Filesystem UUID") != ""
-    assert ext4_cat(copy, "extlinux/extlinux.conf").startswith("DEFAULT bsp-A\n")
-    assert "root=PARTUUID=abcd1234-02" in ext4_cat(copy, "extlinux/extlinux.conf")
-    assert "root=PARTUUID=abcd1234-03" in ext4_cat(copy, "extlinux/extlinux.conf")
-    for reference in re.findall(r"^\s*(?:LINUX|FDT|INITRD)\s+(/\S+)", SELECTOR.read_text(), re.M):
-        name = reference.lstrip("/")
-        assert ext4_cat(copy, name) == (boot / name).read_text(), name
-    assert ext4_cat(copy, "boot/boot-extra.txt") == "extra-boot-asset\n"
-    print("PASS p1 boot bytes, A selector, four partition identities and SPL marker preserved")
+    p1_ls = container("debugfs -R 'ls -p /' %s 2>/dev/null" % copy).stdout
+    p1_entries = sorted(
+        line.split("/")[5]
+        for line in p1_ls.splitlines()
+        if line.startswith("/") and len(line.split("/")) > 5 and line.split("/")[5] not in (".", "..", "lost+found", "")
+    )
+    assert p1_entries == ["albox-slot", "boot.scr"], p1_entries
+    assert ext4_cat(copy, "albox-slot") == "albox_slot=A\n"
+    raw_scr = container("debugfs -R 'cat /boot.scr' %s 2>/dev/null" % copy).stdout.encode("latin1")
+    assert len(raw_scr) > 64, len(raw_scr)
+    print("PASS p1 boot bytes, boot.scr + albox-slot only, four partition identities and SPL marker preserved")
+    check_boot_scr_execution(work / "boot.cmd")
+
+
+def check_boot_scr_execution(cmd_path):
+    script = cmd_path.read_text()
+
+    def run_stub(files):
+        stub = """
+set -e
+scriptaddr=0x4fc00000
+kernel_addr_r=0x40080000
+fdt_addr_r=0x4fa00000
+ramdisk_addr_r=0x4ff00000
+STUB_BUF=""
+setenv() { eval "$1=\\"$2\\""; }
+load() {
+    key="$2:$4"
+    case "$key" in
+%s
+        *) return 1 ;;
+    esac
+}
+env() {
+    [ "$1" = "import" ] && [ "$2" = "-t" ] || return 1
+    eval "$STUB_BUF"
+}
+booti() {
+    echo "BOOTI $1 $2 $3 [$bootargs]"
+    exit 0
+}
+reset() {
+    echo "RESET"
+    exit 42
+}
+""" % "\n".join(
+            f'        "{k}") STUB_BUF={repr(v.strip().replace(chr(10), "; "))}; filesize={len(v)}; return 0 ;;'
+            for k, v in files.items()
+        )
+        # Convert U-Boot `test -z`/`test -n` and `if ...; then` (already valid sh)
+        res = subprocess.run(["sh", "-c", stub + "\n" + script], text=True, capture_output=True)
+        return res
+
+    base_env = (
+        "albox_kernel=/boot/vmlinuz-6.18.53-ophub\n"
+        "albox_fdt=/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n"
+        "albox_bootargs_tail='ro rootfstype=ext4 rootwait'\n"
+    )
+    mp_env = base_env + "albox_initrd=/boot/albox-mp-initramfs.cpio.gz\n"
+
+    # 1. Slot A non-MP
+    r_a = run_stub({
+        "0:1:/albox-slot": "albox_slot=A\n",
+        "0:2:/boot/albox-slot-boot.env": base_env,
+        "0:2:/boot/vmlinuz-6.18.53-ophub": "K",
+        "0:2:/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": "F",
+    })
+    assert r_a.returncode == 0 and "BOOTI 0x40080000 - 0x4fa00000 [root=PARTUUID=abcd1234-02 ro rootfstype=ext4 rootwait]" in r_a.stdout, (r_a.returncode, r_a.stdout, r_a.stderr)
+
+    # 2. Slot B MP
+    r_b = run_stub({
+        "0:1:/albox-slot": "albox_slot=B\n",
+        "0:3:/boot/albox-slot-boot.env": mp_env,
+        "0:3:/boot/vmlinuz-6.18.53-ophub": "K",
+        "0:3:/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": "F",
+        "0:3:/boot/albox-mp-initramfs.cpio.gz": "INITRD12",
+    })
+    assert r_b.returncode == 0 and "BOOTI 0x40080000 0x4ff00000:8 0x4fa00000 [root=PARTUUID=abcd1234-03 ro rootfstype=ext4 rootwait]" in r_b.stdout, (r_b.returncode, r_b.stdout, r_b.stderr)
+
+    # 3. Six refusal cases -> RESET (exit 42), no BOOTI
+    refusals = {
+        "missing_selector": {"0:2:/boot/albox-slot-boot.env": base_env},
+        "invalid_selector": {"0:1:/albox-slot": "albox_slot=C\n", "0:2:/boot/albox-slot-boot.env": base_env},
+        "missing_metadata": {"0:1:/albox-slot": "albox_slot=A\n"},
+        "missing_kernel": {"0:1:/albox-slot": "albox_slot=A\n", "0:2:/boot/albox-slot-boot.env": base_env, "0:2:/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": "F"},
+        "missing_fdt": {"0:1:/albox-slot": "albox_slot=A\n", "0:2:/boot/albox-slot-boot.env": base_env, "0:2:/boot/vmlinuz-6.18.53-ophub": "K"},
+        "missing_initrd": {"0:1:/albox-slot": "albox_slot=B\n", "0:3:/boot/albox-slot-boot.env": mp_env, "0:3:/boot/vmlinuz-6.18.53-ophub": "K", "0:3:/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": "F"},
+    }
+    for name, files in refusals.items():
+        res = run_stub(files)
+        assert res.returncode == 42 and "RESET" in res.stdout and "BOOTI" not in res.stdout, (name, res.returncode, res.stdout, res.stderr)
+    print("PASS boot.scr stub execution: A non-MP, B MP, and 6 refusal cases reach terminal reset")
 
 
 def check_slot_payloads(mp=False):
@@ -407,21 +501,26 @@ def check_grow_data():
 
 
 def check_mp_fstab():
-    recipe = MP_RECIPE.read_text()
-    expression = re.search(r"\n\tawk '(.*?)' \"\$fstab\" > \"\$fstab.mp\"", recipe, re.S).group(1)
-    assert 'IMAGE_PREPROCESS_COMMAND:append = " albox_mp_write_lower_id;"' in recipe
+    common_inc = (ROOT / "meta-albox/recipes-core/images/albox-image-common.inc").read_text()
+    match = re.search(r"\n\tawk '(.*?)' \"\$fstab\" > \"\$fstab\.overlay\"", common_inc, re.S)
+    assert match is not None, "Overlay fstab awk block missing from albox-image-common.inc"
+    expression = match.group(1)
+    assert "ROOTFS_POSTPROCESS_COMMAND:append" in common_inc
+    assert "albox_overlay_write_lower_id;" in common_inc
+    assert "albox_overlay_write_lower_id()" in common_inc
     assert "reproducible_final_image_task" in (ROOT / "poky/meta/classes-recipe/image.bbclass").read_text()
     cases = {
-        "single": "LABEL=rootfs / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n",
-        "duo-A": "PARTUUID=abcd1234-02 / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n",
-        "duo-B": "PARTUUID=abcd1234-03 / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n",
+        "single": ("LABEL=rootfs", "LABEL=rootfs / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n"),
+        "duo-A": ("PARTUUID=abcd1234-02", "PARTUUID=abcd1234-02 / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n"),
+        "duo-B": ("PARTUUID=abcd1234-03", "PARTUUID=abcd1234-03 / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n"),
+        "duo-slot-neutral": ("/dev/root", "/dev/root / ext4 noatime,errors=remount-ro 0 1\nLABEL=data /mnt/data ext4 defaults,nodev,nosuid 0 2\n"),
     }
-    for name, source in cases.items():
+    for name, (expected_src, source) in cases.items():
         result = subprocess.run(["awk", expression], input=source, text=True,
                                  capture_output=True, check=True).stdout
         root_line, data_line = result.splitlines()[:2]
-        assert root_line.endswith(" / ext4 noauto,ro 0 0"), (name, root_line)
-        assert data_line.endswith(" /mnt/data ext4 defaults,noauto,nodev,nosuid 0 2"), (name, data_line)
+        assert root_line == f"{expected_src} / ext4 noauto,ro 0 0", (name, root_line)
+        assert data_line == "LABEL=data /mnt/data ext4 defaults,noauto,nodev,nosuid 0 2", (name, data_line)
     print("PASS MP fstab keeps slot source, sets noauto,ro and derives the lower ID after mtimes")
 
 

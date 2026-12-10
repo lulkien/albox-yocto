@@ -61,6 +61,95 @@ boot_files() {
 	awk '/^[[:space:]]*(LINUX|FDT|INITRD)[[:space:]]/ { print $2 }' "$1"
 }
 
+write_boot_cmd() {
+	cat > "$1" <<'EOF'
+setenv albox_slot ""
+setenv albox_part ""
+setenv albox_root ""
+if load mmc 0:1 ${scriptaddr} /albox-slot; then
+	if env import -t ${scriptaddr} ${filesize} albox_slot; then
+		true
+	fi
+fi
+if test "${albox_slot}" = "A"; then
+	setenv albox_part "2"
+	setenv albox_root "PARTUUID=abcd1234-02"
+elif test "${albox_slot}" = "B"; then
+	setenv albox_part "3"
+	setenv albox_root "PARTUUID=abcd1234-03"
+else
+	echo "albox-boot: invalid or missing /albox-slot"
+	reset
+	while true; do
+		sleep 1
+	done
+fi
+
+setenv albox_kernel ""
+setenv albox_fdt ""
+setenv albox_initrd ""
+setenv albox_bootargs_tail ""
+if load mmc 0:${albox_part} ${scriptaddr} /boot/albox-slot-boot.env; then
+	env import -t ${scriptaddr} ${filesize}
+else
+	echo "albox-boot: missing /boot/albox-slot-boot.env on p${albox_part}"
+	reset
+	while true; do
+		sleep 1
+	done
+fi
+
+if test -z "${albox_kernel}" || test -z "${albox_fdt}" || test -z "${albox_bootargs_tail}"; then
+	echo "albox-boot: incomplete slot metadata on p${albox_part}"
+	reset
+	while true; do
+		sleep 1
+	done
+fi
+
+if load mmc 0:${albox_part} ${kernel_addr_r} ${albox_kernel}; then
+	true
+else
+	echo "albox-boot: missing kernel ${albox_kernel} on p${albox_part}"
+	reset
+	while true; do
+		sleep 1
+	done
+fi
+
+if load mmc 0:${albox_part} ${fdt_addr_r} ${albox_fdt}; then
+	true
+else
+	echo "albox-boot: missing fdt ${albox_fdt} on p${albox_part}"
+	reset
+	while true; do
+		sleep 1
+	done
+fi
+
+setenv albox_ramdisk_arg "-"
+if test -n "${albox_initrd}"; then
+	if load mmc 0:${albox_part} ${ramdisk_addr_r} ${albox_initrd}; then
+		setenv albox_ramdisk_arg "${ramdisk_addr_r}:${filesize}"
+	else
+		echo "albox-boot: missing initrd ${albox_initrd} on p${albox_part}"
+		reset
+		while true; do
+			sleep 1
+		done
+	fi
+fi
+
+setenv bootargs "root=${albox_root} ${albox_bootargs_tail}"
+booti ${kernel_addr_r} ${albox_ramdisk_arg} ${fdt_addr_r}
+echo "albox-boot: booti failed for slot ${albox_slot}"
+reset
+while true; do
+	sleep 1
+done
+EOF
+}
+
 build_boot_partition() {
 	wic=$1
 	boot_root=$2
@@ -71,23 +160,28 @@ build_boot_partition() {
 	data_mib=$7
 
 	check_wic "$wic" "$boot_mib" "$slot_mib" "$data_mib"
-	conf="$boot_root/boot/extlinux/extlinux.conf"
-	[ -f "$conf" ] || fail "missing $conf"
-	default=$(awk '$1 == "DEFAULT" { print $2; exit }' "$conf")
-	[ "$default" = "bsp-A" ] || fail "extlinux default is ${default:-none}, expected bsp-A"
-	grep -q 'root=PARTUUID=abcd1234-02 ' "$conf" || fail "extlinux has no rootfs-A entry"
-	grep -q 'root=PARTUUID=abcd1234-03 ' "$conf" || fail "extlinux has no rootfs-B entry"
-	boot_files "$conf" > "$work/boot-refs"
-	[ -s "$work/boot-refs" ] || fail "extlinux references no boot files"
-	while read -r ref; do
-		rel=${ref#/}
-		[ -f "$boot_root/$rel" ] || fail "extlinux references missing $ref"
-	done < "$work/boot-refs"
+	meta="$boot_root/boot/albox-slot-boot.env"
+	[ -f "$meta" ] || fail "missing $meta"
+	for key in albox_kernel albox_fdt albox_bootargs_tail; do
+		grep -Eq "^${key}=.+" "$meta" || fail "missing $key in $meta"
+	done
+	for key in albox_kernel albox_fdt albox_initrd; do
+		ref=$(sed -n "s/^${key}=//p" "$meta" | head -n 1)
+		if [ -n "$ref" ]; then
+			rel=${ref#/}
+			[ -f "$boot_root/$rel" ] || fail "slot metadata references missing $ref"
+		fi
+	done
+
+	mkimage_bin=$(command -v uboot-mkimage || command -v mkimage || true)
+	[ -n "$mkimage_bin" ] || fail "missing uboot-mkimage or mkimage"
 
 	rm -rf "$stage"
-	mkdir -p "$stage/boot" "$stage/extlinux"
-	cp -a "$boot_root/boot/." "$stage/boot/"
-	cp -a "$conf" "$stage/extlinux/extlinux.conf"
+	mkdir -p "$stage"
+	write_boot_cmd "$work/boot.cmd"
+	"$mkimage_bin" -C none -A arm64 -T script -d "$work/boot.cmd" "$stage/boot.scr" >/dev/null
+	printf 'albox_slot=A\n' > "$stage/albox-slot"
+
 	image="$work/duo-boot.ext4"
 	rm -f "$image"
 	truncate -s $((boot_mib * 1048576)) "$image"
@@ -96,18 +190,18 @@ build_boot_partition() {
 	[ -n "$(fs_value "$image" 'Filesystem UUID')" ] || fail "p1 UUID missing"
 
 	files=0
-	for file in $(cd "$stage" && find . -type f | sed 's|^\./||'); do
+	for file in $(cd "$stage" && find . -type f | sed 's|^\./||' | sort); do
 		debugfs -R "cat /$file" "$image" > "$work/boot-verify" 2>/dev/null || fail "cannot read /$file from p1"
 		cmp -s "$stage/$file" "$work/boot-verify" || fail "p1 copy of /$file differs"
 		files=$((files + 1))
 	done
-	[ "$files" -ge 3 ] || fail "p1 has only $files boot files"
+	[ "$files" -eq 2 ] || fail "p1 has $files files, expected 2 (boot.scr and albox-slot)"
 
 	fallocate --punch-hole --offset $((2048 * 512)) --length $((boot_mib * 1048576)) "$wic" ||
 		fail "cannot punch p1 holes in WIC"
 	dd if="$image" of="$wic" bs=512 seek=2048 conv=sparse,notrunc status=none
 	check_wic "$wic" "$boot_mib" "$slot_mib" "$data_mib"
-	printf 'duo-finalize: p1=%d bytes, %d boot files, A selected\n' $((boot_mib * 1048576)) "$files"
+	printf 'duo-finalize: p1=%d bytes, %d boot files (boot.scr + albox-slot), A selected\n' $((boot_mib * 1048576)) "$files"
 }
 
 build_slot_payload() {

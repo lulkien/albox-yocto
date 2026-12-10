@@ -1,6 +1,7 @@
 # U-Boot SPL at 8 KiB. Four partitions: shared boot (p1), rootfs-A (p2),
 # rootfs-B (p3) and persistent data (p4). p1 is the only active partition and
-# carries the installed extlinux selector plus boot assets copied from A.
+# carries only boot.scr plus the slot selector; kernel, FDT and optional initrd
+# are loaded from the selected slot partition.
 part u-boot --source rawcopy --sourceparams="file=u-boot-sunxi-with-spl.bin" --no-table --align 8
 part /boot --fstype=ext4 --label boot --active --align 1024 --size ${ALBOX_DUO_BOOT_SIZE_MIB}M --use-label --fspassno 2
 part / --source rootfs --fstype=ext4 --label rootfs-A --align 1024 --fixed-size ${ALBOX_SLOT_SIZE_MIB}M

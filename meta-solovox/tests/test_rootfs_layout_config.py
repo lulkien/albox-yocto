@@ -165,8 +165,9 @@ def main():
     check_duo_fstab_hook(image_common)
     assert "albox-duo-finalize.sh" in append and "extlinux-duo.conf" in append
     assert "'albox-flash util-linux-findmnt' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'single'" in image_common
-    assert "'albox-upgrade' if d.getVar('ALBOX_ROOTFS_LAYOUT') == 'duo'" in image_common
+    assert 'ALBOX_DUO_UPGRADE_PACKAGES = ""' in image_common
     assert "albox_install_duo_selector" in image_common and "albox_set_duo_fstab" in image_common
+    assert "albox_install_duo_boot_metadata" in image_common
     selector = DUO_SELECTOR.read_text()
     assert selector.startswith("DEFAULT bsp-A")
     assert "root=PARTUUID=abcd1234-02" in selector and "root=PARTUUID=abcd1234-03" in selector
