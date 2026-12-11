@@ -54,7 +54,7 @@ def device_nodes(disk):
 def make_disk(layout, slot):
     target = Path('/work/disk.img')
     if layout == 'duo':
-        run('cp', '--sparse=always', str(artifact('albox-image-graphics-solovox-z8pro-duo.rootfs-*.wic')), str(target))
+        run('cp', '--sparse=always', str(artifact('albox-image-simple-graphics-solovox-z8pro-duo.rootfs-*.wic')), str(target))
         if slot == 'B':
             # B's payload is staged separately; release A's blocks before writing it.
             run('fallocate', '--punch-hole', '--keep-size', '--offset', str(513 * 1048576),
@@ -73,7 +73,7 @@ def make_disk(layout, slot):
         mbr[510:512] = b'\x55\xaa'
         with target.open('r+b') as output:
             output.write(mbr)
-        rootfs = artifact('albox-image-graphics-solovox-z8pro-duo.rootfs-*.rootfs')
+        rootfs = artifact('albox-image-simple-graphics-solovox-z8pro-duo.rootfs-*.rootfs')
         run('dd', f'if={rootfs}', f'of={target}', 'bs=1M', 'seek=1', 'conv=notrunc,sparse', 'status=none')
     ensure_loop_device()
     name = subprocess.check_output(['losetup', '--find', '--show', '-P', str(target)], text=True).strip()
@@ -85,7 +85,7 @@ def make_disk(layout, slot):
         # A and B are distinct immutable lowers before any boot starts.
         run('dd', f'if={disk}p2', f'of={disk}p3', 'bs=4M', 'conv=notrunc,sparse', 'status=none')
     elif slot == 'B':
-        with artifact('albox-image-graphics-solovox-z8pro-duo-rootfs-[0-9]*.rootfs.gz').open('rb') as source:
+        with artifact('albox-image-simple-graphics-solovox-z8pro-duo-rootfs-[0-9]*.rootfs.gz').open('rb') as source:
             decompressed = subprocess.Popen(['gzip', '-dc'], stdin=source, stdout=subprocess.PIPE)
             run('dd', f'of={disk}p3', 'bs=4M', 'conv=sparse,notrunc', 'status=none', stdin=decompressed.stdout)
             assert decompressed.wait() == 0
@@ -719,8 +719,8 @@ def check_real_initramfs_safety(cpio_path):
 def check_shared_profile_contract():
     init = (ROOT / 'meta-albox/recipes-core/images/files/albox-mp-init').read_text()
     common = (ROOT / 'meta-albox/recipes-core/images/albox-image-common.inc').read_text()
-    mp_recipe = (ROOT / 'meta-albox/recipes-core/images/albox-image-graphics-mp.bb').read_text()
-    dev_recipe = (ROOT / 'meta-albox/recipes-core/images/albox-image-graphics.bb').read_text()
+    mp_recipe = (ROOT / 'meta-albox/recipes-core/images/albox-image-simple-graphics-mp.bb').read_text()
+    dev_recipe = (ROOT / 'meta-albox/recipes-core/images/albox-image-simple-graphics.bb').read_text()
     discover = (ROOT / 'meta-solovox/recipes-core/images/files/mp-initramfs/discover-root').read_text()
     assert init.index('\nparse_boot_mode\n') < init.index('. /sbin/discover-root')
     assert init.index('validate_boot_profile || plain_boot') < init.index('mp_read_request || plain_boot')

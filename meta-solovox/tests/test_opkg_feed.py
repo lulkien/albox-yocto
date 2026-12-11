@@ -52,7 +52,7 @@ def check_static_files():
     image_unit = project_file("scripts/yocto-images.service")
     ipk_unit = project_file("scripts/yocto-ipk.service")
     readme = project_file("README.md")
-    mp_image = project_file("meta-albox/recipes-core/images/albox-image-graphics-mp.bb")
+    mp_image = project_file("meta-albox/recipes-core/images/albox-image-simple-graphics-mp.bb")
     headless_image = project_file("meta-albox/recipes-core/images/albox-image-headless.bb")
 
     require(f'ALBOX_OPKG_FEED_URI ??= "{DEFAULT_URI}"' in distro, "distro default feed URI missing")
@@ -132,7 +132,7 @@ def check_poky_feed_generation(feed_archs):
             print(f"MP config: {line}")
 
 
-def bitbake_environment(target="albox-image-graphics", assignments=None):
+def bitbake_environment(target="albox-image-simple-graphics", assignments=None):
     init = shlex.quote(str(ROOT / "poky/oe-init-build-env"))
     build_dir = shlex.quote(str(ROOT))
     target = shlex.quote(target)
@@ -183,7 +183,7 @@ def check_bitbake_env():
     require(override_uris == OVERRIDE_URI, f"override PACKAGE_FEED_URIS={override_uris!r}")
     print(f'bitbake -e override: PACKAGE_FEED_URIS="{override_uris}"')
 
-    mp_output = bitbake_environment("albox-image-graphics-mp")
+    mp_output = bitbake_environment("albox-image-simple-graphics-mp")
     mp_uri = env_var(mp_output, "ALBOX_MP_APP_FEED_URI")
     mp_uris = env_var(mp_output, "PACKAGE_FEED_URIS")
     require(mp_uri == MP_URI, f"MP feed URI default={mp_uri!r}")
@@ -191,7 +191,7 @@ def check_bitbake_env():
     print(f'bitbake -e MP: PACKAGE_FEED_URIS="{mp_uris}"')
 
     mp_override_output = bitbake_environment(
-        "albox-image-graphics-mp",
+        "albox-image-simple-graphics-mp",
         assignments={"ALBOX_MP_APP_FEED_URI": MP_OVERRIDE_URI},
     )
     mp_override_uris = env_var(mp_override_output, "PACKAGE_FEED_URIS")

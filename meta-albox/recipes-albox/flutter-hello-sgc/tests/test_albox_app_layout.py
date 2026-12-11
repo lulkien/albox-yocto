@@ -15,7 +15,7 @@ SCRATCH = pathlib.Path("/tmp/agentboard/scratch")
 APP_CLASS = ROOT / "meta-albox/classes/albox-app.bbclass"
 FLUTTER_CLASS = ROOT / "meta-albox/classes/albox-flutter-app.bbclass"
 RECIPE = ROOT / "meta-albox/recipes-albox/flutter-hello-sgc/flutter-hello-sgc_0.1.0.bb"
-IMAGE_COMMON = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-common.inc"
+IMAGE_COMMON = ROOT / "meta-albox/recipes-core/images/albox-image-simple-graphics-common.inc"
 
 
 def require(condition, message):

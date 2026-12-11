@@ -21,7 +21,7 @@ EXTLINUX = ROOT / "meta-solovox/recipes-kernel/linux/files/extlinux.conf"
 SCRATCH = pathlib.Path("/tmp/agentboard/scratch/T561")
 INITRAMFS = ROOT / "tmp/deploy/images/solovox-z8pro/albox-flash-initramfs-solovox-z8pro.cpio.gz"
 
-URL = "http://10.21.50.2:8080/solovox-z8pro/albox-image-graphics-solovox-z8pro.rootfs-20261201001348.rootfs.gz"
+URL = "http://10.21.50.2:8080/solovox-z8pro/albox-image-simple-graphics-solovox-z8pro.rootfs-20261201001348.rootfs.gz"
 CID = "1234567890abcdef1234567890abcdef"
 OTHER_CID = "fedcba0987654321fedcba0987654321"
 PARTUUID = "abcd1234-01"
@@ -1007,7 +1007,7 @@ class FlashModeTest(unittest.TestCase):
         for name, args, env, message in (
             ("bad-url", ["http://10.21.50.2:8080/no-stamp.rootfs.gz"], {}, "unsafe or unstamped URL"),
             ("unsafe-url", ["http://10.21.50.2:8080/a b-20261201001348.rootfs.gz"], {}, "unsafe or unstamped URL"),
-            ("old-suffix", ["http://10.21.50.2:8080/albox-image-graphics-solovox-z8pro.rootfs-20261201001348.p1img.gz"], {}, "unsafe or unstamped URL"),
+            ("old-suffix", ["http://10.21.50.2:8080/albox-image-simple-graphics-solovox-z8pro.rootfs-20261201001348.p1img.gz"], {}, "unsafe or unstamped URL"),
             ("http-404", [URL], {"http": "404"}, None),
             ("bad-bmap", [URL], {"bmap": "badchecksum"}, None),
         ):

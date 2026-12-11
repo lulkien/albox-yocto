@@ -41,11 +41,11 @@ def clean_scratch():
 def mp_manifest():
     candidates = [
         path
-        for workdir in ROOT.glob('tmp/work/*/albox-image-graphics-mp/*')
-        for path in workdir.glob('deploy-*/albox-image-graphics-mp-*.manifest')
+        for workdir in ROOT.glob('tmp/work/*/albox-image-simple-graphics-mp/*')
+        for path in workdir.glob('deploy-*/albox-image-simple-graphics-mp-*.manifest')
         if path.is_file()
     ]
-    require(candidates, 'no MP rootfs manifest; run bitbake -c rootfs albox-image-graphics-mp first')
+    require(candidates, 'no MP rootfs manifest; run bitbake -c rootfs albox-image-simple-graphics-mp first')
     return max(candidates, key=lambda path: path.stat().st_mtime)
 
 

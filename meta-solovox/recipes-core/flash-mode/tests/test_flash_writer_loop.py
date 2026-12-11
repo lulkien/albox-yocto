@@ -588,7 +588,7 @@ def make_fixture_artifacts():
     fixture = SCRATCH / "fixture"
     shutil.rmtree(fixture, ignore_errors=True)
     fixture.mkdir(parents=True, exist_ok=True)
-    name = "albox-image-graphics-solovox-z8pro-single.rootfs-%s.rootfs" % FIXTURE_STAMP
+    name = "albox-image-simple-graphics-solovox-z8pro-single.rootfs-%s.rootfs" % FIXTURE_STAMP
     payload = fixture / name
     stage = fixture / "stage"
     (stage / "etc").mkdir(parents=True, exist_ok=True)

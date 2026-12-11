@@ -11,7 +11,7 @@ SCRIPT = RECIPE / "files/ir-keytable"
 KEYMAP = RECIPE / "files/solovox-z8pro.toml"
 RC_MAPS_CFG = RECIPE / "files/rc_maps.cfg"
 MACHINE_CONF = ROOT / "meta-solovox/conf/machine/solovox-z8pro.conf"
-IMAGE_INC = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-common.inc"
+IMAGE_INC = ROOT / "meta-albox/recipes-core/images/albox-image-simple-graphics-common.inc"
 
 SCANCODES = {
     "0x9f700": "KEY_UP",

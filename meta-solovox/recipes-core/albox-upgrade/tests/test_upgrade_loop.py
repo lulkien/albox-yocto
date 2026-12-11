@@ -497,7 +497,7 @@ def deployed_payload(slot, directory, rootfs, bmap):
 
 
 def payload_name(slot):
-    return "solovox-albox-image-graphics-duo-rootfs-%s-%s.rootfs" % (slot, STAMP)
+    return "solovox-albox-image-simple-graphics-duo-rootfs-%s-%s.rootfs" % (slot, STAMP)
 
 
 def selector_text(slot, initrd=True, append_mode="ro"):

@@ -9,9 +9,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT = REPO_ROOT / "meta-albox/recipes-core/busybox/files/mdev-input-udev-db.sh"
-GRAPHICS_BB = REPO_ROOT / "meta-albox/recipes-core/images/albox-image-graphics.bb"
-GRAPHICS_MP_BB = REPO_ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
-GRAPHICS_COMMON = REPO_ROOT / "meta-albox/recipes-core/images/albox-image-graphics-common.inc"
+GRAPHICS_BB = REPO_ROOT / "meta-albox/recipes-core/images/albox-image-simple-graphics.bb"
+GRAPHICS_MP_BB = REPO_ROOT / "meta-albox/recipes-core/images/albox-image-simple-graphics-mp.bb"
+GRAPHICS_COMMON = REPO_ROOT / "meta-albox/recipes-core/images/albox-image-simple-graphics-common.inc"
 
 
 def find_busybox_runner():
@@ -173,12 +173,12 @@ def main():
     gfx_text = GRAPHICS_BB.read_text()
     gfx_mp_text = GRAPHICS_MP_BB.read_text()
     common_text = GRAPHICS_COMMON.read_text()
-    assert "albox-image-graphics-common.inc" in gfx_text
-    assert "albox-image-graphics-common.inc" in gfx_mp_text
+    assert "albox-image-simple-graphics-common.inc" in gfx_text
+    assert "albox-image-simple-graphics-common.inc" in gfx_mp_text
     for pkg in ("libinput", "libxkbcommon", "xkeyboard-config"):
         assert pkg in common_text, f"{pkg} missing from common inc"
-        assert pkg not in gfx_text, f"{pkg} duplicated in albox-image-graphics.bb"
-        assert pkg not in gfx_mp_text, f"{pkg} duplicated in albox-image-graphics-mp.bb"
+        assert pkg not in gfx_text, f"{pkg} duplicated in albox-image-simple-graphics.bb"
+        assert pkg not in gfx_mp_text, f"{pkg} duplicated in albox-image-simple-graphics-mp.bb"
 
     script_text = SCRIPT.read_text()
     assert not re.search(r"\binstall\s", script_text), "mdev-input-udev-db.sh must not use install"

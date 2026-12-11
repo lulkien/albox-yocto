@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
-RECIPE = ROOT / 'meta-albox/recipes-core/images/albox-image-graphics-mp.bb'
+RECIPE = ROOT / 'meta-albox/recipes-core/images/albox-image-simple-graphics-mp.bb'
 COMMON = ROOT / 'meta-albox/recipes-core/images/albox-image-common.inc'
 POLICY = ROOT / 'meta-albox/recipes-core/images/files/albox-root-mount-policy'
 INIT = ROOT / 'meta-albox/recipes-core/images/files/albox-mp-init'

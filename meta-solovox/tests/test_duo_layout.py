@@ -24,7 +24,7 @@ BMAP_MODULE = pathlib.Path("/usr/lib/python3/dist-packages/bmaptool")
 HELPER = ROOT / "meta-solovox/recipes-core/images/files/albox-duo-finalize.sh"
 SELECTOR = ROOT / "meta-solovox/recipes-core/images/files/extlinux-duo.conf"
 GROW = ROOT / "meta-solovox/recipes-core/grow-data/files/grow-data"
-MP_RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
+MP_RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-simple-graphics-mp.bb"
 MP_ID_HELPER = ROOT / "meta-albox/recipes-core/images/files/albox-mp-lower-id.py"
 MP_ID_PREFIX = "A-" + "0" * 64
 
@@ -311,8 +311,8 @@ def check_slot_payloads(mp=False):
     work = SCRATCH / "payload-work"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    base = "albox-image-graphics-solovox-z8pro-duo-rootfs-20261202000000"
-    link_name = "albox-image-graphics-solovox-z8pro-duo-rootfs"
+    base = "albox-image-simple-graphics-solovox-z8pro-duo-rootfs-20261202000000"
+    link_name = "albox-image-simple-graphics-solovox-z8pro-duo-rootfs"
     helper("payload", duo_image, deploy, work, base, link_name,
            SLOT_BYTES, "mp" if mp else "", bmaptool=True)
 

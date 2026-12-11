@@ -164,8 +164,8 @@ def validate_packages(selected, allowlist, installed):
 def find_manifest():
     candidates = [
         path
-        for workdir in (ROOT / "tmp/work").glob("*/albox-image-graphics-mp/*")
-        for path in workdir.glob("deploy-*/albox-image-graphics-mp-*.manifest")
+        for workdir in (ROOT / "tmp/work").glob("*/albox-image-simple-graphics-mp/*")
+        for path in workdir.glob("deploy-*/albox-image-simple-graphics-mp-*.manifest")
         if path.is_file()
     ]
     if not candidates:

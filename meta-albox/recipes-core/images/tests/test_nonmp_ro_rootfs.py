@@ -32,7 +32,7 @@ def check_recipes_and_configs() -> None:
     assert 'ROOTFS_RO_UNNEEDED = ""' in headless, "albox-image-headless.bb missing ROOTFS_RO_UNNEEDED"
     assert "albox_nonmp_read_only_rootfs" in headless, "missing albox_nonmp_read_only_rootfs"
     assert "ROOTFS_POSTPROCESS_COMMAND:append" in headless
-    graphics = read_text("meta-albox/recipes-core/images/albox-image-graphics.bb")
+    graphics = read_text("meta-albox/recipes-core/images/albox-image-simple-graphics.bb")
     common = read_text("meta-albox/recipes-core/images/albox-image-common.inc")
     assert 'ALBOX_BOOT_PROFILE:solovox-z8pro = "dev"' in graphics
     assert 'IMAGE_FEATURES:remove:solovox-z8pro = "read-only-rootfs"' in graphics

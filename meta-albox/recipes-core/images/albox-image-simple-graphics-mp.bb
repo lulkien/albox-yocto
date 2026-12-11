@@ -1,7 +1,7 @@
 SUMMARY = "Albox embedded Linux graphics image for mass production"
 LICENSE = "MIT"
 require recipes-core/images/albox-image-common.inc
-require recipes-core/images/albox-image-graphics-common.inc
+require recipes-core/images/albox-image-simple-graphics-common.inc
 
 # T629: SSH for bring-up; revisit before release
 IMAGE_INSTALL:append:solovox-z8pro = " sgc-examples update-rc.d base-passwd shadow ${VIRTUAL-RUNTIME_update-alternatives} dropbear"

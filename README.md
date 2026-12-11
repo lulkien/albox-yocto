@@ -53,10 +53,10 @@ without editing configuration, prefix a command with `MACHINE=raspberrypi5` or
 
 ```sh
 bitbake albox-image-headless
-bitbake albox-image-graphics
+bitbake albox-image-simple-graphics
 # Compatibility aliases remain available for the Solovox BSP:
 bitbake solovox-image-headless
-bitbake solovox-image-graphics
+bitbake solovox-image-simple-graphics
 # Raspberry Pi 5:
 MACHINE=raspberrypi5 bitbake albox-image-headless
 ```
@@ -172,7 +172,7 @@ python3 meta-solovox/tests/test_mp_app_feed.py
 ```
 
 Use the timestamped artifact names (for example
-`albox-image-graphics-solovox-z8pro-single.rootfs-YYYYmmddHHMMSS.rootfs.gz` for
+`albox-image-simple-graphics-solovox-z8pro-single.rootfs-YYYYmmddHHMMSS.rootfs.gz` for
 the single layout), not the moving `.rootfs.wic` symlinks. Solovox builds
 publish `.rootfs.gz` and `.rootfs.bmap` beside the WIC; with
 `ALBOX_ROOTFS_LAYOUT = "single"` the bmap describes the uncompressed 2 GiB p1
@@ -507,7 +507,7 @@ overrides, then verify both generic image recipes with `bitbake -p`, `bitbake
 
 ## Optional graphics daemon
 
-The Solovox `albox-image-graphics` includes `simple-graphics-controller` and
+The Solovox `albox-image-simple-graphics` includes `simple-graphics-controller` and
 starts it at boot through `/etc/rc5.d/S90simple-graphics-controller`. The recipe
 uses the pinned Scarthgap Rust layer from `meta-lts-mixins` and checked-in Cargo
 crate checksums. Raspberry Pi graphics images do not include the controller.
@@ -520,8 +520,8 @@ an image:
 ```sh
 bitbake-layers show-layers
 bitbake -p
-MACHINE=solovox-z8pro bitbake -g albox-image-headless albox-image-graphics
-MACHINE=raspberrypi5 bitbake -g albox-image-headless albox-image-graphics
+MACHINE=solovox-z8pro bitbake -g albox-image-headless albox-image-simple-graphics
+MACHINE=raspberrypi5 bitbake -g albox-image-headless albox-image-simple-graphics
 ```
 
 `bitbake -p` parses recipes; `bitbake -g` writes the dependency graph and

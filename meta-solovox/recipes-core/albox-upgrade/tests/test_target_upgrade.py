@@ -226,9 +226,9 @@ class TargetUpgradeTest(unittest.TestCase):
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         base = "http://127.0.0.1:%d/" % cls.server.server_address[1]
         cls.urls = {
-            "A": base + "albox-image-graphics-solovox-z8pro-duo-rootfs-A-%s.rootfs.gz" % STAMP,
-            "B": base + "albox-image-graphics-solovox-z8pro-duo-rootfs-B-%s.rootfs.gz" % STAMP,
-            "single": base + "albox-image-graphics-solovox-z8pro-single-%s.rootfs.gz" % STAMP,
+            "A": base + "albox-image-simple-graphics-solovox-z8pro-duo-rootfs-A-%s.rootfs.gz" % STAMP,
+            "B": base + "albox-image-simple-graphics-solovox-z8pro-duo-rootfs-B-%s.rootfs.gz" % STAMP,
+            "single": base + "albox-image-simple-graphics-solovox-z8pro-single-%s.rootfs.gz" % STAMP,
         }
         for slot in ("A", "B"):
             (cls.serve_root / cls.urls[slot].rsplit("/", 1)[1]).write_bytes(

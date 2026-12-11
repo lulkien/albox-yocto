@@ -76,7 +76,7 @@ def one(directory, pattern):
 
 
 def stamped(directory, layout):
-    wic = one(directory, r"albox-image-graphics-solovox-z8pro-%s\.rootfs-\d{14}\.wic" % layout)
+    wic = one(directory, r"albox-image-simple-graphics-solovox-z8pro-%s\.rootfs-\d{14}\.wic" % layout)
     stamp = re.search(r"-(\d{14})\.wic$", wic.name).group(1)
     base = wic.name[:-4]
     artifacts = {
@@ -92,13 +92,13 @@ def stamped(directory, layout):
             raise RuntimeError("missing %s" % artifacts[name])
     if layout == "single":
         for name in ("rootfs.gz", "rootfs.bmap"):
-            path = one(directory, r"albox-image-graphics-solovox-z8pro-single\.rootfs-%s\.%s" % (stamp, name.replace(".", r"\.")))
+            path = one(directory, r"albox-image-simple-graphics-solovox-z8pro-single\.rootfs-%s\.%s" % (stamp, name.replace(".", r"\.")))
             artifacts[name] = path
         artifacts["initramfs"] = one(directory, r"albox-flash-initramfs-solovox-z8pro-\d{14}\.cpio\.gz")
     else:
         for slot in ("A", "B"):
             for name in ("rootfs.gz", "rootfs.bmap"):
-                pattern = r"albox-image-graphics-solovox-z8pro-duo-rootfs-%s-%s\.%s" % (
+                pattern = r"albox-image-simple-graphics-solovox-z8pro-duo-rootfs-%s-%s\.%s" % (
                     slot, stamp, name.replace(".", r"\."))
                 artifacts["%s.%s" % (slot, name)] = one(directory, pattern)
         artifacts["A.rootfs"] = directory / (base + ".rootfs")

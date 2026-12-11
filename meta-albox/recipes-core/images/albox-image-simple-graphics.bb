@@ -1,7 +1,7 @@
 SUMMARY = "Albox embedded Linux image with graphics userspace"
 LICENSE = "MIT"
 require recipes-core/images/albox-image-headless.bb
-require recipes-core/images/albox-image-graphics-common.inc
+require recipes-core/images/albox-image-simple-graphics-common.inc
 
 ALBOX_BOOT_PROFILE:solovox-z8pro = "dev"
 IMAGE_FEATURES:remove:solovox-z8pro = "read-only-rootfs"

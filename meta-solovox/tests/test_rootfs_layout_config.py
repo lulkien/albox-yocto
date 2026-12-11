@@ -27,7 +27,7 @@ IMAGE_APPEND = ROOT / "meta-solovox/recipes-core/images/albox-image-%.bbappend"
 IMAGE_COMMON = ROOT / "meta-solovox/recipes-core/images/solovox-image-common.inc"
 UPGRADE_RECIPE = ROOT / "meta-solovox/recipes-core/albox-upgrade/albox-upgrade_1.0.bb"
 GROW_DATA = ROOT / "meta-solovox/recipes-core/grow-data/files/grow-data"
-MP_RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-graphics-mp.bb"
+MP_RECIPE = ROOT / "meta-albox/recipes-core/images/albox-image-simple-graphics-mp.bb"
 
 
 def variable(name, text):
@@ -148,10 +148,10 @@ def main():
     link = variable("IMAGE_LINK_NAME", layout_class)
     assert "${ALBOX_ROOTFS_LAYOUT}" in link
     names = {
-        "single-wic": "albox-image-graphics-solovox-z8pro-single.rootfs",
-        "duo-wic": "albox-image-graphics-solovox-z8pro-duo.rootfs",
+        "single-wic": "albox-image-simple-graphics-solovox-z8pro-single.rootfs",
+        "duo-wic": "albox-image-simple-graphics-solovox-z8pro-duo.rootfs",
         "duo-payload": variable("ALBOX_ROOTFS_PAYLOAD_LINK_NAME", layout_class).replace(
-            "${IMAGE_BASENAME}-${MACHINE}", "albox-image-graphics-solovox-z8pro").replace(
+            "${IMAGE_BASENAME}-${MACHINE}", "albox-image-simple-graphics-solovox-z8pro").replace(
             "${IMAGE_NAME_SUFFIX}", ".rootfs"),
     }
     assert len(set(names.values())) == len(names), names

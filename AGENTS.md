@@ -7,7 +7,7 @@ and image overview is in [`README.md`](README.md).
 ## Workspace layout
 
 - `meta-albox/` is the `albox` distribution and shared layer (priority 7,
-  Scarthgap). It provides `albox-image-headless`, `albox-image-graphics`, shared
+  Scarthgap). It provides `albox-image-headless`, `albox-image-simple-graphics`, shared
   `dropbear` and `init-ifupdown` appends, and the
   `simple-graphics-controller` recipe. Its default build template is in
   `conf/templates/default/`.
@@ -92,11 +92,11 @@ Useful non-building checks:
 ```sh
 bitbake-layers show-layers
 bitbake -p
-MACHINE=solovox-z8pro bitbake -g albox-image-headless albox-image-graphics
-MACHINE=raspberrypi5 bitbake -g albox-image-headless albox-image-graphics
+MACHINE=solovox-z8pro bitbake -g albox-image-headless albox-image-simple-graphics
+MACHINE=raspberrypi5 bitbake -g albox-image-headless albox-image-simple-graphics
 ```
 
-Build an image through MCP with `bitbake_recipe(recipe="albox-image-graphics")`
+Build an image through MCP with `bitbake_recipe(recipe="albox-image-simple-graphics")`
 (or `albox-image-headless`). Check output under
 `tmp/deploy/images/<machine>/`. For Solovox graphics builds, the IPK
 manifest names GBM `libgbm1` (renamed by `debian.bbclass`); expected graphics

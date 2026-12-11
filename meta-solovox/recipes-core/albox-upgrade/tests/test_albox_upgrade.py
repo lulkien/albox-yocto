@@ -40,9 +40,9 @@ STAMP = "20261201001348"
 BLOCK_DATA = b"UPGRADE-BLOCK" + bytes(4096 - len(b"UPGRADE-BLOCK"))
 BLOCK_SHA = hashlib.sha256(BLOCK_DATA).hexdigest()
 RANGES = ((0, 0), (8192, 8192))
-URL_A = "http://127.0.0.1:8080/solovox/albox-image-graphics-solovox-z8pro-duo-rootfs-A-%s.rootfs.gz" % STAMP
-URL_B = "http://127.0.0.1:8080/solovox/albox-image-graphics-solovox-z8pro-duo-rootfs-B-%s.rootfs.gz" % STAMP
-URL_SINGLE = "http://127.0.0.1:8080/solovox/albox-image-graphics-solovox-z8pro-single-%s.rootfs.gz" % STAMP
+URL_A = "http://127.0.0.1:8080/solovox/albox-image-simple-graphics-solovox-z8pro-duo-rootfs-A-%s.rootfs.gz" % STAMP
+URL_B = "http://127.0.0.1:8080/solovox/albox-image-simple-graphics-solovox-z8pro-duo-rootfs-B-%s.rootfs.gz" % STAMP
+URL_SINGLE = "http://127.0.0.1:8080/solovox/albox-image-simple-graphics-solovox-z8pro-single-%s.rootfs.gz" % STAMP
 
 SELECTOR = """DEFAULT bsp-A
 TIMEOUT 30
