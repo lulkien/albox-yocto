@@ -15,7 +15,7 @@ LOWER_MNT=${ALBOX_LOWER_MNT:-/mnt/albox-lower}
 INIT_LOWER_MNT=/oldroot
 LOWER_ID_FILE=${ALBOX_LOWER_ID_FILE:-$LOWER_MNT/etc/albox-mp-lower-id}
 INACTIVE_MNT=${ALBOX_INACTIVE_MNT:-/run/albox-upgrade/inactive}
-P1_MNT=${ALBOX_P1_MNT:-/run/albox-upgrade/boot}
+BOOT_MOUNT_ROOT=${ALBOX_BOOT_MOUNT_ROOT:-/boot}
 WORK=${ALBOX_TMP:-/run/albox-upgrade}
 
 SLOT_SIZE_BYTES=2147483648
@@ -46,12 +46,11 @@ INACTIVE_UUID=
 BMAP=
 BMAP_ZERO=
 RANGES=
-NEW_CONF=
+NEW_SELECTOR=
 SELECTED=0
 ROOT_IS_OVERLAY=0
 P1_MOUNTED=0
 INACTIVE_MOUNTED=0
-STAGE_TMP=
 
 die() {
 	echo "albox-upgrade: $*" >&2
@@ -65,10 +64,9 @@ canonical_path() {
 }
 
 cleanup() {
-	[ -z "$STAGE_TMP" ] || rm -rf "$STAGE_TMP"
 	[ "$P1_MOUNTED" = 0 ] || umount "$P1_MNT" >/dev/null 2>&1 || true
 	[ "$INACTIVE_MOUNTED" = 0 ] || umount "$INACTIVE_MNT" >/dev/null 2>&1 || true
-	[ -z "$NEW_CONF" ] || [ ! -e "$NEW_CONF" ] || rm -f "$NEW_CONF"
+	[ -z "$NEW_SELECTOR" ] || [ ! -e "$NEW_SELECTOR" ] || rm -f "$NEW_SELECTOR"
 	[ -z "$BMAP" ] || [ ! -e "$BMAP" ] || rm -f "$BMAP" "$BMAP_ZERO"
 	[ -z "$RANGES" ] || [ ! -e "$RANGES" ] || rm -f "$RANGES"
 }
@@ -403,29 +401,93 @@ check_mounted() {
 find_p1_mount() {
 	p1_path=$(canonical_path "$P1") || return 1
 	p1_uuid=$(blkid -p -s UUID -o value "$P1" 2>/dev/null | tr 'A-Z' 'a-z') || p1_uuid=
+	found_mount=
+	mount_count=0
 	while read -r source mountpoint fstype options rest; do
 		[ -n "${source:-}" ] || continue
 		[ "${mountpoint:-}" = / ] && continue
-		[ "${fstype:-}" = ext4 ] || continue
+		is_p1=0
 		case "$source" in
 			/dev/*|"$DEV"/*)
-				resolved=$(canonical_path "$source") || continue
-				[ "$resolved" = "$p1_path" ] || continue
+				resolved=$(canonical_path "$source") || resolved=
+				[ "$resolved" = "$p1_path" ] && is_p1=1
 				;;
 			PARTUUID=*|UUID=*)
 				alias=$(printf '%s\n' "$source" | tr 'A-Z' 'a-z')
 				case "$alias" in
-					partuuid=abcd1234-01) ;;
-					"uuid=$p1_uuid") [ -n "$p1_uuid" ] || continue ;;
-					*) continue ;;
+					partuuid=abcd1234-01) is_p1=1 ;;
+					"uuid=$p1_uuid") [ -n "$p1_uuid" ] && is_p1=1 ;;
 				esac
 				;;
-			*) continue ;;
 		esac
-		printf '%s\n' "$mountpoint"
-		return 0
+		if [ "$mountpoint" = "$BOOT_MOUNT_ROOT" ] && [ "$is_p1" = 0 ]; then
+			echo "albox-upgrade: $BOOT_MOUNT_ROOT is mounted on another device: $source" >&2
+			return 2
+		fi
+		[ "$is_p1" = 1 ] || continue
+		[ "${fstype:-}" = ext4 ] || {
+			echo "albox-upgrade: p1 is not mounted as ext4: $fstype" >&2
+			return 2
+		}
+		if [ "$mountpoint" != "$BOOT_MOUNT_ROOT" ]; then
+			echo "albox-upgrade: p1 is mounted at foreign mountpoint: $mountpoint" >&2
+			return 2
+		fi
+		mount_count=$((mount_count + 1))
+		found_mount=$mountpoint
 	done < "$MOUNTS"
+	if [ "$mount_count" -gt 1 ]; then
+		echo "albox-upgrade: p1 is mounted multiple times ($mount_count)" >&2
+		return 2
+	fi
+	if [ "$mount_count" -eq 1 ]; then
+		printf '%s\n' "$found_mount"
+		return 0
+	fi
 	return 1
+}
+
+mount_p1_ro_for_inspect() {
+	rc=0
+	existing_p1=$(find_p1_mount) || rc=$?
+	[ "$rc" -ne 2 ] || exit 1
+	if [ "$rc" -eq 0 ]; then
+		P1_MNT=$existing_p1
+		P1_MOUNTED=0
+	else
+		P1_MNT=${ALBOX_P1_MNT:-/run/albox-upgrade/boot}
+		mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
+		mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || die "p1 mount failed"
+		P1_MOUNTED=1
+	fi
+}
+
+release_p1_if_owned() {
+	if [ "$P1_MOUNTED" = 1 ]; then
+		umount "$P1_MNT" || die "p1 umount failed"
+		P1_MOUNTED=0
+	fi
+}
+
+inspect_p1_selector() {
+	if [ ! -e "$P1_MNT/boot.scr" ] || [ ! -e "$P1_MNT/albox-slot" ]; then
+		if [ -e "$P1_MNT/extlinux/extlinux.conf" ]; then
+			die "legacy p1 layout detected; full-card reflash required"
+		fi
+		die "p1 boot.scr or albox-slot is missing; full-card reflash required"
+	fi
+	[ -f "$P1_MNT/boot.scr" ] && [ ! -L "$P1_MNT/boot.scr" ] && [ -r "$P1_MNT/boot.scr" ] ||
+		die "p1 boot.scr is not a readable regular file"
+	[ -f "$P1_MNT/albox-slot" ] && [ ! -L "$P1_MNT/albox-slot" ] && [ -r "$P1_MNT/albox-slot" ] ||
+		die "p1 albox-slot is not a readable regular file"
+	line_count=$(wc -l < "$P1_MNT/albox-slot" 2>/dev/null) || die "cannot read p1 albox-slot"
+	[ "$line_count" -eq 1 ] || die "invalid p1 albox-slot line count: $line_count"
+	slot_line=$(cat "$P1_MNT/albox-slot" 2>/dev/null) || die "cannot read p1 albox-slot"
+	case "$slot_line" in
+		albox_slot=A) P1_SELECTED_SLOT=A ;;
+		albox_slot=B) P1_SELECTED_SLOT=B ;;
+		*) die "invalid p1 albox-slot value: $slot_line" ;;
+	esac
 }
 
 preflight() {
@@ -476,42 +538,75 @@ restore_inactive_identity() {
 	blockdev --flushbufs "$INACTIVE" || die "blockdev --flushbufs failed on $INACTIVE"
 }
 
-validate_inactive_selector() {
-	conf=$1
-	[ -f "$conf" ] && [ ! -L "$conf" ] && [ -r "$conf" ] ||
-		die "inactive selector is missing or not a readable regular file: $conf"
-	conf_path=$(canonical_path "$conf") || die "cannot resolve inactive selector: $conf"
-	inactive_root=$(canonical_path "$INACTIVE_MNT") || die "cannot resolve inactive mount: $INACTIVE_MNT"
-	case "$conf_path" in
-		"$inactive_root"/*) ;;
-		*) die "inactive selector is outside the inactive mount: $conf" ;;
+validate_boot_asset() {
+	asset=$1
+	inactive_root=$2
+	case "$asset" in
+		/boot/*) ;;
+		*) die "unsafe boot asset path: $asset" ;;
 	esac
-	case "$conf" in *..*|*//*|*'\\'*) die "unsafe inactive selector path: $conf" ;; esac
-	awk -v label="bsp-$INACTIVE_SLOT" -v partuuid="$INACTIVE_PARTUUID" '
-		$1 == "LABEL" { inside = ($2 == label); if (inside) count++; next }
-		!inside || NF == 0 || $1 ~ /^#/ { next }
-		$1 == "LINUX" || $1 == "FDT" || $1 == "INITRD" {
-			if (NF != 2 || $2 !~ /^\/boot\// || directives[$1]++) bad = 1
-			else if ($2 ~ /\.\.|\\|\/\//) bad = 1
-			next
+	case "$asset" in
+		*..*|*//*|*'\\'*) die "unsafe boot asset path: $asset" ;;
+	esac
+	full="$inactive_root$asset"
+	[ -f "$full" ] && [ ! -L "$full" ] && [ -r "$full" ] ||
+		die "missing or non-regular boot asset: $asset"
+	resolved=$(canonical_path "$full") || die "cannot resolve boot asset: $asset"
+	case "$resolved" in
+		"$inactive_root"/boot/*) ;;
+		*) die "boot asset resolves outside /boot: $asset" ;;
+	esac
+}
+
+validate_inactive_boot_env() {
+	env_file=$1
+	inactive_root=$(canonical_path "$INACTIVE_MNT") || die "cannot resolve inactive mount: $INACTIVE_MNT"
+	[ -f "$env_file" ] && [ ! -L "$env_file" ] && [ -r "$env_file" ] ||
+		die "inactive boot metadata is missing or not a readable regular file: $env_file"
+	env_path=$(canonical_path "$env_file") || die "cannot resolve inactive boot metadata: $env_file"
+	case "$env_path" in
+		"$inactive_root"/boot/*) ;;
+		*) die "inactive boot metadata is outside /boot: $env_file" ;;
+	esac
+	parsed=$(awk '
+		{
+			if ($0 == "" || $0 ~ /^[[:space:]]*#/) { bad = 1; exit }
+			eq = index($0, "=")
+			if (eq <= 1) { bad = 1; exit }
+			key = substr($0, 1, eq - 1)
+			val = substr($0, eq + 1)
+			if (key != "albox_kernel" && key != "albox_fdt" && key != "albox_initrd" && key != "albox_bootargs_tail") {
+				bad = 1; exit
+			}
+			if (seen[key]++ || val == "") { bad = 1; exit }
+			if (key != "albox_bootargs_tail" && val ~ /[[:space:]]/) { bad = 1; exit }
+			if (key == "albox_bootargs_tail") {
+				if (val ~ /(^|[[:space:]])root=/ || val ~ /[;&|`$()<>\\]/) { bad = 1; exit }
+			}
+			vals[key] = val
 		}
-		$1 == "APPEND" {
-			if (append++ || !index($0, "root=PARTUUID=" partuuid)) bad = 1
-			for (i = 2; i <= NF; i++)
-				if ($i ~ /^\// || $i ~ /=\// || $i ~ /\/boot\// || $i ~ /\/slots\//) bad = 1
-			next
+		END {
+			if (bad || !seen["albox_kernel"] || !seen["albox_fdt"] || !seen["albox_bootargs_tail"]) exit 1
+			print vals["albox_kernel"]
+			print vals["albox_fdt"]
+			print vals["albox_initrd"]
 		}
-		{ bad = 1 }
-		END { if (count != 1 || !("LINUX" in directives) || !append || bad) exit 1 }
-	' "$conf" || die "unsafe inactive selector entry: $conf"
+	' "$env_file") || die "invalid inactive /boot/albox-slot-boot.env"
+	k_path=$(printf '%s\n' "$parsed" | sed -n '1p')
+	f_path=$(printf '%s\n' "$parsed" | sed -n '2p')
+	i_path=$(printf '%s\n' "$parsed" | sed -n '3p')
+	validate_boot_asset "$k_path" "$inactive_root"
+	validate_boot_asset "$f_path" "$inactive_root"
+	if [ -n "$i_path" ]; then
+		validate_boot_asset "$i_path" "$inactive_root"
+	fi
 }
 
 check_inactive() {
 	mkdir -p "$INACTIVE_MNT" || die "cannot create inactive mount point"
 	mount -t ext4 -o ro "$INACTIVE" "$INACTIVE_MNT" || die "inactive ro mount failed"
 	INACTIVE_MOUNTED=1
-	INACTIVE_CONF="$INACTIVE_MNT/boot/extlinux/extlinux.conf"
-	validate_inactive_selector "$INACTIVE_CONF"
+	validate_inactive_boot_env "$INACTIVE_MNT/boot/albox-slot-boot.env"
 	layout=$(cat "$INACTIVE_MNT/etc/albox-rootfs-layout" 2>/dev/null) || layout=
 	[ "$layout" = duo ] || die "inactive layout stamp is not duo: actual=${layout:-none}"
 	STAMP=$(cat "$INACTIVE_MNT/etc/albox-build" 2>/dev/null) || STAMP=
@@ -538,216 +633,27 @@ check_inactive() {
 	fi
 }
 
-selector_label() {
-	awk -v label="bsp-$1" '
-		$1 == "LABEL" { inside = ($2 == label); next }
-		inside && ($1 == "LINUX" || $1 == "FDT" || $1 == "INITRD") { print $2 }
-	' "$2"
-}
-
-# All sizes are KiB, matching du -k and df -k. Keep one MiB for ext4
-# metadata, the temporary selector, and allocation rounding.
-BOOT_RESERVE_KIB=1024
-
-boot_kib() {
-	value=$(du -sk "$1" 2>/dev/null) || return 1
-	value=${value%%[!0-9]*}
-	case "$value" in ''|*[!0-9]*) return 1 ;; esac
-	printf '%s\n' "$value"
-}
-
-free_boot_kib() {
-	value=$(df -Pk "$P1_MNT" 2>/dev/null | awk 'NR == 2 { print $4 }') || return 1
-	case "$value" in ''|*[!0-9]*) return 1 ;; esac
-	printf '%s\n' "$value"
-}
-
-active_boot_refs() {
-	awk -v label="bsp-$ACTIVE_SLOT" '
-		$1 == "LABEL" { inside = ($2 == label); if (inside) count++; next }
-		!inside || NF == 0 || $1 ~ /^#/ { next }
-		$1 == "LINUX" || $1 == "FDT" || $1 == "INITRD" {
-			if (NF != 2) bad = 1; else print $2
-			next
-		}
-		$1 == "APPEND" {
-			for (i = 2; i <= NF; i++) if ($i ~ /^\// || $i ~ /=\// || $i ~ /\/boot\// || $i ~ /\/slots\//) bad = 1
-			next
-		}
-		{ bad = 1 }
-		END { if (count != 1 || bad) exit 1 }
-	' "$P1_CONF"
-}
-
-check_candidate() {
-	case "$1" in *[!A-Za-z0-9_./-]*) die "unsafe boot reclaim name: $1" ;; esac
-	[ ! -L "$1" ] && [ -d "$1" ] || die "unsafe boot reclaim candidate: $1"
-	unsafe=$(find "$1" ! -type d ! -type f -print 2>/dev/null) || die "cannot inspect boot reclaim: $1"
-	[ -z "$unsafe" ] || die "unsafe boot reclaim file: $1"
-	links=$(find "$1" -type f -exec stat -c '%h' {} + 2>/dev/null) || die "cannot inspect boot links: $1"
-	for link_count in $links; do
-		case "$link_count" in
-			''|*[!0-9]*) die "cannot inspect boot links: $1" ;;
-		esac
-		[ "$link_count" -le 1 ] || die "hard-linked boot reclaim file: $1"
-	done
-	for ref in $ACTIVE_REFS; do
-		case "$P1_MNT$ref" in "$1"|"$1"/*) die "active boot reference overlaps reclaim: $ref" ;; esac
-	done
-}
-
-boot_space_and_prune() {
-	grep -q "^DEFAULT bsp-$ACTIVE_SLOT\$" "$P1_CONF" || die "selector DEFAULT does not name active slot"
-	ACTIVE_REFS=$(active_boot_refs) || die "unsafe active extlinux entry"
-	[ -n "$ACTIVE_REFS" ] || die "active extlinux entry has no boot files"
-	legacy_active=0
-	for ref in $ACTIVE_REFS; do
-		case "$ref" in
-			/boot/*) legacy_active=1 ;;
-			/slots/"$ACTIVE_SLOT"/*/boot/*)
-				stamp_ref=${ref#/slots/$ACTIVE_SLOT/}
-				stamp_ref=${stamp_ref%%/*}
-				case "$stamp_ref" in *[!0-9]*) die "unsafe active boot reference: $ref" ;; esac
-				[ "${#stamp_ref}" -eq 14 ] || die "unsafe active boot reference: $ref"
-				;;
-			*) die "unsafe active boot reference: $ref" ;;
-		esac
-		case "$ref" in *..*|*//*|*'\\'*) die "unsafe active boot reference: $ref" ;; esac
-		[ -f "$P1_MNT$ref" ] && [ ! -L "$P1_MNT$ref" ] || die "missing active boot reference: $ref"
-		resolved=$(readlink -f "$P1_MNT$ref") || die "cannot resolve active boot reference: $ref"
-		[ "$resolved" = "$P1_MNT$ref" ] || die "symlinked active boot reference: $ref"
-	done
-	NEEDED_KIB=$(boot_kib "$INACTIVE_MNT/boot") || die "cannot measure inactive boot"
-	FREE_KIB=$(free_boot_kib) || die "cannot measure p1 free space"
-	RECLAIM_KIB=0
-	CANDIDATES=
-	if [ "$legacy_active" = 0 ] && [ -e "$P1_MNT/boot" ]; then
-		check_candidate "$P1_MNT/boot"
-		CANDIDATES="$CANDIDATES $P1_MNT/boot"
-	fi
-	for candidate in "$P1_MNT"/slots/"$INACTIVE_SLOT"/*; do
-		[ -e "$candidate" ] || continue
-		check_candidate "$candidate"
-		CANDIDATES="$CANDIDATES $candidate"
-	done
-	for candidate in "$P1_MNT"/slots/[AB]/*/.boot.*; do
-		[ -e "$candidate" ] || continue
-		case " $CANDIDATES " in *" $candidate "*) continue ;; esac
-		check_candidate "$candidate"
-		CANDIDATES="$CANDIDATES $candidate"
-	done
-	for candidate in $CANDIDATES; do
-		amount=$(boot_kib "$candidate") || die "cannot measure reclaim candidate: $candidate"
-		RECLAIM_KIB=$((RECLAIM_KIB + amount))
-	done
-	[ "$((FREE_KIB + RECLAIM_KIB))" -ge "$((NEEDED_KIB + BOOT_RESERVE_KIB))" ] ||
-		die "p1 boot space insufficient: needed=${NEEDED_KIB}KiB free=${FREE_KIB}KiB reclaim=${RECLAIM_KIB}KiB reserve=${BOOT_RESERVE_KIB}KiB"
-	for candidate in $CANDIDATES; do rm -rf "$candidate" || die "cannot prune boot candidate: $candidate"; done
-	sync || die "sync after boot prune failed"
-	FREE_KIB=$(free_boot_kib) || die "cannot remeasure p1 free space"
-	[ "$FREE_KIB" -ge "$((NEEDED_KIB + BOOT_RESERVE_KIB))" ] ||
-		die "p1 boot space short after prune: needed=${NEEDED_KIB}KiB free=${FREE_KIB}KiB reserve=${BOOT_RESERVE_KIB}KiB"
-}
-
-stage_boot() {
-	conf=$1
-	stamp=$2
-	stage_prefix="/slots/$INACTIVE_SLOT/$stamp/boot"
-	stage_root="$P1_MNT${stage_prefix}"
-	STAGE_TMP="$P1_MNT/slots/$INACTIVE_SLOT/$stamp/.boot.$$"
-	stage_tmp=$STAGE_TMP
-	refs=$(selector_label "$INACTIVE_SLOT" "$conf")
-	[ -n "$refs" ] || die "inactive extlinux entry has no boot files"
-	rm -rf "$stage_tmp" || die "cannot clear staging directory"
-	mkdir -p "$stage_tmp" || die "cannot create staging directory"
-	cp -a "$INACTIVE_MNT/boot/." "$stage_tmp/" || die "cannot copy inactive /boot"
-	for ref in $refs; do
-		case "$ref" in
-			*/boot/*) suffix=${ref##*/boot/} ;;
-			*) die "unsupported boot path in selector: $ref" ;;
-		esac
-		[ -f "$INACTIVE_MNT/boot/$suffix" ] || die "missing inactive boot asset: $suffix"
-		cmp -s "$INACTIVE_MNT/boot/$suffix" "$stage_tmp/$suffix" || die "staged boot asset differs: $suffix"
-	done
-	sync || die "sync before staged boot rename failed"
-	rm -rf "$stage_root" || die "cannot replace old staged boot directory"
-	mv "$stage_tmp" "$stage_root" || die "staged boot rename failed"
-	STAGE_TMP=
-	sync || die "sync after staged boot rename failed"
-	STAGE_PREFIX=$stage_prefix
-}
-
-rewrite_selector() {
-	conf=$1
-	new_image_conf=$2
-	[ "$(grep -c '^DEFAULT bsp-' "$conf")" = 1 ] || die "unexpected selector DEFAULT"
-	grep -q "^DEFAULT bsp-$ACTIVE_SLOT\$" "$conf" || die "selector DEFAULT does not name active slot"
-	NEW_CONF="$WORK/extlinux.conf.$$.new"
-	awk -v label="bsp-$INACTIVE_SLOT" -v prefix="$STAGE_PREFIX" -v selected="bsp-$INACTIVE_SLOT" '
-		FILENAME == ARGV[1] {
-			if ($1 == "LABEL") { capture = ($2 == label); next }
-			if (!capture || NF == 0 || $1 ~ /^#/) next
-			if ($1 == "LINUX" || $1 == "FDT" || $1 == "INITRD") {
-				ref = $2
-				sub(/^.*\/boot\//, "", ref)
-				new_lines[++count] = "  " $1 " " prefix "/" ref
-			} else {
-				new_lines[++count] = $0
-			}
-			next
-		}
-		$1 == "LABEL" && $2 == label {
-			print "LABEL " label
-			for (i = 1; i <= count; i++) print new_lines[i]
-			skip = 1
-			next
-		}
-		$1 == "LABEL" { skip = 0 }
-		skip && NF && $1 !~ /^#/ { next }
-		$1 == "DEFAULT" { print "DEFAULT " selected; next }
-		!skip { print }
-	' "$new_image_conf" "$conf" > "$NEW_CONF" || die "cannot stage selector"
-	inactive_replaced=$(grep -c "^LABEL bsp-$INACTIVE_SLOT\$" "$NEW_CONF")
-	[ "$inactive_replaced" = 1 ] || die "new image selector entry was not staged"
-	inactive_selector=$(awk -v label="bsp-$INACTIVE_SLOT" '
-		$1 == "LABEL" { if (inside) exit; inside = ($2 == label) }
-		inside { print; next }
-	' "$NEW_CONF")
-	printf '%s\n' "$inactive_selector" | grep -q "root=PARTUUID=$INACTIVE_PARTUUID" ||
-		die "staged selector does not target inactive slot"
-	for ref in $(selector_label "$INACTIVE_SLOT" "$NEW_CONF"); do
-		case "$ref" in
-			"$STAGE_PREFIX"/*) ;;
-			*) die "staged selector path is not slot-specific: $ref" ;;
-		esac
-		[ -f "$P1_MNT$ref" ] || die "staged selector file missing: $ref"
-	done
-	active_before=$(awk -v label="bsp-$ACTIVE_SLOT" '
-		$1 == "LABEL" { inside = ($2 == label); if (!inside) next }
-		inside { print }
-	' "$conf")
-	active_after=$(awk -v label="bsp-$ACTIVE_SLOT" '
-		$1 == "LABEL" { inside = ($2 == label); if (!inside) next }
-		inside { print }
-	' "$NEW_CONF")
-	[ "$active_before" = "$active_after" ] || die "active selector entry changed"
-	grep -q "^DEFAULT bsp-$INACTIVE_SLOT\$" "$NEW_CONF" || die "staged selector does not select inactive slot"
-}
-
 select_slot() {
-	conf=$1
-	tmp="$conf.upgrade.$$"
-	cp "$NEW_CONF" "$tmp" || die "cannot stage selector replace"
+	selector="$P1_MNT/albox-slot"
+	NEW_SELECTOR="$P1_MNT/.albox-slot.upgrade.$$"
+	printf 'albox_slot=%s\n' "$INACTIVE_SLOT" > "$NEW_SELECTOR" || die "cannot stage selector replace"
 	sync || die "sync before selector rename failed"
-	mv "$tmp" "$conf" || die "selector rename failed"
+	mv "$NEW_SELECTOR" "$selector" || die "selector rename failed"
+	NEW_SELECTOR=
 	SELECTED=1
-	cmp -s "$conf" "$NEW_CONF" || die "post-selection readback failed; selection may be armed"
+	expected_file="$WORK/albox-slot.expected.$$"
+	printf 'albox_slot=%s\n' "$INACTIVE_SLOT" > "$expected_file" || die "post-selection readback failed; selection may be armed"
+	cmp -s "$selector" "$expected_file" || {
+		rm -f "$expected_file"
+		die "post-selection readback failed; selection may be armed"
+	}
+	rm -f "$expected_file"
 	sync || die "post-selection sync failed; selection may be armed"
 }
 
 status() {
-	[ -f "$P1_MNT/extlinux/extlinux.conf" ] || die "no readable p1 selector"
-	awk '$1 == "DEFAULT" { print "state=selected-" $2; exit }' "$P1_MNT/extlinux/extlinux.conf"
+	inspect_p1_selector
+	echo "state=selected-$P1_SELECTED_SLOT"
 }
 
 for arg do
@@ -773,14 +679,9 @@ done
 if [ "$MODE" = status ]; then
 	[ "$TEST_ONLY" = 0 ] && [ -z "$URL" ] || die "$USAGE"
 	preflight
-	if existing_p1=$(find_p1_mount); then
-		P1_MNT=$existing_p1
-	else
-		mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
-		mount -t ext4 -o ro,noload "$P1" "$P1_MNT" || die "p1 mount failed"
-		P1_MOUNTED=1
-	fi
+	mount_p1_ro_for_inspect
 	status
+	release_p1_if_owned
 	exit 0
 fi
 
@@ -788,6 +689,11 @@ fi
 safe_url_ok "$URL" || die "unsafe HTTP URL: $URL"
 
 preflight
+mount_p1_ro_for_inspect
+inspect_p1_selector
+[ "$P1_SELECTED_SLOT" = "$ACTIVE_SLOT" ] || die "p1 selector ($P1_SELECTED_SLOT) does not match active slot ($ACTIVE_SLOT)"
+release_p1_if_owned
+
 mkdir -p "$WORK" || die "cannot create work directory: $WORK"
 fetch_bmap "$URL"
 preflight
@@ -807,19 +713,24 @@ restore_inactive_identity
 preflight postwrite || die "state changed before selection"
 
 check_inactive
-mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
-mount -t ext4 -o rw "$P1" "$P1_MNT" || die "p1 rw mount failed"
-P1_MOUNTED=1
-P1_CONF="$P1_MNT/extlinux/extlinux.conf"
-[ -f "$P1_CONF" ] && [ -r "$P1_CONF" ] || die "p1 selector is missing"
-boot_space_and_prune
-stage_boot "$INACTIVE_CONF" "$STAMP"
-rewrite_selector "$P1_CONF" "$INACTIVE_CONF"
+rc=0
+existing_p1=$(find_p1_mount) || rc=$?
+[ "$rc" -ne 2 ] || exit 1
+if [ "$rc" -eq 0 ]; then
+	P1_MNT=$existing_p1
+	P1_MOUNTED=0
+else
+	P1_MNT=${ALBOX_P1_MNT:-/run/albox-upgrade/boot}
+	mkdir -p "$P1_MNT" || die "cannot create p1 mount point"
+	mount -t ext4 -o rw "$P1" "$P1_MNT" || die "p1 rw mount failed"
+	P1_MOUNTED=1
+fi
+inspect_p1_selector
+[ "$P1_SELECTED_SLOT" = "$ACTIVE_SLOT" ] || die "p1 selector ($P1_SELECTED_SLOT) does not match active slot ($ACTIVE_SLOT)"
 preflight postwrite || die "state changed before selector replacement"
-select_slot "$P1_CONF"
+select_slot
 
-umount "$P1_MNT" || die "post-selection p1 umount failed; selection may be armed"
-P1_MOUNTED=0
+release_p1_if_owned
 umount "$INACTIVE_MNT" || die "post-selection inactive umount failed; selection may be armed"
 INACTIVE_MOUNTED=0
 sync || die "post-selection sync failed; selection may be armed"

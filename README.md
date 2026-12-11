@@ -319,20 +319,13 @@ geometry, invalid bmap ranges, and an inactive image whose layout, build stamp,
 After fetching and validating the bmap, the shared writer streams all 2 GiB of
 input but writes and hashes only mapped blocks on the inactive partition,
 verifies `ext4`, and restores the inactive partition's saved ext4 UUID and label
-via `tune2fs`. The inactive root is mounted `ro,noload` to confirm its stamps
-and copy its `/boot` tree into
-p1 at `/slots/{A|B}/<stamp>/boot/`. Only then is the inactive label's `LINUX`,
-`FDT` and `INITRD` path in the live `extlinux.conf` changed, together with
-`DEFAULT` selecting that inactive label; the active label, its paths and both
-`root=PARTUUID=` entries stay intact for manual rollback. The new selector is
-atomically renamed and read back last, followed by `sync` and a single
-`REBOOT-REQUEST`. Failed staging directories are removed on failure and swept
-at the next upgrade. Before staging, the updater checks p1 capacity and prunes
-only boot files no longer used by the active selector. The inactive selector
-entry may point to an old, removed tree during staging; DEFAULT continues to
-name the active slot until the final selector rename. A 512 MiB p1 has about
-461 MiB usable ext4 space for a non-root user; several 46 MiB boot trees fit,
-and the updater prunes stale trees before staging a new one. The exact-size
+via `tune2fs`. The inactive root is mounted `ro` to confirm its stamps and
+validate `/boot/albox-slot-boot.env` and its referenced boot assets inside the
+inactive rootfs. Only then is `/albox-slot` on p1 atomically replaced
+(`albox_slot=A` or `albox_slot=B`) and read back, followed by `sync` and a single
+`REBOOT-REQUEST`. No boot assets are copied or pruned on p1; p1 holds only
+`/boot.scr` and `/albox-slot`. An old extlinux-only p1 is refused before any
+write and requires a full-card reflash. The exact-size
 preflight still refuses any p1 that is not 512 MiB, so a 128 MiB card needs the
 full reflash described above before it can keep taking online upgrades.
 
@@ -423,7 +416,7 @@ duo and single stamps and their SHA-256 hashes).
 
    Use `gunzip -c ... | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync`
    only if `bmaptool` is unavailable. Boot the card and record the serial console
-   showing `DEFAULT bsp-A`, `/etc/albox-rootfs-layout` = `duo`, and
+   showing `state=selected-A`, `/etc/albox-rootfs-layout` = `duo`, and
    `/etc/albox-build` equal to the duo stamp. Write a marker to the data
    partition (p4) and record it for steps 2-5.
 
@@ -436,14 +429,14 @@ duo and single stamps and their SHA-256 hashes).
    ```
 
    Confirm `UPGRADE-OK active=A selected=B`, reboot, then record the console
-   showing `DEFAULT bsp-B`, `/etc/albox-build` equal to the B payload stamp and
+   showing `state=selected-B`, `/etc/albox-build` equal to the B payload stamp and
    the p4 marker still present. The A slot and p4 must be unchanged before the
    selector flip.
 
 3. **Forced bad B and manual recovery.** On the disposable card, corrupt B (p3)
    or arm a deliberately bad B payload, then let the selector choose B. Record
    the failed boot. Remove the card, mount shared boot p1 in a PC card reader,
-   change `extlinux/extlinux.conf` from `DEFAULT bsp-B` back to `DEFAULT bsp-A`,
+   change `/albox-slot` on p1 from `albox_slot=B` back to `albox_slot=A`,
    unmount, and boot the card again. Confirm A comes back with the p4 marker
    intact and record that no automatic fallback was claimed.
 

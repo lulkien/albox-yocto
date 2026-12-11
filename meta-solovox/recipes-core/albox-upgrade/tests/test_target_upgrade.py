@@ -283,9 +283,14 @@ class TargetUpgradeTest(unittest.TestCase):
             (case / "inactive/etc/fstab", "/dev/root / ext4 ro 0 1\n"),
             (case / "inactive/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % inactive),
             (case / "inactive/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % inactive),
-            (case / "inactive/boot/extlinux/extlinux.conf", inactive_selector(inactive)),
             (case / "inactive/boot/albox-mp-initramfs.cpio.gz", "initramfs-%s\n" % inactive),
-            (case / "p1/extlinux/extlinux.conf", selector_text(active, options.get("staged_active", False))),
+            (case / "inactive/boot/albox-slot-boot.env",
+             "albox_kernel=/boot/vmlinuz-6.18.53-ophub\n"
+             "albox_fdt=/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n"
+             + ("" if options.get("no_initrd") else "albox_initrd=/boot/albox-mp-initramfs.cpio.gz\n")
+             + "albox_bootargs_tail=console=ttyS0,115200 rootwait\n"),
+            (case / "p1/boot.scr", "boot-scr\n"),
+            (case / "p1/albox-slot", "albox_slot=%s\n" % active),
             (case / "p1/boot/vmlinuz-6.18.53-ophub", "kernel-%s\n" % active),
             (case / "p1/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb", "dtb-%s\n" % active),
             (case / "proc/mounts", "LABEL=rootfs / ext4 rw 0 0\n"),
@@ -434,9 +439,11 @@ case ",$options," in
           ;;
       esac
     done < "$ALBOX_MOUNTS"
-    printf '%s %s ext4 %s 0 0\\n' "$ALBOX_DEV/mmcblk0p$T586_INACTIVE_PART" "$ALBOX_INACTIVE_MNT" "$options" >> "$ALBOX_MOUNTS"
-    [ -z "${T586_LATE_MOUNT:-}" ] || printf '%s /mnt/late ext4 ro 0 0\\n' "$T586_LATE_MOUNT" >> "$ALBOX_MOUNTS"
-    [ -z "${T586_MOUNT_LINES:-}" ] || printf '%s\\n' "$T586_MOUNT_LINES" >> "$ALBOX_MOUNTS"
+    if [ "$dst" = "$ALBOX_INACTIVE_MNT" ]; then
+      printf '%s %s ext4 %s 0 0\\n' "$ALBOX_DEV/mmcblk0p$T586_INACTIVE_PART" "$ALBOX_INACTIVE_MNT" "$options" >> "$ALBOX_MOUNTS"
+      [ -z "${T586_LATE_MOUNT:-}" ] || printf '%s /mnt/late ext4 ro 0 0\\n' "$T586_LATE_MOUNT" >> "$ALBOX_MOUNTS"
+      [ -z "${T586_MOUNT_LINES:-}" ] || printf '%s\\n' "$T586_MOUNT_LINES" >> "$ALBOX_MOUNTS"
+    fi
     ;;
 esac
 exit 0
@@ -461,7 +468,7 @@ exec %s -L %s %s "$@"
             "mv": """#!/bin/sh
 printf 'mv %%s\\n' "$*" >> "$ALBOX_TRACE"
 [ "${T586_FAIL_SELECTOR_MV:-0}" = 0 ] || case "$*" in
-  *extlinux.conf*) exit 1 ;;
+  *albox-slot*) exit 1 ;;
 esac
 exec %s -L %s %s mv "$@"
 """ % (self.qemu, self.root, self.busybox),
@@ -512,7 +519,7 @@ exec %s -L %s %s mv "$@"
         })
         return {
             "case": case, "env": env, "active": active, "inactive": inactive,
-            "url": url or self.urls[inactive], "selector": case / "p1/extlinux/extlinux.conf",
+            "url": url or self.urls[inactive], "selector": case / "p1/albox-slot",
             "active_dev": case / ("dev/mmcblk0p" + root_part),
             "data_dev": case / "dev/mmcblk0p4",
         }
@@ -557,43 +564,27 @@ exec %s -L %s %s mv "$@"
                 self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
                 self.assertIn("REBOOT-REQUEST", output)
                 selector = fixture["selector"].read_text()
-                self.assertTrue(selector.startswith("DEFAULT bsp-%s\n" % fixture["inactive"]), selector)
-                staged = fixture["case"] / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))
-                self.assertEqual(
-                    (staged / "vmlinuz-6.18.53-ophub").read_bytes(),
-                    ("kernel-%s\n" % fixture["inactive"]).encode(),
-                )
+                self.assertEqual(selector, "albox_slot=%s\n" % fixture["inactive"], output)
+                self.assertFalse(any("stage" in line or "cp " in line or "prune" in line for line in self.trace(fixture)))
                 lines = "\n".join(self.trace(fixture))
                 self.assertIn("target-writer ", lines)
                 self.assertIn("findmnt -no SOURCE /", lines)
                 self.assertIn("reboot ", lines)
                 self.assertEqual(self.state(fixture)["active"], before["active"])
                 self.assertEqual(self.state(fixture)["data"], before["data"])
-        print("TARGET-UPGRADE A->B/B->A: qemu BusyBox, compiled writer, DEFAULT inactive, reboot after success")
+        print("TARGET-UPGRADE A->B/B->A: qemu BusyBox, compiled writer, albox-slot inactive, reboot after success")
 
     def test_target_busybox_new_image_selector_drives_initrd_transition(self):
         for active in ("A", "B"):
             for initrd in (True, False):
                 with self.subTest(active=active, initrd=initrd):
-                    fixture = self.make_case("target-selector-%s-%s" % (active, initrd), active=active)
-                    selector_name = "inactive/boot/extlinux/extlinux.conf"
-                    (fixture["case"] / selector_name).write_text(
-                        inactive_selector(fixture["inactive"], initrd=initrd,
-                                          append_mode="ro" if initrd else "rw"))
+                    fixture = self.make_case("target-selector-%s-%s" % (active, initrd), active=active, no_initrd=(not initrd))
                     result = self.run_upgrade(fixture)
                     output = result.stdout + result.stderr
                     self.assertEqual(result.returncode, 0, output)
                     self.assertIn("UPGRADE-OK active=%s selected=%s" % (
                         active, fixture["inactive"]), output)
-                    staged = (fixture["case"] / (
-                        "p1/slots/%s/%s/boot/extlinux/extlinux.conf" % (fixture["inactive"], STAMP)
-                    )).read_text()
-                    self.assertEqual("  INITRD /boot/albox-mp-initramfs.cpio.gz" in staged, initrd)
-                    entry = re.search(r"LABEL bsp-%s\n((?:  .*\n)+)" % fixture["inactive"],
-                                      fixture["selector"].read_text())
-                    self.assertIsNotNone(entry)
-                    self.assertEqual("  INITRD " in entry.group(1), initrd)
-                    self.assertEqual(" ro rootfstype=ext4" in entry.group(1), initrd)
+                    self.assertEqual(fixture["selector"].read_text(), "albox_slot=%s\n" % fixture["inactive"])
         print("TARGET-UPGRADE new-image selector drives INITRD/APPEND under qemu BusyBox")
 
     def test_target_busybox_rejects_wrong_layout_payload_and_slot(self):
@@ -640,15 +631,10 @@ exec %s -L %s %s mv "$@"
                     fixture["env"]["ALBOX_DEV"], "2" if fixture["inactive"] == "A" else "3")
                 self.assertIn("mount -t ext4 -o ro %s %s" % (
                     inactive_dev, fixture["env"]["ALBOX_INACTIVE_MNT"]), "\n".join(self.trace(fixture)))
-                stage = fixture["case"] / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))
-                for suffix in ("vmlinuz-6.18.53-ophub", "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb"):
-                    self.assertEqual(
-                        (stage / suffix).read_bytes(),
-                        (fixture["case"] / "inactive/boot" / suffix).read_bytes(),
-                    )
+                self.assertEqual(fixture["selector"].read_text(), "albox_slot=%s\n" % fixture["inactive"])
                 self.assertEqual(self.state(fixture)["active"], before["active"])
                 self.assertEqual(self.state(fixture)["data"], before["data"])
-        print("TARGET-UPGRADE ro inactive mount stages consistent boot assets under qemu BusyBox")
+        print("TARGET-UPGRADE ro inactive mount validates boot assets without staging under qemu BusyBox")
 
     def test_target_busybox_final_preflight_sees_own_mount_and_external_mount(self):
         fixture = self.make_case("target-late-mount", late_mount="PARTUUID=abcd1234-03")
@@ -702,7 +688,9 @@ exec %s -L %s %s mv "$@"
     def test_target_busybox_status_and_test_when_p1_mounted_rw_elsewhere(self):
         fixture = self.make_case("target-p1-rw-status")
         boot_mnt = fixture["case"] / "boot"
-        write(boot_mnt / "extlinux/extlinux.conf", SELECTOR.format(active="A"))
+        write(boot_mnt / "boot.scr", "boot-scr\n")
+        write(boot_mnt / "albox-slot", "albox_slot=A\n")
+        fixture["env"]["ALBOX_BOOT_MOUNT_ROOT"] = str(boot_mnt)
         p1 = "%s/mmcblk0p1" % fixture["env"]["ALBOX_DEV"]
         line = "%s %s ext4 rw,relatime 0 0\n" % (p1, boot_mnt)
         with open(fixture["env"]["ALBOX_MOUNTS"], "a") as mounts:
@@ -713,7 +701,7 @@ exec %s -L %s %s mv "$@"
         result = self.run_upgrade(fixture, "--status")
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertIn("state=selected-bsp-A", output)
+        self.assertIn("state=selected-A", output)
         self.assertNotIn("Resource busy", output)
         self.assertNotIn("p1 mount failed", output)
         trace = "\n".join(self.trace(fixture))
@@ -750,8 +738,9 @@ exec %s -L %s %s mv "$@"
                 self.assertEqual(result.returncode, 0, output)
                 self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
                 self.assertIn("REBOOT-REQUEST", output)
-                self.assertTrue(
-                    fixture["selector"].read_text().startswith("DEFAULT bsp-%s\n" % fixture["inactive"]),
+                self.assertEqual(
+                    fixture["selector"].read_text(),
+                    "albox_slot=%s\n" % fixture["inactive"],
                     output,
                 )
                 self.assertEqual(self.state(fixture)["active"], before["active"])
@@ -785,57 +774,126 @@ exec %s -L %s %s mv "$@"
                 self.assert_no_cid_noise(output)
                 print("TARGET-UPGRADE grown p4 refusal %s: %s, no write or selector change" % (name, message))
 
-    def test_target_busybox_prunes_legacy_boot_and_stale_slot_candidates(self):
-        fixture = self.make_case(
-            "target-prune-legacy", staged_active=True, stale_inactive=True,
-        )
-        case = fixture["case"]
-        legacy_boot = case / "p1/boot"
-        stale_boot = case / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STALE_STAMP))
-        active_boot = case / ("p1/slots/%s/%s/boot" % (fixture["active"], PREV_STAMP))
-        new_boot = case / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))
-        active_files = {
-            "vmlinuz-6.18.53-ophub": (active_boot / "vmlinuz-6.18.53-ophub").read_bytes(),
-            "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb": (
-                active_boot / "dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb"
-            ).read_bytes(),
+    def test_target_busybox_pre_flip_fault_leaves_p1_unchanged(self):
+        fixture = self.make_case("target-pre-flip-fault", active="A")
+        p1_before = {
+            str(p.relative_to(fixture["case"] / "p1")): p.read_bytes()
+            for p in sorted((fixture["case"] / "p1").rglob("*")) if p.is_file()
         }
-        before = self.state(fixture)
+        (fixture["case"] / "inactive/boot/albox-slot-boot.env").unlink()
         result = self.run_upgrade(fixture)
         output = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 0, output)
-        self.assertNotIn("cannot inspect boot links", output)
-        self.assertIn("UPGRADE-OK active=%s selected=%s" % (fixture["active"], fixture["inactive"]), output)
-        self.assertIn("REBOOT-REQUEST", output)
-        self.assertTrue(
-            fixture["selector"].read_text().startswith("DEFAULT bsp-%s\n" % fixture["inactive"]),
-            output,
-        )
-        self.assertFalse(legacy_boot.exists(), output)
-        self.assertFalse(stale_boot.exists(), output)
-        for name, content in active_files.items():
-            self.assertEqual((active_boot / name).read_bytes(), content)
-            self.assertEqual((new_boot / name).read_bytes(), (case / "inactive/boot" / name).read_bytes())
-        self.assertEqual(self.state(fixture)["active"], before["active"])
-        self.assertEqual(self.state(fixture)["data"], before["data"])
-        print("TARGET-UPGRADE prune: target BusyBox reclaims legacy p1/boot and stale slot, stages new boot")
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("inactive boot metadata is missing", output)
+        p1_after = {
+            str(p.relative_to(fixture["case"] / "p1")): p.read_bytes()
+            for p in sorted((fixture["case"] / "p1").rglob("*")) if p.is_file()
+        }
+        self.assertEqual(p1_before, p1_after)
+        print("TARGET-UPGRADE pre-flip fault leaves all p1 files byte-identical under BusyBox")
 
-    def test_target_busybox_rejects_hard_linked_boot_reclaim_candidate(self):
-        fixture = self.make_case("target-prune-hardlink", staged_active=True)
-        case = fixture["case"]
-        legacy_boot = case / "p1/boot"
-        os.link(legacy_boot / "vmlinuz-6.18.53-ophub", legacy_boot / "old-link")
+    def test_target_busybox_legacy_p1_refused_before_write(self):
+        fixture = self.make_case("target-legacy-p1", active="A")
+        (fixture["case"] / "p1/boot.scr").unlink()
+        (fixture["case"] / "p1/albox-slot").unlink()
+        write(fixture["case"] / "p1/extlinux/extlinux.conf", selector_text("A"))
+        fixture["selector"] = fixture["case"] / "p1/extlinux/extlinux.conf"
         before = self.state(fixture)
         result = self.run_upgrade(fixture)
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
-        self.assertIn("hard-linked boot reclaim file: %s" % legacy_boot, output)
-        self.assertNotIn("cannot inspect boot links", output)
-        self.assertNotIn("UPGRADE-OK", output)
-        self.assertNotIn("REBOOT-REQUEST", output)
+        self.assertIn("full-card reflash", output)
         self.assertEqual(self.state(fixture), before)
-        self.assertFalse((case / ("p1/slots/%s/%s/boot" % (fixture["inactive"], STAMP))).exists())
-        print("TARGET-UPGRADE prune: target BusyBox still refuses hard-linked reclaim candidate")
+        self.assertFalse(any("target-writer" in line for line in self.trace(fixture)))
+        print("TARGET-UPGRADE legacy p1 refused before write under BusyBox")
+
+    def _install_wget_trace_wrapper(self, fixture):
+        wget_wrapper = fixture["case"] / "bin" / "wget"
+        wget_wrapper.write_text(
+            "#!/bin/sh\n"
+            "printf 'wget %%s\\n' \"$*\" >> \"$ALBOX_TRACE\"\n"
+            "exec \"%s\" \"$@\"\n" % (self.wrappers / "wget")
+        )
+        wget_wrapper.chmod(0o755)
+
+    def test_target_busybox_stale_selector_refused_before_write(self):
+        control = self.make_case("target-stale-selector-control", active="A")
+        self._install_wget_trace_wrapper(control)
+        control_result = self.run_upgrade(control, "--test")
+        control_output = control_result.stdout + control_result.stderr
+        self.assertEqual(control_result.returncode, 0, control_output)
+        self.assertTrue(any(line.startswith("wget ") for line in self.trace(control)))
+
+        for active in ("A", "B"):
+            with self.subTest(active=active):
+                stale = "B" if active == "A" else "A"
+                fixture = self.make_case("target-stale-selector-" + active, active=active)
+                self._install_wget_trace_wrapper(fixture)
+                write(fixture["selector"], "albox_slot=%s\n" % stale)
+                before = self.state(fixture)
+                result = self.run_upgrade(fixture)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(
+                    "p1 selector (%s) does not match active slot (%s)" % (stale, active),
+                    output,
+                )
+                self.assertEqual(self.state(fixture), before)
+                self.assertFalse(
+                    any(
+                        "target-writer " in line
+                        or "wget " in line
+                        or ("mv " in line and "albox-slot" in line)
+                        or "reboot " in line
+                        for line in self.trace(fixture)
+                    )
+                )
+                self.assertNotIn("UPGRADE-OK", output)
+                self.assertNotIn("REBOOT-REQUEST", output)
+        print("TARGET-UPGRADE stale selector A/B: no fetch, write, rename or reboot under BusyBox")
+
+    def test_target_busybox_invalid_metadata_refused_before_flip(self):
+        scenarios = (
+            (
+                "missing-tail",
+                "albox_kernel=/boot/vmlinuz-6.18.53-ophub\n"
+                "albox_fdt=/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n",
+            ),
+            (
+                "duplicate-key",
+                "albox_kernel=/boot/vmlinuz-6.18.53-ophub\n"
+                "albox_kernel=/boot/vmlinuz-6.18.53-ophub\n"
+                "albox_fdt=/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n"
+                "albox_bootargs_tail=console=ttyS0,115200\n",
+            ),
+            (
+                "duplicate-tail",
+                "albox_kernel=/boot/vmlinuz-6.18.53-ophub\n"
+                "albox_fdt=/boot/dtbs/allwinner/sun50i-h618-z8pro-ethfix.dtb\n"
+                "albox_bootargs_tail=console=ttyS0,115200\n"
+                "albox_bootargs_tail=console=ttyS0,115200\n",
+            ),
+        )
+        for active in ("A", "B"):
+            for name, env_content in scenarios:
+                with self.subTest(active=active, name=name):
+                    fixture = self.make_case("target-invalid-meta-%s-%s" % (active, name), active=active)
+                    write(fixture["case"] / "inactive/boot/albox-slot-boot.env", env_content)
+                    before = self.state(fixture)
+                    result = self.run_upgrade(fixture)
+                    output = result.stdout + result.stderr
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertIn("invalid inactive /boot/albox-slot-boot.env", output)
+                    self.assertEqual(self.state(fixture), before)
+                    self.assertFalse(
+                        any(
+                            ("mv " in line and "albox-slot" in line) or "reboot " in line
+                            for line in self.trace(fixture)
+                        )
+                    )
+                    self.assertNotIn("UPGRADE-OK", output)
+                    self.assertNotIn("REBOOT-REQUEST", output)
+        print("TARGET-UPGRADE duplicate-key and missing-tail: refused before selector flip under BusyBox")
 
     def test_target_busybox_overlay_root_grown_p4(self):
         for active in ("A", "B"):
@@ -854,8 +912,9 @@ exec %s -L %s %s mv "$@"
                 self.assertEqual(result.returncode, 0, output)
                 self.assertIn("UPGRADE-OK active=%s selected=%s" % (active, fixture["inactive"]), output)
                 self.assertIn("REBOOT-REQUEST", output)
-                self.assertTrue(
-                    fixture["selector"].read_text().startswith("DEFAULT bsp-%s\n" % fixture["inactive"]),
+                self.assertEqual(
+                    fixture["selector"].read_text(),
+                    "albox_slot=%s\n" % fixture["inactive"],
                     output,
                 )
                 after = self.state(fixture)
