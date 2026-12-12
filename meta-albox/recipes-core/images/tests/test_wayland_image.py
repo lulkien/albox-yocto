@@ -12,7 +12,7 @@ DISTRO = ROOT / 'meta-albox/conf/distro/albox.conf'
 COMPOSITOR = ROOT / 'meta-albox/recipes-graphics/albox-compositor/albox-compositor_0.1.0.bb'
 CRATES = COMPOSITOR.with_name('albox-compositor-crates.inc')
 TARBALL = COMPOSITOR.parent / 'files/albox-compositor-0.1.0.tar.gz'
-COMMIT = 'ff91b5ac2e2f5e6a4269ced0e8e9156944334cdc'
+COMMIT = '1dab3255ae966dc742d50459d10f36753f527d12'
 
 
 def test_distro_enables_wayland_without_removing_it():
