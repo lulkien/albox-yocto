@@ -3,10 +3,10 @@ LICENSE = "Unlicense"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=d88e9e08385d2a17052dac348bde4bc1"
 
 # Full git-archive of albox-compositor commit
-# 1dab3255ae966dc742d50459d10f36753f527d12 (T723). The build container sees
+# d6491f1d547cacacd2c4ea4d3b76803270da2ac5 (T723). The build container sees
 # only this repository and the upstream GitHub remote is empty.
 SRC_URI = "file://albox-compositor-${PV}.tar.gz"
-SRC_URI[sha256sum] = "a4cc2a18160d27abbedcb6539cede8e75d65294518acc899c2351bc58b25a2cd"
+SRC_URI[sha256sum] = "6d90c20015c46b152b79dede17f4a2a479f2baa988f3f84ecee91142ba36ac4c"
 S = "${WORKDIR}/albox-compositor-${PV}"
 
 inherit cargo pkgconfig cargo-update-recipe-crates
